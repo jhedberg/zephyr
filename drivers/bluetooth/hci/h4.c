@@ -37,6 +37,8 @@ struct h4_data {
 		struct net_buf *buf;
 		struct k_fifo   fifo;
 
+		struct k_sem    ready;
+
 		/* Boolean: set by the ISR when it found no buffer for the packet and
 		 * stopped receiving. rx_thread owns the RX state until it clears it.
 		 */
@@ -258,8 +260,10 @@ static void rx_thread(void *p1, void *p2, void *p3)
 	uart_irq_rx_enable(cfg->uart);
 
 	while (1) {
-		buf = net_buf_get(&h4->rx.fifo, K_FOREVER);
-		do {
+		k_sem_take(&h4->rx.ready, K_FOREVER);
+
+		buf = net_buf_get(&h4->rx.fifo, K_NO_WAIT);
+		while (buf != NULL) {
 			LOG_DBG("Calling bt_recv(%p)", buf);
 			h4->recv(dev, buf);
 
@@ -270,11 +274,11 @@ static void rx_thread(void *p1, void *p2, void *p3)
 			k_yield();
 
 			buf = net_buf_get(&h4->rx.fifo, K_NO_WAIT);
-		} while (buf);
+		}
 
 		/* Only once no packet is queued, as the allocation may have to wait
 		 * for the host to free one of them. The ISR queues none while
-		 * deferred.
+		 * deferred, and gave rx.ready for any it queued before.
 		 */
 		if (atomic_get(&h4->rx.deferred) != 0 && k_fifo_is_empty(&h4->rx.fifo)) {
 			h4->rx.buf = get_rx(h4, K_FOREVER);
@@ -321,6 +325,18 @@ static inline void read_payload(const struct device *dev)
 			LOG_WRN("Failed to allocate, deferring to rx_thread");
 			uart_irq_rx_disable(cfg->uart);
 			(void)atomic_set(&h4->rx.deferred, 1);
+			/*
+			 * At this time, HCI UART RX is turned off, which means that no new
+			 * received data buffer will be put into the RX FIFO. This will cause
+			 * `rx.ready` to not be modified. It will probably remain unchanged and
+			 * the count of `rx.ready` will probably be 0.
+			 *
+			 * Since it is uncertain whether the RX thread is blocked waiting for
+			 * `rx.ready`, give a semaphore to try to wake up the RX thread.
+			 * Then there will be a renewed attempt at allocating an RX buffer in
+			 * the RX thread.
+			 */
+			k_sem_give(&h4->rx.ready);
 			return;
 		}
 
@@ -363,6 +379,7 @@ static inline void read_payload(const struct device *dev)
 
 	LOG_DBG("Putting buf %p to rx fifo", buf);
 	net_buf_put(&h4->rx.fifo, buf);
+	k_sem_give(&h4->rx.ready);
 }
 
 static inline void read_header(const struct device *dev)
@@ -558,6 +575,9 @@ static int h4_open(const struct device *dev, bt_hci_recv_t recv)
 			      0, K_NO_WAIT);
 	k_thread_name_set(tid, "bt_rx_thread");
 
+	/* Active rx_thread at first time */
+	k_sem_give(&h4->rx.ready);
+
 	return 0;
 }
 
@@ -600,6 +620,7 @@ static const struct bt_hci_driver_api h4_driver_api = {
 	static struct h4_data h4_data_##inst = { \
 		.rx = { \
 			.fifo = Z_FIFO_INITIALIZER(h4_data_##inst.rx.fifo), \
+			.ready = Z_SEM_INITIALIZER(h4_data_##inst.rx.ready, 0, 1), \
 		}, \
 		.tx = { \
 			.fifo = Z_FIFO_INITIALIZER(h4_data_##inst.tx.fifo), \
