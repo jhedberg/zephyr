@@ -353,6 +353,8 @@ static void cmd_deadline_start(void)
  */
 #define CMD_BUF_SIZE MAX(BT_BUF_EVT_RX_SIZE, BT_BUF_CMD_TX_SIZE)
 #if defined(CONFIG_BT_CONN)
+static bool cmd_seq_waiting(void);
+
 static void hci_cmd_pool_destroy(struct net_buf *buf)
 {
 	k_spinlock_key_t key;
@@ -363,12 +365,21 @@ static void hci_cmd_pool_destroy(struct net_buf *buf)
 	 * bt_hci_cmd_alloc(), and a steady stream of such threads would
 	 * starve the operations, which never block on the pool. Every other
 	 * buffer still goes back to the pool, or a steady stream of
-	 * operations would starve those threads. The buffer is reinitialized
-	 * before it is stored in bt_dev.cmd_op_buf, where others can find it.
+	 * operations would starve those threads. A sequence that is between
+	 * two of its commands gets every buffer that it needs: no other
+	 * command is sent until it has completed, so a thread that got the
+	 * buffer instead could not send its command either. While
+	 * bt_disable() holds the operations (bt_dev.cmd_ops_held), such a
+	 * sequence is the only operation that gets a buffer: the others get no
+	 * command, and bt_disable() waits for a buffer for its own. The buffer
+	 * is reinitialized before it is stored in bt_dev.cmd_op_buf, where
+	 * others can find it.
 	 */
 	key = k_spin_lock(&bt_dev.cmd_lock);
-	if (!sys_slist_is_empty(&bt_dev.cmd_op_queue)) {
-		if (bt_dev.cmd_op_buf == NULL && !bt_dev.cmd_op_buf_was_kept) {
+	if (!sys_slist_is_empty(&bt_dev.cmd_op_queue) &&
+	    (!bt_dev.cmd_ops_held || cmd_seq_waiting())) {
+		if (bt_dev.cmd_op_buf == NULL &&
+		    (!bt_dev.cmd_op_buf_was_kept || cmd_seq_waiting())) {
 			bt_dev.cmd_op_buf = net_buf_reuse(&buf);
 			kept = true;
 		}
@@ -644,6 +655,39 @@ static void cmd_future_resolve(struct bt_hci_cmd_future *future, int result)
 	k_sem_give(&future->sem);
 }
 
+/* The sequence that an operation was sent with, if it was sent with one */
+static const struct bt_hci_cmd_seq *cmd_op_seq(const struct bt_hci_cmd_op *op)
+{
+	if (op->seq == 0U) {
+		return NULL;
+	}
+
+	return CONTAINER_OF(op->desc, struct bt_hci_cmd_seq, desc);
+}
+
+/* The opcode of the command that an operation is at, for the log */
+static uint16_t cmd_op_opcode(const struct bt_hci_cmd_op *op)
+{
+	const struct bt_hci_cmd_seq *seq = cmd_op_seq(op);
+
+	if (seq == NULL) {
+		return op->desc->opcode;
+	}
+
+	return seq->steps[MIN(op->step, seq->num_steps - 1U)].opcode;
+}
+
+/* The sequence op no longer waits to start. With NULL for op, none does.
+ * Called with cmd_lock held.
+ */
+static void cmd_seq_next_clear(const struct bt_hci_cmd_op *op)
+{
+	if (op == NULL || op == bt_dev.cmd_seq_next) {
+		bt_dev.cmd_seq_next = NULL;
+		bt_dev.cmd_seq_ahead = 0U;
+	}
+}
+
 static void cmd_done_handler(struct k_work *work)
 {
 	ARG_UNUSED(work);
@@ -688,8 +732,18 @@ static void cmd_op_complete(struct bt_hci_cmd_op *op, int result)
 	struct bt_hci_cmd_future *future = NULL;
 	k_spinlock_key_t key;
 	uint16_t opcode;
+	bool wake_tx;
 
 	key = k_spin_lock(&bt_dev.cmd_lock);
+
+	/* What has waited for the sequence to end can go on. Not every way
+	 * here has the TX processor run afterwards: the command deadline
+	 * gives a sequence up from its timer.
+	 */
+	wake_tx = (bt_dev.cmd_seq_op == op);
+	if (wake_tx) {
+		bt_dev.cmd_seq_op = NULL;
+	}
 
 	if (op->kind == CMD_OP_KIND_CB && op->desc->done != NULL) {
 		__maybe_unused int err;
@@ -706,6 +760,10 @@ static void cmd_op_complete(struct bt_hci_cmd_op *op, int result)
 		err = bt_work_submit(&bt_dev.cmd_done_work);
 		__ASSERT(err >= 0, "Completion work not submitted (err %d)", err);
 
+		if (wake_tx) {
+			bt_tx_irq_raise();
+		}
+
 		return;
 	}
 
@@ -716,7 +774,7 @@ static void cmd_op_complete(struct bt_hci_cmd_op *op, int result)
 		future = cmd_op_future(op);
 	}
 
-	opcode = op->desc->opcode;
+	opcode = cmd_op_opcode(op);
 	op->state = CMD_OP_IDLE;
 
 	k_spin_unlock(&bt_dev.cmd_lock, key);
@@ -728,6 +786,10 @@ static void cmd_op_complete(struct bt_hci_cmd_op *op, int result)
 		LOG_WRN("opcode 0x%04x failed (%d)", opcode, result);
 	} else {
 		/* There is no callback or future to report the success to */
+	}
+
+	if (wake_tx) {
+		bt_tx_irq_raise();
 	}
 }
 
@@ -757,23 +819,39 @@ static void cmd_op_sent(struct net_buf *buf)
 	}
 }
 
+/* The step of a sequence whose command an operation is at, or NULL */
+static const struct bt_hci_cmd_step *cmd_op_step(const struct bt_hci_cmd_op *op)
+{
+	const struct bt_hci_cmd_seq *seq = cmd_op_seq(op);
+
+	return (seq != NULL) ? &seq->steps[op->step] : NULL;
+}
+
 /* Handle the controller's response to the command of an operation. The
  * return parameter handler is called while the event is still available,
  * before the command buffer is released and the operation is handed back, so
  * that the data it stores is ready when the owner is notified.
  */
-static int cmd_op_rsp(struct bt_hci_cmd_op *op, uint8_t status, struct net_buf *evt)
+static int cmd_op_rsp(struct bt_hci_cmd_op *op, const struct bt_hci_cmd_step *step,
+		      uint8_t status, struct net_buf *evt)
 {
+	bt_hci_cmd_rsp_t rsp = (step != NULL) ? step->rsp : op->desc->rsp;
 	int err;
 
 	op->status = status;
 
-	if (status != BT_HCI_ERR_SUCCESS || op->desc->rsp == NULL) {
+	if (status != BT_HCI_ERR_SUCCESS || rsp == NULL) {
 		return status;
 	}
 
-	err = op->desc->rsp(op, evt);
-	__ASSERT(err <= 0, "Handler of opcode 0x%04x returned %d", op->desc->opcode, err);
+	if (step != NULL && evt->len < step->rp_len) {
+		LOG_ERR("opcode 0x%04x: %u bytes of return parameters, expected %u",
+			step->opcode, evt->len, step->rp_len);
+		return -EMSGSIZE;
+	}
+
+	err = rsp(op, evt);
+	__ASSERT(err <= 0, "Handler of opcode 0x%04x returned %d", cmd_op_opcode(op), err);
 
 	return err;
 }
@@ -942,6 +1020,8 @@ static bool cmd_tx_queue_put(struct net_buf *buf)
 static void cmd_ops_init(void)
 {
 	sys_slist_init(&bt_dev.cmd_op_queue);
+	cmd_seq_next_clear(NULL);
+	bt_dev.cmd_ops_held = false;
 }
 
 /* Remove the operations that have no buffer yet from their queue, to be
@@ -955,6 +1035,7 @@ static void cmd_ops_take(sys_slist_t *ops)
 
 	*ops = bt_dev.cmd_op_queue;
 	sys_slist_init(&bt_dev.cmd_op_queue);
+	cmd_seq_next_clear(NULL);
 
 	SYS_SLIST_FOR_EACH_NODE(ops, node) {
 		CONTAINER_OF(node, struct bt_hci_cmd_op, node)->state = CMD_OP_SENT;
@@ -996,7 +1077,7 @@ static void cmd_ops_complete(sys_slist_t *ops, int err)
 
 		op = CONTAINER_OF(node, struct bt_hci_cmd_op, node);
 
-		LOG_WRN("Dropping queued command 0x%04x (%d)", op->desc->opcode, err);
+		LOG_WRN("Dropping queued command 0x%04x (%d)", cmd_op_opcode(op), err);
 
 		cmd_op_complete(op, err);
 	}
@@ -1050,9 +1131,91 @@ static void cmd_ops_purge_complete(sys_slist_t *buffered, sys_slist_t *ops, int 
 
 	cmd_ops_complete(ops, err);
 }
+
+/* While bt_disable() resets the controller, the operations that have not got
+ * a command yet get none: sent after the reset, their commands would change
+ * the controller again while the Host is being torn down. They stay queued
+ * until bt_disable() purges the queue, or go on if the reset fails. A
+ * sequence that is on its way is left to finish, and so are the commands that
+ * have their buffers: they are sent ahead of the reset.
+ *
+ * The TX processor encodes an operation with the host lock (bt_dev_lock())
+ * held, and the operation is in no queue meanwhile. With the lock held here
+ * no operation is being encoded when the hold begins.
+ */
+static void cmd_ops_hold(bool hold)
+{
+	struct net_buf *kept = NULL;
+	k_spinlock_key_t key;
+
+	bt_dev_lock();
+
+	key = k_spin_lock(&bt_dev.cmd_lock);
+	bt_dev.cmd_ops_held = hold;
+	if (hold && bt_dev.cmd_seq_op == NULL) {
+		/* The buffer that was kept for an operation, which gets no
+		 * command now, goes back to the pool: the caller may need it
+		 * for its own command.
+		 */
+		kept = bt_dev.cmd_op_buf;
+		bt_dev.cmd_op_buf = NULL;
+	}
+	k_spin_unlock(&bt_dev.cmd_lock, key);
+
+	bt_dev_unlock();
+
+	cmd_op_buf_free(kept);
+
+	if (!hold) {
+		/* For the operations that have waited */
+		bt_tx_irq_raise();
+	}
+}
+
+/* The command deadline has passed with nothing at the controller. A sequence
+ * that waits for its buffer holds back what is queued behind it, which may
+ * well have buffers: it is taken off the queue, to be given up alone, and
+ * the rest goes on. Only when nothing has been sent by the next expiry is
+ * everything given up. Called with cmd_lock held. Returns the sequence, to
+ * be completed with -ENOBUFS once the lock has been released, or NULL.
+ */
+static struct bt_hci_cmd_op *cmd_seq_give_up(void)
+{
+	struct bt_hci_cmd_op *op = bt_dev.cmd_seq_op;
+
+	if (op == NULL || op->state != CMD_OP_QUEUED || bt_dev.cmd_op_buf != NULL ||
+	    bt_dev.cmd_seq_given_up) {
+		bt_dev.cmd_seq_given_up = false;
+		return NULL;
+	}
+
+	(void)sys_slist_find_and_remove(&bt_dev.cmd_op_queue, &op->node);
+	op->state = CMD_OP_SENT;
+	bt_dev.cmd_seq_given_up = true;
+
+	return op;
+}
+
+/* A command has been handed to the controller. Called with cmd_lock held. */
+static void cmd_seq_sent(void)
+{
+	bt_dev.cmd_seq_given_up = false;
+
+	/* One of the commands that were ahead of the sequence that waits to
+	 * start, if one does.
+	 */
+	if (bt_dev.cmd_seq_ahead > 0U) {
+		bt_dev.cmd_seq_ahead--;
+	}
+}
 #else
 static void cmd_ops_init(void)
 {
+}
+
+static void cmd_ops_hold(bool hold)
+{
+	ARG_UNUSED(hold);
 }
 
 static struct net_buf *cmd_ops_purge_take(sys_slist_t *queue, sys_slist_t *buffered,
@@ -1071,6 +1234,15 @@ static void cmd_op_buf_free(struct net_buf *kept)
 static void cmd_ops_purge_complete(sys_slist_t *buffered, sys_slist_t *ops, int err)
 {
 	ARGS_UNUSED(buffered, ops, err);
+}
+
+static struct bt_hci_cmd_op *cmd_seq_give_up(void)
+{
+	return NULL;
+}
+
+static void cmd_seq_sent(void)
+{
 }
 #endif /* CONFIG_BT_CONN */
 
@@ -1170,6 +1342,17 @@ static void cmd_deadline_expired(struct k_timer *timer)
 		 * the unsent commands are dropped, and the Host does not give
 		 * up on the controller.
 		 */
+		struct bt_hci_cmd_op *op = cmd_seq_give_up();
+
+		if (op != NULL) {
+			cmd_deadline_restart();
+			k_spin_unlock(&bt_dev.cmd_lock, key);
+
+			cmd_op_complete(op, -ENOBUFS);
+
+			return;
+		}
+
 		k_spin_unlock(&bt_dev.cmd_lock, key);
 
 		hci_cmd_queue_purge(-ENOBUFS);
@@ -1277,6 +1460,193 @@ int bt_hci_cmd_send(uint16_t opcode, struct net_buf *buf)
 }
 
 #if defined(CONFIG_BT_CONN)
+/* Put the command that an operation is at into the buffer, which for a
+ * sequence is the first of its remaining steps that has something to send.
+ * Called on the TX processor without cmd_lock, as the encoders are code of
+ * the senders: the operation is CMD_OP_ENCODING and in no queue, so nothing
+ * else changes its step meanwhile. Returns the opcode of the command, 0 if a
+ * sequence has nothing left to send, -ECANCELED if the encoder refused, or
+ * -ENOTSUP if a step of a sequence has an LE command to send and the
+ * controller does not support LE.
+ */
+static int cmd_op_encode(struct bt_hci_cmd_op *op, struct net_buf *buf)
+{
+	const struct bt_hci_cmd_seq *seq = cmd_op_seq(op);
+	int err;
+
+	if (seq == NULL) {
+		err = (op->desc->encode != NULL) ? op->desc->encode(buf, op) : 0;
+
+		return (err == 0) ? (int)op->desc->opcode : -ECANCELED;
+	}
+
+	while (op->step < seq->num_steps) {
+		const struct bt_hci_cmd_step *step = &seq->steps[op->step];
+
+		err = (step->encode != NULL) ? step->encode(buf, op) : 0;
+		if (err == 0) {
+			/* cmd_op_submit() refuses a single LE command when the
+			 * controller does not support LE. It cannot check the
+			 * steps of a sequence, whose encoders decide what is
+			 * sent, so each step is checked when it has a command
+			 * to send.
+			 */
+			if (!bt_dev_le_supported() && BT_OGF(step->opcode) == BT_OGF_LE) {
+				LOG_DBG("opcode 0x%04x refused: no LE support", step->opcode);
+				return -ENOTSUP;
+			}
+
+			return step->opcode;
+		}
+
+		if (err != BT_HCI_CMD_SKIP) {
+			return -ECANCELED;
+		}
+
+		op->step++;
+	}
+
+	return 0;
+}
+
+/* Called with cmd_lock held, as the command that a response is for is taken */
+static void cmd_rsp_taken(void)
+{
+	bt_dev.cmd_rsp_applying = true;
+}
+
+/* What the response changes is in place */
+static void cmd_rsp_applied(void)
+{
+	k_spinlock_key_t key;
+	bool wake_tx;
+
+	key = k_spin_lock(&bt_dev.cmd_lock);
+	bt_dev.cmd_rsp_applying = false;
+	/* A sequence may have been held back meanwhile */
+	wake_tx = !sys_slist_is_empty(&bt_dev.cmd_op_queue);
+	k_spin_unlock(&bt_dev.cmd_lock, key);
+
+	if (wake_tx) {
+		bt_tx_irq_raise();
+	}
+}
+
+/* Whether the operation at the head of the queue can get its command now.
+ * The steps of a sequence decide what to send by what they find, so a
+ * sequence only starts when nothing is ahead of it: no command with the
+ * controller, no response whose changes are still being made, and no other
+ * sequence on its way. Of the queued commands, those are ahead of it that
+ * are queued when this function first finds it at the head of the queue,
+ * which is recorded here. A command that is queued later does not hold the
+ * sequence up: senders that keep the queue filled would otherwise keep the
+ * sequence, and every operation behind it, from ever starting. Such a
+ * command can still be sent first, when the sequence has no buffer yet or a
+ * command ahead of it is cancelled. Nothing else gets its command
+ * either while a sequence is on its way, as it would be encoded in the
+ * middle of what the sequence changes. Called with cmd_lock held.
+ */
+static bool cmd_op_can_dispatch(void)
+{
+	sys_snode_t *node = sys_slist_peek_head(&bt_dev.cmd_op_queue);
+	struct bt_hci_cmd_op *op;
+
+	if (node == NULL) {
+		return false;
+	}
+
+	op = CONTAINER_OF(node, struct bt_hci_cmd_op, node);
+
+	if (bt_dev.cmd_seq_op != NULL) {
+		return op == bt_dev.cmd_seq_op;
+	}
+
+	if (bt_dev.cmd_ops_held) {
+		return false;
+	}
+
+	if (cmd_op_seq(op) != NULL) {
+		if (bt_dev.cmd_seq_next != op) {
+			bt_dev.cmd_seq_next = op;
+			bt_dev.cmd_seq_ahead = (uint16_t)sys_slist_len(&bt_dev.cmd_tx_queue);
+		}
+
+		/* A purge may have taken commands that were counted */
+		return bt_dev.sent_cmd == NULL && !bt_dev.cmd_rsp_applying &&
+		       (bt_dev.cmd_seq_ahead == 0U || sys_slist_is_empty(&bt_dev.cmd_tx_queue));
+	}
+
+	return true;
+}
+
+/* The sequence that is on its way is between two of its commands and waits
+ * for its buffer. Called with cmd_lock held.
+ */
+static bool cmd_seq_waiting(void)
+{
+	return bt_dev.cmd_seq_op != NULL && bt_dev.cmd_seq_op->state == CMD_OP_QUEUED;
+}
+
+/* Whether a queued command may be handed to the driver. While a sequence is
+ * on its way only its own commands are, so that they stay together: also
+ * while the response to one of them is being processed and the next one has
+ * not been encoded yet. Called with cmd_lock held.
+ */
+static bool cmd_seq_lets(const struct net_buf *buf)
+{
+	return bt_dev.cmd_seq_op == NULL || cmd(buf)->op == bt_dev.cmd_seq_op;
+}
+
+/* The controller has done what the command of an operation asked for. A step
+ * of a sequence that keeps a flag of that gets it now rather than with the
+ * completion, which a sequence only has at its end and may never get to: what
+ * the controller sends next may depend on the flag, and so does the next
+ * sequence.
+ */
+static void cmd_op_applied(const struct bt_hci_cmd_step *step)
+{
+	if (step != NULL && step->state != NULL) {
+		atomic_set_bit_to(step->state->target, step->state->bit, step->state->val);
+	}
+}
+
+/* A command of an operation has succeeded. If it was not the last one of a
+ * sequence, the operation goes back to the head of the queue for its next
+ * command. The caller releases the buffer of the command afterwards, which
+ * hci_cmd_pool_destroy() then keeps for it. Returns 0 if the sequence goes
+ * on, 1 if the operation is complete, or what it failed with.
+ */
+static int cmd_op_continue(struct bt_hci_cmd_op *op)
+{
+	const struct bt_hci_cmd_seq *seq = cmd_op_seq(op);
+	k_spinlock_key_t key;
+
+	if (seq == NULL) {
+		return 1;
+	}
+
+	key = k_spin_lock(&bt_dev.cmd_lock);
+
+	op->step++;
+	if (op->step >= seq->num_steps) {
+		k_spin_unlock(&bt_dev.cmd_lock, key);
+		return 1;
+	}
+
+	if (!cmd_admission_open()) {
+		k_spin_unlock(&bt_dev.cmd_lock, key);
+		return -EHOSTDOWN;
+	}
+
+	op->state = CMD_OP_QUEUED;
+	sys_slist_prepend(&bt_dev.cmd_op_queue, &op->node);
+	cmd_deadline_start();
+
+	k_spin_unlock(&bt_dev.cmd_lock, key);
+
+	return 0;
+}
+
 /* Take the buffer that hci_cmd_pool_destroy() kept for the operations, if any */
 static struct net_buf *cmd_op_buf_take(void)
 {
@@ -1308,7 +1678,20 @@ static void cmd_ops_dispatch(void)
 		k_spinlock_key_t key;
 		struct net_buf *buf;
 		sys_snode_t *node;
+		bool can_dispatch;
+		int opcode;
 		int err;
+
+		/* Looked at before a buffer is taken: one that is given back
+		 * comes straight back here.
+		 */
+		key = k_spin_lock(&bt_dev.cmd_lock);
+		can_dispatch = cmd_op_can_dispatch();
+		k_spin_unlock(&bt_dev.cmd_lock, key);
+
+		if (!can_dispatch) {
+			return;
+		}
 
 		buf = cmd_op_buf_take();
 		if (buf == NULL) {
@@ -1321,15 +1704,20 @@ static void cmd_ops_dispatch(void)
 
 		key = k_spin_lock(&bt_dev.cmd_lock);
 
-		node = cmd_admission_open() ? sys_slist_get(&bt_dev.cmd_op_queue) : NULL;
+		node = (cmd_admission_open() && cmd_op_can_dispatch())
+			       ? sys_slist_get(&bt_dev.cmd_op_queue)
+			       : NULL;
 		if (node == NULL) {
-			/* Cancelled or purged in the meantime */
+			/* Cancelled or purged in the meantime, or a response
+			 * is being handled that a sequence has to wait for.
+			 */
 			k_spin_unlock(&bt_dev.cmd_lock, key);
 			net_buf_unref(buf);
 			return;
 		}
 
 		op = CONTAINER_OF(node, struct bt_hci_cmd_op, node);
+		cmd_seq_next_clear(op);
 
 		/* The encoder is the sender's code, which must not run with
 		 * interrupts locked, so it runs without cmd_lock. The
@@ -1354,32 +1742,49 @@ static void cmd_ops_dispatch(void)
 			net_buf_unref(spare);
 		}
 
-		err = (op->desc->encode != NULL) ? op->desc->encode(buf, op) : 0;
-		if (err == 0) {
-			err = bt_hci_pkt_push_cmd_hdr(&buf->b, op->desc->opcode);
-		}
+		opcode = cmd_op_encode(op, buf);
+		err = (opcode > 0) ? bt_hci_pkt_push_cmd_hdr(&buf->b, (uint16_t)opcode) : opcode;
 
 		key = k_spin_lock(&bt_dev.cmd_lock);
 
-		if (err != 0 || op->state == CMD_OP_CANCELING) {
+		if (opcode == 0) {
+			/* A sequence that has nothing left to send. It has got
+			 * through all of its steps, so it completes with 0:
+			 * also when it was cancelled, or the transport was
+			 * closed, while its last encoder ran.
+			 */
+		} else if (op->state == CMD_OP_CANCELING || (err != 0 && err != -ENOTSUP)) {
 			/* Refused by its encoder as no longer valid, or cancelled */
 			err = -ECANCELED;
+		} else if (err == -ENOTSUP) {
+			/* An LE command of a sequence, see cmd_op_encode() */
 		} else if (!cmd_admission_open()) {
 			/* The transport was closed, or the Host gave up on
 			 * the controller, in the meantime.
 			 */
 			err = -EHOSTDOWN;
 		} else {
-			cmd(buf)->opcode = op->desc->opcode;
+			cmd(buf)->opcode = (uint16_t)opcode;
 			cmd(buf)->op = op;
 			op->state = CMD_OP_BUFFERED;
-			sys_slist_append(&bt_dev.cmd_tx_queue, &buf->node);
+
+			if (cmd_op_seq(op) != NULL) {
+				/* A command of a sequence goes ahead of
+				 * everything that is queued. For the first
+				 * one that is what was queued after the
+				 * commands that the sequence has waited for.
+				 */
+				bt_dev.cmd_seq_op = op;
+				sys_slist_prepend(&bt_dev.cmd_tx_queue, &buf->node);
+			} else {
+				sys_slist_append(&bt_dev.cmd_tx_queue, &buf->node);
+			}
 
 			/* The deadline may have stopped, finding no work */
 			cmd_deadline_start();
 		}
 
-		if (err != 0) {
+		if (err != 0 || opcode == 0) {
 			op->state = CMD_OP_SENT;
 			k_spin_unlock(&bt_dev.cmd_lock, key);
 
@@ -1404,8 +1809,8 @@ bool bt_hci_cmd_op_is_pending(const struct bt_hci_cmd_op *op)
 	return pending;
 }
 
-static int cmd_op_submit(struct bt_hci_cmd_op *op, const struct bt_hci_cmd_desc *desc,
-			 uint8_t kind)
+static int cmd_op_submit(struct bt_hci_cmd_op *op, const struct bt_hci_cmd_desc *desc, uint8_t kind,
+			 bool seq)
 {
 	k_spinlock_key_t key;
 
@@ -1437,6 +1842,12 @@ static int cmd_op_submit(struct bt_hci_cmd_op *op, const struct bt_hci_cmd_desc 
 
 	op->desc = desc;
 	op->kind = kind;
+	op->seq = seq ? 1U : 0U;
+	op->step = 0U;
+	/* Now rather than when the controller responds: a sequence that has
+	 * nothing to send must not leave the status of an earlier command.
+	 */
+	op->status = BT_HCI_ERR_SUCCESS;
 
 	if (kind == CMD_OP_KIND_FUTURE) {
 		/* Cannot fail: the initial count and the limit are valid */
@@ -1456,12 +1867,26 @@ static int cmd_op_submit(struct bt_hci_cmd_op *op, const struct bt_hci_cmd_desc 
 
 int bt_hci_cmd_send_cb(struct bt_hci_cmd_op *op, const struct bt_hci_cmd_desc *desc)
 {
-	return cmd_op_submit(op, desc, CMD_OP_KIND_CB);
+	return cmd_op_submit(op, desc, CMD_OP_KIND_CB, false);
 }
 
 int bt_hci_cmd_send_future(struct bt_hci_cmd_future *future, const struct bt_hci_cmd_desc *desc)
 {
-	return cmd_op_submit(&future->op, desc, CMD_OP_KIND_FUTURE);
+	return cmd_op_submit(&future->op, desc, CMD_OP_KIND_FUTURE, false);
+}
+
+int bt_hci_cmd_send_seq_cb(struct bt_hci_cmd_op *op, const struct bt_hci_cmd_seq *seq)
+{
+	__ASSERT(seq->num_steps > 0U, "A sequence without steps");
+
+	return cmd_op_submit(op, &seq->desc, CMD_OP_KIND_CB, true);
+}
+
+int bt_hci_cmd_send_seq_future(struct bt_hci_cmd_future *future, const struct bt_hci_cmd_seq *seq)
+{
+	__ASSERT(seq->num_steps > 0U, "A sequence without steps");
+
+	return cmd_op_submit(&future->op, &seq->desc, CMD_OP_KIND_FUTURE, true);
 }
 
 int bt_hci_cmd_op_cancel(struct bt_hci_cmd_op *op)
@@ -1470,6 +1895,8 @@ int bt_hci_cmd_op_cancel(struct bt_hci_cmd_op *op)
 	struct bt_hci_cmd_future *future = NULL;
 	struct net_buf *buf = NULL;
 	k_spinlock_key_t key;
+	bool wake_tx = false;
+	uint16_t pos = 0U;
 
 	key = k_spin_lock(&bt_dev.cmd_lock);
 
@@ -1479,6 +1906,11 @@ int bt_hci_cmd_op_cancel(struct bt_hci_cmd_op *op)
 		return -EALREADY;
 	case CMD_OP_QUEUED:
 		(void)sys_slist_find_and_remove(&bt_dev.cmd_op_queue, &op->node);
+		if (cmd_op_seq(op) != NULL) {
+			/* What is queued behind it has waited for it to start */
+			cmd_seq_next_clear(op);
+			wake_tx = true;
+		}
 		break;
 	case CMD_OP_BUFFERED:
 		/* Remove the buffer from the queue right away: the TX
@@ -1490,12 +1922,21 @@ int bt_hci_cmd_op_cancel(struct bt_hci_cmd_op *op)
 			if (cmd(retired)->op == op) {
 				break;
 			}
+
+			pos++;
 		}
 
 		__ASSERT_NO_MSG(retired != NULL);
 		if (retired != NULL) {
 			cmd(retired)->op = NULL;
 			(void)sys_slist_find_and_remove(&bt_dev.cmd_tx_queue, &retired->node);
+			/* The commands ahead of a sequence that waits to
+			 * start are the first bt_dev.cmd_seq_ahead of the
+			 * queue.
+			 */
+			if (pos < bt_dev.cmd_seq_ahead) {
+				bt_dev.cmd_seq_ahead--;
+			}
 		}
 		break;
 	case CMD_OP_ENCODING:
@@ -1517,6 +1958,12 @@ int bt_hci_cmd_op_cancel(struct bt_hci_cmd_op *op)
 	}
 
 	op->state = CMD_OP_IDLE;
+
+	if (bt_dev.cmd_seq_op == op) {
+		/* What has waited for the sequence to end can go on */
+		bt_dev.cmd_seq_op = NULL;
+		wake_tx = true;
+	}
 
 	/* The deadline may have no work left */
 	if (!cmd_work_pending()) {
@@ -1548,11 +1995,42 @@ int bt_hci_cmd_op_cancel(struct bt_hci_cmd_op *op)
 		cmd_future_resolve(future, -ECANCELED);
 	}
 
+	if (wake_tx) {
+		bt_tx_irq_raise();
+	}
+
 	return 0;
 }
 #else
+static void cmd_rsp_taken(void)
+{
+}
+
+static void cmd_rsp_applied(void)
+{
+}
+
 static void cmd_ops_dispatch(void)
 {
+}
+
+static bool cmd_seq_lets(const struct net_buf *buf)
+{
+	ARG_UNUSED(buf);
+
+	return true;
+}
+
+static void cmd_op_applied(const struct bt_hci_cmd_op *op)
+{
+	ARG_UNUSED(op);
+}
+
+static int cmd_op_continue(struct bt_hci_cmd_op *op)
+{
+	ARG_UNUSED(op);
+
+	return 1;
 }
 #endif /* CONFIG_BT_CONN */
 
@@ -1744,7 +2222,7 @@ int bt_hci_cmd_send_sync(uint16_t opcode, struct net_buf *buf,
 #if defined(CONFIG_BT_CONN)
 int bt_hci_cmd_op_result(const struct bt_hci_cmd_op *op, int result)
 {
-	uint16_t opcode = op->desc->opcode;
+	uint16_t opcode = cmd_op_opcode(op);
 
 	if (cmd_sync_gave_up(opcode, result)) {
 		return -ETIMEDOUT;
@@ -4115,6 +4593,10 @@ static void hci_cmd_done(uint16_t opcode, uint8_t status, struct net_buf *evt_bu
 	if (buf != NULL && cmd(buf)->opcode == opcode) {
 		bt_dev.sent_cmd = NULL;
 		op = cmd_op_detach(buf);
+		/* Until what the response changes is in place, see
+		 * cmd_op_can_dispatch()
+		 */
+		cmd_rsp_taken();
 		cmd_deadline_restart();
 	} else {
 		expected = (buf != NULL) ? cmd(buf)->opcode : 0U;
@@ -4135,10 +4617,34 @@ static void hci_cmd_done(uint16_t opcode, uint8_t status, struct net_buf *evt_bu
 	}
 
 	if (op != NULL) {
+		const struct bt_hci_cmd_step *step = cmd_op_step(op);
+
 		/* The return parameter handler reads them here. The operation
 		 * is handed back below, after the buffer has been released.
 		 */
-		result = cmd_op_rsp(op, status, evt_buf);
+		result = cmd_op_rsp(op, step, status, evt_buf);
+		if (status == BT_HCI_ERR_SUCCESS) {
+			/* Also when its handler refused the return parameters */
+			cmd_op_applied(step);
+		}
+
+		cmd_rsp_applied();
+
+		if (result == 0) {
+			int more = cmd_op_continue(op);
+
+			if (more == 0) {
+				/* A sequence goes on: the buffer that is
+				 * released here is the one that it gets.
+				 */
+				net_buf_unref(buf);
+				bt_tx_irq_raise();
+				return;
+			}
+
+			result = (more < 0) ? more : 0;
+		}
+
 		goto exit;
 	}
 
@@ -4166,6 +4672,8 @@ static void hci_cmd_done(uint16_t opcode, uint8_t status, struct net_buf *evt_bu
 
 		atomic_set_bit_to(update->target, update->bit, update->val);
 	}
+
+	cmd_rsp_applied();
 
 	/* If the command was synchronous wake up bt_hci_cmd_send_sync() */
 	if (cmd(buf)->sync) {
@@ -4904,14 +5412,18 @@ static bool hci_core_send_cmd(void)
 		return false;
 	}
 
-	/* The queue may have been purged since the caller checked it */
-	node = cmd_admission_open() ? sys_slist_get(&bt_dev.cmd_tx_queue) : NULL;
-	if (node == NULL) {
+	/* The queue may have been purged since the caller checked it, and
+	 * a sequence may be on its way that the command at its head is not
+	 * part of.
+	 */
+	node = cmd_admission_open() ? sys_slist_peek_head(&bt_dev.cmd_tx_queue) : NULL;
+	if (node == NULL || !cmd_seq_lets(CONTAINER_OF(node, struct net_buf, node))) {
 		bt_dev.cmd_credit = true;
 		k_spin_unlock(&bt_dev.cmd_lock, key);
 		return false;
 	}
 
+	(void)sys_slist_get(&bt_dev.cmd_tx_queue);
 	buf = CONTAINER_OF(node, struct net_buf, node);
 
 	/* From here on, an operation can only be waited for, not cancelled */
@@ -4922,6 +5434,7 @@ static bool hci_core_send_cmd(void)
 	 */
 	bt_dev.sent_cmd = net_buf_ref(buf);
 	cmd_deadline_restart();
+	cmd_seq_sent();
 
 	k_spin_unlock(&bt_dev.cmd_lock, key);
 
@@ -6710,6 +7223,9 @@ int bt_disable(void)
 		bt_smp_cancel_sent_work_sync();
 	}
 
+	/* No operation gets a command that would follow the reset */
+	cmd_ops_hold(true);
+
 	/* Reset the Controller, unless it has stopped responding to commands.
 	 * In that case the reset is left to the next bt_enable().
 	 */
@@ -6718,6 +7234,7 @@ int bt_disable(void)
 		err = bt_hci_cmd_send_sync(BT_HCI_OP_RESET, NULL, NULL);
 		if (err) {
 			LOG_ERR("Failed to reset BLE controller");
+			cmd_ops_hold(false);
 			if (was_ready) {
 				atomic_set_bit(bt_dev.flags, BT_DEV_READY);
 				/* Resume sending the data that was held back */
@@ -6765,6 +7282,8 @@ int bt_disable(void)
 	bt_dev_lock();
 	atomic_clear_bit(bt_dev.flags, BT_DEV_OPEN);
 	hci_cmd_queue_purge(-EHOSTDOWN);
+	/* The closed transport refuses the operations from here on */
+	cmd_ops_hold(false);
 	bt_dev_unlock();
 
 	err = bt_hci_close(bt_dev.hci);

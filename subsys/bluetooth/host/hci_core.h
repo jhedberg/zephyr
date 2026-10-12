@@ -571,6 +571,35 @@ struct bt_dev {
 	 */
 	struct net_buf		*cmd_op_buf;
 	bool			cmd_op_buf_was_kept;
+
+	/* bt_disable() is resetting the controller, see cmd_ops_hold() in
+	 * hci_core.c. Protected by cmd_lock.
+	 */
+	bool			cmd_ops_held;
+
+	/* The sequence that is on its way, from its first command to its
+	 * completion. Protected by cmd_lock.
+	 */
+	struct bt_hci_cmd_op	*cmd_seq_op;
+
+	/* The sequence that waits at the head of cmd_op_queue to start, and
+	 * how many of the commands in cmd_tx_queue it waits for: those that
+	 * were queued when cmd_op_can_dispatch() in hci_core.c first found
+	 * it there. Protected by cmd_lock.
+	 */
+	struct bt_hci_cmd_op	*cmd_seq_next;
+	uint16_t		cmd_seq_ahead;
+
+	/* The command deadline has given up a sequence that waited for its
+	 * buffer, and no command has been sent since. Protected by cmd_lock.
+	 */
+	bool			cmd_seq_given_up;
+
+	/* hci_cmd_done() has taken the command that a response is for, and
+	 * what the response changes may not be in place yet. Protected by
+	 * cmd_lock.
+	 */
+	bool			cmd_rsp_applying;
 #endif /* CONFIG_BT_CONN */
 
 	const struct device *hci;
