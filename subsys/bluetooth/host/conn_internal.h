@@ -116,6 +116,7 @@ enum {
 	 * set, their commands are sent in the order that they have here.
 	 */
 	BT_CONN_CMD_DISCONNECT,               /* HCI Disconnect */
+	BT_CONN_CMD_CONN_UPDATE,              /* HCI LE Connection Update */
 	BT_CONN_CMD_BUSY,                     /* One of the commands is on its way */
 
 	/* Total number of flags - must be at the end of the enum */
@@ -571,8 +572,32 @@ void bt_conn_br_role_changed(struct bt_conn *conn, uint8_t status);
 
 void bt_conn_br_packet_type_changed(struct bt_conn *conn, uint8_t status, uint16_t packet_type);
 
+/* Send an HCI LE Connection Update command and wait for the response of
+ * the controller, which is returned as by bt_hci_cmd_send_sync(). -ENOTCONN
+ * if the connection is gone.
+ */
 int bt_conn_le_conn_update(struct bt_conn *conn,
 			   const struct bt_le_conn_param *param);
+
+/* The same for an update that the Host starts on its own and that nobody
+ * waits for. The call does not wait for the controller or for a command
+ * buffer. It takes the host lock (bt_dev_lock()) to copy the parameters into
+ * the connection, so they need not outlast the call. Of several requests
+ * that have not been sent yet the last one counts, and a refusal of the
+ * controller is logged. The request holds a reference to the connection of
+ * its own, so the caller may release its reference once the call has
+ * returned.
+ */
+int bt_conn_le_conn_update_nowait(struct bt_conn *conn, const struct bt_le_conn_param *param);
+
+/* Whether an update that bt_conn_le_conn_update_nowait() was asked for is
+ * pending: from the request until the done function of its command is called,
+ * which is after the controller has responded to the command or the command
+ * has been given up. Called with the host lock (bt_dev_lock()) held: the
+ * request, and the step from the request to the operation of the connection,
+ * are made with that lock held.
+ */
+bool bt_conn_le_conn_update_is_pending(const struct bt_conn *conn);
 
 void bt_conn_notify_remote_info(struct bt_conn *conn);
 

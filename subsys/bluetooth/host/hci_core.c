@@ -3536,6 +3536,19 @@ static void le_conn_update_complete(struct net_buf *buf)
 		 * superseded by a host-initiated retry) are reported as rejected.
 		 */
 		bool notify_rejected = false;
+#if defined(CONFIG_BT_GAP_AUTO_UPDATE_CONN_PARAMS)
+		/* An update that the Host has started on its own and whose
+		 * command the controller has not responded to yet is not the
+		 * update that has completed. If it is the automatic one,
+		 * BT_CONN_PERIPHERAL_PARAM_AUTO_UPDATE stays set for the
+		 * event that follows its command.
+		 */
+		bool own_waiting;
+
+		bt_dev_lock();
+		own_waiting = bt_conn_le_conn_update_is_pending(conn);
+		bt_dev_unlock();
+#endif /* CONFIG_BT_GAP_AUTO_UPDATE_CONN_PARAMS */
 
 		if (evt->status == BT_HCI_ERR_SUCCESS) {
 			conn->le.interval_us =
@@ -3561,9 +3574,12 @@ static void le_conn_update_complete(struct net_buf *buf)
 			}
 
 #if defined(CONFIG_BT_GAP_AUTO_UPDATE_CONN_PARAMS)
-			atomic_clear_bit(conn->flags,
-					 BT_CONN_PERIPHERAL_PARAM_AUTO_UPDATE);
-		} else if (atomic_test_bit(conn->flags,
+			if (!own_waiting) {
+				atomic_clear_bit(conn->flags,
+						 BT_CONN_PERIPHERAL_PARAM_AUTO_UPDATE);
+			}
+		} else if (!own_waiting &&
+			   atomic_test_bit(conn->flags,
 					   BT_CONN_PERIPHERAL_PARAM_AUTO_UPDATE) &&
 			   evt->status == BT_HCI_ERR_UNSUPP_LL_PARAM_VAL &&
 			   conn->le.conn_param_retry_countdown) {
@@ -3576,11 +3592,14 @@ static void le_conn_update_complete(struct net_buf *buf)
 				 * rejection while the AUTO_UPDATE flag is still set. It
 				 * is cleared right after, so capture the decision now.
 				 */
-				notify_rejected = !atomic_test_bit(conn->flags,
-					BT_CONN_PERIPHERAL_PARAM_AUTO_UPDATE);
+				notify_rejected = own_waiting ||
+						  !atomic_test_bit(conn->flags,
+							BT_CONN_PERIPHERAL_PARAM_AUTO_UPDATE);
 			}
-			atomic_clear_bit(conn->flags,
-					 BT_CONN_PERIPHERAL_PARAM_AUTO_UPDATE);
+			if (!own_waiting) {
+				atomic_clear_bit(conn->flags,
+						 BT_CONN_PERIPHERAL_PARAM_AUTO_UPDATE);
+			}
 #endif /* CONFIG_BT_GAP_AUTO_UPDATE_CONN_PARAMS */
 
 		}
