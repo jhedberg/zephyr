@@ -45,6 +45,13 @@
 /* The handle of the connection that test_connect() brings up */
 #define TEST_CONN_HANDLE 0x0001U
 
+/* How many parameter bytes of the last test_other command the controller
+ * keeps, how many opcodes it logs, and the size of LE features
+ */
+#define TEST_OTHER_PARAMS_MAX 32U
+#define TEST_LOG_MAX          16U
+#define TEST_LE_FEATURES_LEN  8U
+
 /** What the test controller does with one command. It responds to every
  *  other command with success and one command credit from within send().
  */
@@ -79,6 +86,24 @@ extern uint8_t test_cmd_plen[TEST_CMD_PLEN_MAX];
  *  Disconnection Complete event when the status is success.
  */
 extern struct test_cmd_script test_disconnect;
+
+/** One more command, which a test picks by setting its opcode, whose response
+ *  is a Command Status event. test_driver_reset() picks none.
+ */
+extern uint16_t test_other_opcode;
+extern struct test_cmd_script test_other;
+
+/** Parameters of the last command with test_other_opcode */
+extern uint8_t test_other_params[TEST_OTHER_PARAMS_MAX];
+
+/** The opcodes of the commands that the controller has been given, in order,
+ *  since the last test_driver_reset() or since a test set the length to zero.
+ */
+extern uint16_t test_log[TEST_LOG_MAX];
+extern unsigned int test_log_len;
+
+/** LE features that the controller reports. Not touched by test_driver_reset() */
+extern uint8_t test_le_features[TEST_LE_FEATURES_LEN];
 
 /** How often the controller has been reset and the transport closed */
 extern unsigned int test_reset_count;
@@ -158,5 +183,8 @@ void test_connect(void);
 
 /** Deliver a Disconnection Complete event for TEST_CONN_HANDLE */
 void test_disconnect_complete(uint8_t reason);
+
+/** Deliver an LE Read Remote Features Complete event for TEST_CONN_HANDLE */
+void test_remote_features(const uint8_t features[TEST_LE_FEATURES_LEN]);
 
 #endif /* TESTS_BLUETOOTH_HOST_CMD_SRC_DRIVER_H_ */

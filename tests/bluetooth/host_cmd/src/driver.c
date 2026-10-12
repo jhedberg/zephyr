@@ -47,6 +47,12 @@
 
 struct test_cmd_script test_cmd;
 struct test_cmd_script test_disconnect;
+struct test_cmd_script test_other;
+uint16_t test_other_opcode;
+uint8_t test_other_params[TEST_OTHER_PARAMS_MAX];
+uint16_t test_log[TEST_LOG_MAX];
+unsigned int test_log_len;
+uint8_t test_le_features[TEST_LE_FEATURES_LEN];
 uint8_t test_cmd_plen[TEST_CMD_PLEN_MAX];
 unsigned int test_reset_count;
 unsigned int test_close_count;
@@ -88,16 +94,17 @@ void test_cmd_respond(struct test_cmd_script *script)
 {
 	struct net_buf *evt;
 
-	if (script == &test_disconnect) {
+	if (script == &test_disconnect || script == &test_other) {
 		struct bt_hci_evt_cmd_status *status;
 
 		status = evt_create(&evt, BT_HCI_EVT_CMD_STATUS, sizeof(*status));
 		status->status = script->status;
 		status->ncmd = script->ncmd;
-		status->opcode = sys_cpu_to_le16(BT_HCI_OP_DISCONNECT);
+		status->opcode = sys_cpu_to_le16((script == &test_other) ? test_other_opcode
+									  : BT_HCI_OP_DISCONNECT);
 		bt_hci_recv(hci_dev, evt);
 
-		if (script->status == BT_HCI_ERR_SUCCESS) {
+		if (script == &test_disconnect && script->status == BT_HCI_ERR_SUCCESS) {
 			test_disconnect_complete(BT_HCI_ERR_LOCALHOST_TERM_CONN);
 		}
 	} else {
@@ -269,8 +276,16 @@ static void disconnect_rsp_handler(struct k_work *work)
 	test_cmd_respond(&test_disconnect);
 }
 
+static void other_rsp_handler(struct k_work *work)
+{
+	ARG_UNUSED(work);
+
+	test_cmd_respond(&test_other);
+}
+
 static K_WORK_DELAYABLE_DEFINE(cmd_rsp_work, cmd_rsp_handler);
 static K_WORK_DELAYABLE_DEFINE(disconnect_rsp_work, disconnect_rsp_handler);
+static K_WORK_DELAYABLE_DEFINE(other_rsp_work, other_rsp_handler);
 
 static void scripted(struct test_cmd_script *script, struct k_work_delayable *work)
 {
@@ -312,6 +327,22 @@ void test_connect(void)
 	bt_hci_recv(hci_dev, evt);
 }
 
+void test_remote_features(const uint8_t features[TEST_LE_FEATURES_LEN])
+{
+	struct bt_hci_evt_le_remote_feat_complete *complete;
+	struct bt_hci_evt_le_meta_event *meta;
+	struct net_buf *evt;
+
+	meta = evt_create(&evt, BT_HCI_EVT_LE_META_EVENT, sizeof(*meta) + sizeof(*complete));
+	meta->subevent = BT_HCI_EVT_LE_REMOTE_FEAT_COMPLETE;
+	complete = (void *)&meta[1];
+	complete->status = BT_HCI_ERR_SUCCESS;
+	complete->handle = sys_cpu_to_le16(TEST_CONN_HANDLE);
+	(void)memcpy(complete->features, features, sizeof(complete->features));
+
+	bt_hci_recv(hci_dev, evt);
+}
+
 void test_disconnect_complete(uint8_t reason)
 {
 	struct bt_hci_evt_disconn_complete *complete;
@@ -334,6 +365,20 @@ static void cmd_handle(struct net_buf *cmd)
 
 	chdr = net_buf_pull_mem(cmd, sizeof(*chdr));
 	opcode = sys_le16_to_cpu(chdr->opcode);
+
+	if (test_log_len < ARRAY_SIZE(test_log)) {
+		test_log[test_log_len] = opcode;
+	}
+
+	test_log_len++;
+
+	if (opcode == test_other_opcode) {
+		(void)memset(test_other_params, 0, sizeof(test_other_params));
+		(void)memcpy(test_other_params, cmd->data,
+			     MIN(cmd->len, sizeof(test_other_params)));
+		scripted(&test_other, &other_rsp_work);
+		return;
+	}
 
 	switch (opcode) {
 	case TEST_OPCODE:
@@ -383,6 +428,12 @@ static void cmd_handle(struct net_buf *cmd)
 		size->le_max_num = LE_ACL_MAX_NUM;
 		break;
 	}
+	case BT_HCI_OP_LE_READ_LOCAL_FEATURES: {
+		struct bt_hci_rp_le_read_local_features *features = (void *)rp;
+
+		(void)memcpy(features->features, test_le_features, sizeof(features->features));
+		break;
+	}
 	case BT_HCI_OP_LE_READ_SUPP_STATES: {
 		struct bt_hci_rp_le_read_supp_states *states = (void *)rp;
 
@@ -406,6 +457,10 @@ static int send_err(const struct net_buf *buf)
 
 	if (opcode == BT_HCI_OP_DISCONNECT) {
 		return test_disconnect.send_err;
+	}
+
+	if (opcode == test_other_opcode) {
+		return test_other.send_err;
 	}
 
 	return 0;
@@ -466,9 +521,13 @@ void test_driver_reset(void)
 
 	(void)k_work_cancel_delayable(&cmd_rsp_work);
 	(void)k_work_cancel_delayable(&disconnect_rsp_work);
+	(void)k_work_cancel_delayable(&other_rsp_work);
 
 	test_cmd = respond_at_once;
 	test_disconnect = respond_at_once;
+	test_other = respond_at_once;
+	test_other_opcode = 0U;
+	test_log_len = 0U;
 	test_reset_count = 0U;
 	test_close_count = 0U;
 	k_sem_reset(&script_sem);
@@ -478,6 +537,8 @@ void test_driver_release(void)
 {
 	bool is_cmd_held = (test_cmd.rsp_count < test_cmd.count);
 	bool is_disconnect_held = (test_disconnect.rsp_count < test_disconnect.count);
+	bool is_other_held = (test_other.rsp_count < test_other.count);
+	uint16_t other_opcode = test_other_opcode;
 
 	test_driver_reset();
 
@@ -487,6 +548,13 @@ void test_driver_release(void)
 
 	if (is_disconnect_held) {
 		test_cmd_respond(&test_disconnect);
+	}
+
+	if (is_other_held) {
+		/* The response names the command */
+		test_other_opcode = other_opcode;
+		test_cmd_respond(&test_other);
+		test_other_opcode = 0U;
 	}
 
 	test_credit_grant();
