@@ -177,7 +177,7 @@ static struct bt_conn_tx conn_tx[CONFIG_BT_BUF_ACL_TX_COUNT];
 static struct bt_conn sco_conns[CONFIG_BT_MAX_SCO_CONN];
 #endif /* CONFIG_BT_CLASSIC */
 
-/* Helpers for the HCI command operation of a connection, conn->disconnect_op.
+/* Helpers for the HCI command operation of a connection, conn->cmd_op.
  *
  * A pending operation holds a reference to its connection. No pointer stores
  * that reference: the operation is a member of the connection, and the
@@ -202,7 +202,7 @@ static int conn_hci_send(struct bt_conn *conn, const struct bt_hci_cmd_desc *des
 
 	__ASSERT_NO_MSG(ref != NULL);
 
-	err = bt_hci_cmd_send_cb(&conn->disconnect_op, desc);
+	err = bt_hci_cmd_send_cb(&conn->cmd_op, desc);
 	if (err != 0) {
 		/* This call queued nothing, so release the reference taken for it */
 		bt_conn_unref(ref);
@@ -216,12 +216,18 @@ static int conn_hci_send(struct bt_conn *conn, const struct bt_hci_cmd_desc *des
  * here. It is not the last reference, as the caller holds its own. Otherwise
  * the command completes as usual: with -ECANCELED if its encoder was running,
  * or with the controller's response if it has been passed to the driver.
+ *
+ * Returns true if the cancel succeeded.
  */
-static void conn_hci_cancel(struct bt_conn *conn)
+static bool conn_hci_cancel(struct bt_conn *conn)
 {
-	if (bt_hci_cmd_op_cancel(&conn->disconnect_op) == 0) {
-		bt_conn_unref(conn);
+	if (bt_hci_cmd_op_cancel(&conn->cmd_op) != 0) {
+		return false;
 	}
+
+	bt_conn_unref(conn);
+
+	return true;
 }
 
 /* Get the connection of a completed operation, for the completion function.
@@ -230,7 +236,29 @@ static void conn_hci_cancel(struct bt_conn *conn)
  */
 static struct bt_conn *conn_hci_take(struct bt_hci_cmd_op *op)
 {
-	return CONTAINER_OF(op, struct bt_conn, disconnect_op);
+	return CONTAINER_OF(op, struct bt_conn, cmd_op);
+}
+
+/* Forget the commands of the connection that wait for their turn, see
+ * conn_cmd_request().
+ */
+static void conn_cmds_clear(struct bt_conn *conn)
+{
+	for (int flag = BT_CONN_CMD_FIRST; flag < BT_CONN_CMD_BUSY; flag++) {
+		atomic_clear_bit(conn->flags, flag);
+	}
+}
+
+/* The connection is gone: what it still had to send has nothing left to do.
+ * A command that is with the controller completes on its own.
+ */
+static void conn_cmds_cancel(struct bt_conn *conn)
+{
+	conn_cmds_clear(conn);
+
+	if (conn_hci_cancel(conn)) {
+		atomic_clear_bit(conn->flags, BT_CONN_CMD_BUSY);
+	}
 }
 #endif /* CONFIG_BT_CONN */
 
@@ -1609,10 +1637,7 @@ static void conn_state_actions(struct bt_conn *conn, bt_conn_state_t old_state,
 		 */
 		atomic_clear_bit(conn->flags, BT_CONN_TX_FAILED);
 #if defined(CONFIG_BT_CONN)
-		/* Cancel a disconnect request that has not been sent yet, as
-		 * it is no longer needed.
-		 */
-		conn_hci_cancel(conn);
+		conn_cmds_cancel(conn);
 
 		if (bt_conn_is_sco(conn)) {
 			if (IS_ENABLED(CONFIG_BT_CLASSIC)) {
@@ -1725,8 +1750,12 @@ static void conn_state_actions(struct bt_conn *conn, bt_conn_state_t old_state,
 		 * receive path. Until then, an encoded request could still be
 		 * sent when a command credit arrives, and by that time the
 		 * controller may have assigned the handle to a new connection.
+		 * The commands that wait for their turn are dropped as well.
+		 * A successful cancel clears BT_CONN_CMD_BUSY here, because
+		 * the cancel at BT_CONN_DISCONNECTED then has nothing to
+		 * cancel.
 		 */
-		conn_hci_cancel(conn);
+		conn_cmds_cancel(conn);
 #endif /* CONFIG_BT_CONN */
 
 		if (conn->err == BT_HCI_ERR_CONN_FAIL_TO_ESTAB) {
@@ -2181,6 +2210,336 @@ int bt_conn_disconnect(struct bt_conn *conn, uint8_t reason)
 #define AUTO_PHY_CENTRAL_SUPPORTED(_feat) (false)
 #endif
 
+/* Change the state from "from" to "to", but only if the state is still
+ * "from". Disconnection Complete is handled in the priority receive path,
+ * which can preempt this thread between a check and a write of the state,
+ * and moves the connection to BT_CONN_DISCONNECT_COMPLETE.
+ * bt_conn_set_state() holds the same lock when it writes the state.
+ */
+static bool conn_state_swap(struct bt_conn *conn, bt_conn_state_t from, bt_conn_state_t to)
+{
+	k_spinlock_key_t key;
+	bool swapped;
+
+	key = k_spin_lock(&conn_state_lock);
+
+	swapped = (conn->state == from);
+	if (swapped) {
+		conn->state = to;
+	}
+
+	k_spin_unlock(&conn_state_lock, key);
+
+	if (swapped) {
+		LOG_DBG("%s -> %s", state2str(from), state2str(to));
+	}
+
+	return swapped;
+}
+
+/* One of the HCI commands that a connection sends through its command
+ * operation, BT_CONN_CMD_*. Its functions get the connection where those of a
+ * command description get the operation.
+ */
+struct conn_cmd {
+	struct bt_hci_cmd_desc desc;
+	/* Adds the parameters, or refuses a command that is no longer wanted
+	 * with a negative value, under the conditions of bt_hci_cmd_encode_t.
+	 */
+	int (*encode)(struct bt_conn *conn, struct net_buf *buf);
+	/* Is told the result on the Bluetooth workqueue. Without it a failure
+	 * is logged.
+	 */
+	void (*done)(struct bt_conn *conn, int result);
+};
+
+/* The two functions of every description in conn_cmds[]. They need the table
+ * themselves, hence the declarations.
+ */
+static int conn_cmd_encode(struct net_buf *buf, struct bt_hci_cmd_op *op);
+static void conn_cmd_done(struct bt_hci_cmd_op *op, int result);
+
+#define CONN_CMD(_opcode, _encode, _done)                                                          \
+	{                                                                                          \
+		.desc = {                                                                          \
+			.opcode = (_opcode),                                                       \
+			.encode = conn_cmd_encode,                                                 \
+			.done = conn_cmd_done,                                                     \
+		},                                                                                 \
+		.encode = (_encode),                                                               \
+		.done = (_done),                                                                   \
+	}
+
+static int disconnect_encode(struct bt_conn *conn, struct net_buf *buf)
+{
+	struct bt_hci_cp_disconnect *cp;
+
+	/* The connection may have been disconnected, or returned to connected,
+	 * since the command was requested.
+	 */
+	if (conn->state != BT_CONN_DISCONNECTING) {
+		return -ENOTCONN;
+	}
+
+	cp = net_buf_add(buf, sizeof(*cp));
+	cp->handle = sys_cpu_to_le16(conn->handle);
+	cp->reason = conn->disconnect_reason;
+
+	return 0;
+}
+
+/* Handle the result of the HCI Disconnect command. On success there is
+ * nothing to do, as the Disconnection Complete event follows.
+ */
+static void disconnect_done(struct bt_conn *conn, int result)
+{
+	if (result == BT_HCI_ERR_UNKNOWN_CONN_ID) {
+		/* The controller has lost the connection without reporting
+		 * it, unless hci_disconn_complete_prio() has changed the state
+		 * in the meantime. conn_state_swap() checks and changes the
+		 * state atomically, so that the teardown does not run twice.
+		 */
+		if (conn_state_swap(conn, BT_CONN_DISCONNECTING, BT_CONN_DISCONNECT_COMPLETE)) {
+			LOG_WRN("conn %p is unknown to the controller", conn);
+			conn->err = BT_HCI_ERR_UNKNOWN_CONN_ID;
+			conn_state_actions(conn, BT_CONN_DISCONNECTING,
+					   BT_CONN_DISCONNECT_COMPLETE);
+			bt_hci_conn_lost(conn);
+		}
+	} else if (result > 0 || result == -EIO || result == -ENOBUFS) {
+		/* Rejected by the controller, or never sent to it: the link
+		 * is still up, unless a disconnection has happened in the
+		 * meantime. Only the state is restored, without the entry
+		 * actions of BT_CONN_CONNECTED, which would set the
+		 * connection up again. No callback is called, as nothing
+		 * has changed for the application.
+		 */
+		if (conn_state_swap(conn, BT_CONN_DISCONNECTING, BT_CONN_CONNECTED)) {
+			LOG_WRN("Unable to disconnect %p (%d)", conn, result);
+
+			/* Let the connection resume sending, even if the
+			 * disconnect was due to a failure to send. The TX
+			 * processor removed it from its ready list while it was
+			 * not connected, so add it back.
+			 */
+			atomic_clear_bit(conn->flags, BT_CONN_TX_FAILED);
+			bt_conn_data_ready(conn);
+		}
+	} else {
+		/* Accepted by the controller: the Disconnection Complete
+		 * event finishes the disconnection. Otherwise the Host is
+		 * shutting down or has given up on the controller, and
+		 * bt_disable() cleans up the connection.
+		 */
+	}
+}
+
+static const struct conn_cmd conn_cmds[] = {
+	[BT_CONN_CMD_DISCONNECT - BT_CONN_CMD_FIRST] =
+		CONN_CMD(BT_HCI_OP_DISCONNECT, disconnect_encode, disconnect_done),
+};
+
+BUILD_ASSERT(ARRAY_SIZE(conn_cmds) == BT_CONN_CMD_BUSY - BT_CONN_CMD_FIRST,
+	     "Every BT_CONN_CMD_* flag of a command needs its entry");
+
+static const struct conn_cmd *conn_cmd_of(const struct bt_hci_cmd_op *op)
+{
+	return CONTAINER_OF(bt_hci_cmd_op_desc(op), struct conn_cmd, desc);
+}
+
+/* The state that a connection sends a command in. A disconnect request has
+ * taken the connection to BT_CONN_DISCONNECTING. Every other command is for a
+ * connection that is up, and waits while it is not: a disconnect that the
+ * controller rejects leaves it up.
+ */
+static bt_conn_state_t conn_cmd_state(int flag)
+{
+	return (flag == BT_CONN_CMD_DISCONNECT) ? BT_CONN_DISCONNECTING : BT_CONN_CONNECTED;
+}
+
+static bool conn_cmd_eligible(const struct bt_conn *conn, int flag)
+{
+	return conn->state == conn_cmd_state(flag);
+}
+
+/* Set the flag of a command if the connection is in the given state. The
+ * state is checked and the flag set with conn_state_lock held.
+ * bt_conn_set_state() writes the state with the same lock held, and clears
+ * the flags of a connection that is gone after that, see conn_cmds_cancel().
+ * A flag that is set here is therefore not left on such a connection.
+ *
+ * Returns true if the flag was set.
+ */
+static bool conn_cmd_flag_set(struct bt_conn *conn, int flag, bt_conn_state_t state)
+{
+	k_spinlock_key_t key;
+	bool is_set;
+
+	key = k_spin_lock(&conn_state_lock);
+
+	is_set = (conn->state == state);
+	if (is_set) {
+		atomic_set_bit(conn->flags, flag);
+	}
+
+	k_spin_unlock(&conn_state_lock, key);
+
+	return is_set;
+}
+
+static int conn_cmd_encode(struct net_buf *buf, struct bt_hci_cmd_op *op)
+{
+	/* The operation is pending, so its reference keeps the connection valid */
+	struct bt_conn *conn = CONTAINER_OF(op, struct bt_conn, cmd_op);
+	const struct conn_cmd *cmd = conn_cmd_of(op);
+	int flag = BT_CONN_CMD_FIRST + (int)(cmd - conn_cmds);
+
+	/* A disconnect was requested after the command got the operation, and
+	 * the HCI Disconnect command waits for the operation now. The command
+	 * is not sent while the connection is BT_CONN_DISCONNECTING. It gets
+	 * its flag back, so that conn_cmd_send_next() sends it if the
+	 * controller rejects the HCI Disconnect command, which takes the
+	 * connection back to BT_CONN_CONNECTED. A disconnection clears the
+	 * flag, see conn_cmds_cancel().
+	 */
+	if (flag != BT_CONN_CMD_DISCONNECT &&
+	    conn_cmd_flag_set(conn, flag, BT_CONN_DISCONNECTING)) {
+		return -ENOTCONN;
+	}
+
+	/* The command takes its parameters now, which covers a request made
+	 * while it waited for its turn: what is asked for from here on is
+	 * another command.
+	 */
+	atomic_clear_bit(conn->flags, flag);
+
+	return cmd->encode(conn, buf);
+}
+
+/* The first of the requested commands that the connection can send now */
+static int conn_cmd_next(const struct bt_conn *conn)
+{
+	for (int flag = BT_CONN_CMD_FIRST; flag < BT_CONN_CMD_BUSY; flag++) {
+		if (atomic_test_bit(conn->flags, flag) && conn_cmd_eligible(conn, flag)) {
+			return flag;
+		}
+	}
+
+	return -ENOENT;
+}
+
+/* Send the next of the commands that the connection has been asked for,
+ * unless one is on its way, the completion of which gets here again. The
+ * connection is borrowed from the caller.
+ */
+static int conn_cmd_send_next(struct bt_conn *conn)
+{
+	int err = 0;
+
+	do {
+		int flag;
+
+		if (atomic_test_and_set_bit(conn->flags, BT_CONN_CMD_BUSY)) {
+			return 0;
+		}
+
+		flag = conn_cmd_next(conn);
+		if (flag >= 0) {
+			/* Cleared here as well as by the encoder: a command
+			 * that is given up before it is encoded is reported to
+			 * its done function, and is not to be sent after that.
+			 */
+			atomic_clear_bit(conn->flags, flag);
+			err = conn_hci_send(conn, &conn_cmds[flag - BT_CONN_CMD_FIRST].desc);
+			if (err == 0) {
+				return 0;
+			}
+		}
+
+		atomic_clear_bit(conn->flags, BT_CONN_CMD_BUSY);
+
+		/* A request that found the flag set in the meantime has left
+		 * its command to this call.
+		 */
+	} while (err == 0 && conn_cmd_next(conn) >= 0);
+
+	return err;
+}
+
+static void conn_cmd_done(struct bt_hci_cmd_op *op, int result)
+{
+	const struct conn_cmd *cmd = conn_cmd_of(op);
+	/* Takes over the operation's reference, which is released below */
+	struct bt_conn *conn = conn_hci_take(op);
+
+	/* Apply the policy of a synchronous command to the negative results,
+	 * such as a controller that has stopped responding. Keep -ECANCELED,
+	 * from a command that was cancelled or no longer applied when it was
+	 * encoded, and the HCI status values for the done function.
+	 */
+	if (result < 0 && result != -ECANCELED) {
+		result = bt_hci_cmd_op_result(op, result);
+	}
+
+	if (cmd->done != NULL) {
+		cmd->done(conn, result);
+	} else if (result > 0) {
+		LOG_WRN("opcode 0x%04x failed for %p (%d)", cmd->desc.opcode, conn, result);
+	} else {
+		/* Sent, no longer wanted, or failed and logged */
+	}
+
+	/* The operation is free for the next command of the connection,
+	 * which gets a reference of its own.
+	 */
+	atomic_clear_bit(conn->flags, BT_CONN_CMD_BUSY);
+	if (conn_cmd_send_next(conn) != 0) {
+		/* Nothing is sent any more, see conn_cmd_request() */
+		conn_cmds_clear(conn);
+	}
+
+	/* This may be the last reference */
+	bt_conn_unref(conn);
+}
+
+/* Have the connection send one of its commands, BT_CONN_CMD_*. It is sent
+ * when the commands that the connection was asked for before, and those that
+ * come before it in the order of the flags, have got their responses. Its
+ * parameters are taken from the connection when it is sent, so a command that
+ * is requested again before that is sent once. One that is given up before
+ * that is reported to its done function and not sent. Neither blocks nor
+ * allocates.
+ * The connection is borrowed from the caller, which may release its reference
+ * once the call has returned: the command that is on its way holds one of its
+ * own, see conn_hci_send(), and its completion sends the next.
+ *
+ * Returns 0 once the command has been sent or waits for its turn, -ENOTCONN
+ * if the connection is not in the state for it, and -EHOSTDOWN if the HCI
+ * transport is closed, in which case nothing is sent.
+ *
+ * A command that still waits for its turn when the HCI transport is closed,
+ * or when the controller is given up on, is dropped without its done function
+ * being called: bt_disable() is what follows, and the connection goes with it.
+ */
+static int conn_cmd_request(struct bt_conn *conn, int flag)
+{
+	int err;
+
+	__ASSERT(conn_cmds[flag - BT_CONN_CMD_FIRST].encode != NULL,
+		 "Command %d of a connection is not part of this build", flag);
+
+	if (!conn_cmd_flag_set(conn, flag, conn_cmd_state(flag))) {
+		return -ENOTCONN;
+	}
+
+	err = conn_cmd_send_next(conn);
+	if (err != 0) {
+		atomic_clear_bit(conn->flags, flag);
+	}
+
+	return err;
+}
+
 static int do_phy_update(struct bt_conn *conn)
 {
 	uint8_t phy, pref;
@@ -2494,120 +2853,6 @@ static bool disconnect_reason_valid(uint8_t reason)
 	}
 }
 
-/* Change the state from "from" to "to", but only if the state is still
- * "from". Disconnection Complete is handled in the priority receive path,
- * which can preempt this thread between a check and a write of the state,
- * and moves the connection to BT_CONN_DISCONNECT_COMPLETE.
- * bt_conn_set_state() holds the same lock when it writes the state.
- */
-static bool conn_state_swap(struct bt_conn *conn, bt_conn_state_t from, bt_conn_state_t to)
-{
-	k_spinlock_key_t key;
-	bool swapped;
-
-	key = k_spin_lock(&conn_state_lock);
-
-	swapped = (conn->state == from);
-	if (swapped) {
-		conn->state = to;
-	}
-
-	k_spin_unlock(&conn_state_lock, key);
-
-	if (swapped) {
-		LOG_DBG("%s -> %s", state2str(from), state2str(to));
-	}
-
-	return swapped;
-}
-
-static int disconnect_encode(struct net_buf *buf, struct bt_hci_cmd_op *op)
-{
-	/* The operation is pending, so its reference keeps the connection valid */
-	const struct bt_conn *conn = CONTAINER_OF(op, struct bt_conn, disconnect_op);
-	struct bt_hci_cp_disconnect *cp;
-
-	/* The connection may have been disconnected, or returned to connected,
-	 * since the request was queued.
-	 */
-	if (conn->state != BT_CONN_DISCONNECTING) {
-		return -ENOTCONN;
-	}
-
-	cp = net_buf_add(buf, sizeof(*cp));
-	cp->handle = sys_cpu_to_le16(conn->handle);
-	cp->reason = conn->disconnect_reason;
-
-	return 0;
-}
-
-/* Handle the result of the HCI Disconnect command. On success there is
- * nothing to do, as the Disconnection Complete event follows.
- */
-static void disconnect_done(struct bt_hci_cmd_op *op, int result)
-{
-	/* Takes over the operation's reference, which is released below */
-	struct bt_conn *conn = conn_hci_take(op);
-
-	/* Apply the policy of a synchronous Disconnect to the negative
-	 * results, such as a controller that has stopped responding. Keep
-	 * -ECANCELED, from a request that was cancelled or no longer applied
-	 * when it was encoded, and the HCI status values for the checks below.
-	 */
-	if (result < 0 && result != -ECANCELED) {
-		result = bt_hci_cmd_op_result(op, result);
-	}
-
-	if (result == BT_HCI_ERR_UNKNOWN_CONN_ID) {
-		/* The controller has lost the connection without reporting
-		 * it, unless hci_disconn_complete_prio() has changed the state
-		 * in the meantime. conn_state_swap() checks and changes the
-		 * state atomically, so that the teardown does not run twice.
-		 */
-		if (conn_state_swap(conn, BT_CONN_DISCONNECTING, BT_CONN_DISCONNECT_COMPLETE)) {
-			LOG_WRN("conn %p is unknown to the controller", conn);
-			conn->err = BT_HCI_ERR_UNKNOWN_CONN_ID;
-			conn_state_actions(conn, BT_CONN_DISCONNECTING,
-					   BT_CONN_DISCONNECT_COMPLETE);
-			bt_hci_conn_lost(conn);
-		}
-	} else if (result > 0 || result == -EIO || result == -ENOBUFS) {
-		/* Rejected by the controller, or never sent to it: the link
-		 * is still up, unless a disconnection has happened in the
-		 * meantime. Only the state is restored, without the entry
-		 * actions of BT_CONN_CONNECTED, which would set the
-		 * connection up again. No callback is called, as nothing
-		 * has changed for the application.
-		 */
-		if (conn_state_swap(conn, BT_CONN_DISCONNECTING, BT_CONN_CONNECTED)) {
-			LOG_WRN("Unable to disconnect %p (%d)", conn, result);
-
-			/* Let the connection resume sending, even if the
-			 * disconnect was due to a failure to send. The TX
-			 * processor removed it from its ready list while it was
-			 * not connected, so add it back.
-			 */
-			atomic_clear_bit(conn->flags, BT_CONN_TX_FAILED);
-			bt_conn_data_ready(conn);
-		}
-	} else {
-		/* Accepted by the controller: the Disconnection Complete
-		 * event finishes the disconnection. Otherwise the Host is
-		 * shutting down or has given up on the controller, and
-		 * bt_disable() cleans up the connection.
-		 */
-	}
-
-	/* This may be the last reference */
-	bt_conn_unref(conn);
-}
-
-static const struct bt_hci_cmd_desc disconnect_cmd = {
-	.opcode = BT_HCI_OP_DISCONNECT,
-	.encode = disconnect_encode,
-	.done = disconnect_done,
-};
-
 static int conn_disconnect(struct bt_conn *conn, uint8_t reason)
 {
 	int err;
@@ -2630,7 +2875,7 @@ static int conn_disconnect(struct bt_conn *conn, uint8_t reason)
 	}
 
 	/* Set up the state and the reason, which the completion relies on,
-	 * before the request is queued, as it may complete immediately. The
+	 * before the command is requested, as it may complete immediately. The
 	 * state is only changed if the connection is still connected: it may
 	 * have been disconnected after the caller found it connected.
 	 */
@@ -2640,21 +2885,12 @@ static int conn_disconnect(struct bt_conn *conn, uint8_t reason)
 
 	conn->disconnect_reason = reason;
 
-	err = conn_hci_send(conn, &disconnect_cmd);
-	if (err == 0) {
-		return 0;
-	}
-
-	if (err == -EBUSY) {
-		/* A disconnect has already been requested */
-		return 0;
-	}
-
-	/* Nothing was queued. If the state is no longer DISCONNECTING, the
-	 * connection was disconnected in the meantime, and the caller is told
-	 * so.
-	 */
-	if (!conn_state_swap(conn, BT_CONN_DISCONNECTING, BT_CONN_CONNECTED)) {
+	err = conn_cmd_request(conn, BT_CONN_CMD_DISCONNECT);
+	if (err != 0 && !conn_state_swap(conn, BT_CONN_DISCONNECTING, BT_CONN_CONNECTED)) {
+		/* Nothing is sent. If the state is no longer DISCONNECTING,
+		 * the connection was disconnected in the meantime, and the
+		 * caller is told so.
+		 */
 		err = -ENOTCONN;
 	}
 
