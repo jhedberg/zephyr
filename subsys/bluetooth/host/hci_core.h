@@ -529,16 +529,12 @@ struct bt_dev {
 	sys_slist_t		cmd_tx_queue;
 	struct k_spinlock	cmd_lock;
 
-#if defined(CONFIG_BT_CONN)
 	/* cmd_op_queue holds the asynchronous commands that wait for a
 	 * command buffer, and cmd_done_list those whose completion callback
-	 * has not run yet. Both are protected by cmd_lock. They are only
-	 * built with CONFIG_BT_CONN, as the only user so far is the HCI
-	 * Disconnect of a connection, see conn_hci_send() in conn.c.
+	 * has not run yet. Both are protected by cmd_lock.
 	 */
 	sys_slist_t		cmd_op_queue;
 	sys_slist_t		cmd_done_list;
-#endif /* CONFIG_BT_CONN */
 
 	const struct device *hci;
 
