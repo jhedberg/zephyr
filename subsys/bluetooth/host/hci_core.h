@@ -22,6 +22,7 @@
 #include <zephyr/sys/util_macro.h>
 
 #include "decision_internal.h"
+#include "hci_cmd_op.h"
 
 /* LL connection parameters */
 #define LE_CONN_LATENCY		0x0000
@@ -352,6 +353,11 @@ struct bt_dev_le {
 #if defined(CONFIG_BT_CONN)
 	/* Controller buffer information */
 	uint16_t		acl_mtu;
+#if defined(CONFIG_BT_AUTO_DATA_LEN_UPDATE)
+	/* What HCI LE Read Maximum Data Length gave at initialization */
+	uint16_t		max_tx_octets;
+	uint16_t		max_tx_time;
+#endif /* CONFIG_BT_AUTO_DATA_LEN_UPDATE */
 	struct k_sem		acl_pkts;
 #endif /* CONFIG_BT_CONN */
 #if defined(CONFIG_BT_ISO)
@@ -598,6 +604,53 @@ struct bt_dev {
 	 */
 	bool			cmd_rsp_applying;
 
+	/* The asynchronous enable that is on its way. Only bt_enable() writes
+	 * it, and only bt_init_stage_done() and init_work() in hci_core.c
+	 * read it until the enable has completed.
+	 */
+	struct {
+		/* What the sequences of the stages are sent with */
+		struct bt_hci_cmd_op op;
+		/* Told the result */
+		bt_ready_cb_t ready_cb;
+		/* The result, which init_work() ends the enable with */
+		int err;
+		/* Index into init_stages in hci_core.c */
+		uint8_t stage;
+	} enabling;
+
+#if defined(CONFIG_BT_HCI_VS)
+	/* What bt_enable() finds out about the vendor HCI extensions of the
+	 * controller, see vs_detect_encode() in hci_core.c
+	 */
+	struct {
+		/* With CONFIG_BT_HCI_VS_EXT_DETECT: the controller has a
+		 * public address
+		 */
+		bool detected;
+		/* The controller has the extensions */
+		bool available;
+	} vs_init;
+#endif /* CONFIG_BT_HCI_VS */
+
+	/* The identities that bt_enable() takes from the controller, see
+	 * id_init_wanted() in id.c
+	 */
+	struct {
+		/* The identities have been read from the controller */
+		bool read;
+		/* The identity is a random one that the controller is given
+		 * at the end
+		 */
+		bool random;
+#if defined(CONFIG_BT_PRIVACY) && defined(CONFIG_BT_HCI_VS)
+		/* The identity roots that the IRKs of the identities read
+		 * are made from
+		 */
+		uint8_t ir[CONFIG_BT_ID_MAX][16];
+#endif /* CONFIG_BT_PRIVACY && CONFIG_BT_HCI_VS */
+	} id_init;
+
 	const struct device *hci;
 
 #if defined(CONFIG_BT_PRIVACY)
@@ -742,6 +795,13 @@ struct bt_keys *bt_id_find_conflict(struct bt_keys *candidate);
 
 int bt_setup_random_id_addr(void);
 int bt_setup_public_id_addr(void);
+
+struct bt_hci_cmd_op;
+
+/* Completion callback of the sequences of commands that bt_enable() goes
+ * through, see init_stages in hci_core.c
+ */
+void bt_init_stage_done(struct bt_hci_cmd_op *op, int result);
 
 void bt_finalize_init(int err);
 
