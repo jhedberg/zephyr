@@ -547,12 +547,9 @@ struct bt_dev {
 	/* The command deadline, see cmd_deadline_expired() in hci_core.c */
 	struct k_timer		cmd_deadline;
 
-#if defined(CONFIG_BT_CONN)
 	/* cmd_op_queue holds the asynchronous commands that wait for a
 	 * command buffer, and cmd_done_list those whose completion callback
-	 * has not run yet. Both are protected by cmd_lock. They are only
-	 * built with CONFIG_BT_CONN, as the only user so far is the HCI
-	 * Disconnect of a connection, see conn_hci_send() in conn.c.
+	 * has not run yet. Both are protected by cmd_lock.
 	 */
 	sys_slist_t		cmd_op_queue;
 	sys_slist_t		cmd_done_list;
@@ -600,7 +597,6 @@ struct bt_dev {
 	 * cmd_lock.
 	 */
 	bool			cmd_rsp_applying;
-#endif /* CONFIG_BT_CONN */
 
 	const struct device *hci;
 

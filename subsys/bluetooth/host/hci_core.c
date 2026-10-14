@@ -170,16 +170,12 @@ static void bt_workq_start(void)
 
 static void init_work(struct k_work *work);
 static void cmd_deadline_expired(struct k_timer *timer);
-#if defined(CONFIG_BT_CONN)
 static void cmd_done_handler(struct k_work *work);
-#endif /* CONFIG_BT_CONN */
 
 struct bt_dev bt_dev = {
 	.init          = Z_WORK_INITIALIZER(init_work),
 	.cmd_deadline  = Z_TIMER_INITIALIZER(bt_dev.cmd_deadline, cmd_deadline_expired, NULL),
-#if defined(CONFIG_BT_CONN)
 	.cmd_done_work = Z_WORK_INITIALIZER(cmd_done_handler),
-#endif /* CONFIG_BT_CONN */
 #if defined(CONFIG_BT_PRIVACY)
 	.rpa_timeout   = CONFIG_BT_RPA_TIMEOUT,
 	.rpa_update_timeout = CONFIG_BT_RPA_TIMEOUT,
@@ -232,10 +228,8 @@ struct cmd_data {
 	/** Used by bt_hci_cmd_send_sync. */
 	struct k_sem *sync;
 
-#if defined(CONFIG_BT_CONN)
 	/** Asynchronous operation that the buffer was encoded for, if any */
 	struct bt_hci_cmd_op *op;
-#endif /* CONFIG_BT_CONN */
 };
 
 static struct cmd_data cmd_data[BT_BUF_CMD_TX_COUNT];
@@ -243,7 +237,6 @@ static struct cmd_data cmd_data[BT_BUF_CMD_TX_COUNT];
 #define cmd(buf) (&cmd_data[net_buf_id(buf)])
 #define acl(buf) ((struct bt_conn_rx *)net_buf_user_data(buf))
 
-#if defined(CONFIG_BT_CONN)
 /* Whether asynchronous commands wait for a command buffer */
 static bool cmd_ops_queued(void)
 {
@@ -255,17 +248,6 @@ static void cmd_op_clear(struct net_buf *buf)
 {
 	cmd(buf)->op = NULL;
 }
-#else
-static bool cmd_ops_queued(void)
-{
-	return false;
-}
-
-static void cmd_op_clear(struct net_buf *buf)
-{
-	ARG_UNUSED(buf);
-}
-#endif /* CONFIG_BT_CONN */
 
 static bool drv_quirk_no_reset(void)
 {
@@ -352,7 +334,6 @@ static void cmd_deadline_start(void)
  * command complete or command status.
  */
 #define CMD_BUF_SIZE MAX(BT_BUF_EVT_RX_SIZE, BT_BUF_CMD_TX_SIZE)
-#if defined(CONFIG_BT_CONN)
 static bool cmd_seq_waiting(void);
 
 static void hci_cmd_pool_destroy(struct net_buf *buf)
@@ -410,9 +391,6 @@ static void hci_cmd_pool_destroy(struct net_buf *buf)
 }
 
 #define HCI_CMD_POOL_DESTROY hci_cmd_pool_destroy
-#else
-#define HCI_CMD_POOL_DESTROY NULL
-#endif /* CONFIG_BT_CONN */
 
 NET_BUF_POOL_FIXED_DEFINE(hci_cmd_pool, BT_BUF_CMD_TX_COUNT, CMD_BUF_SIZE, 0, HCI_CMD_POOL_DESTROY);
 
@@ -610,7 +588,6 @@ struct net_buf *bt_hci_cmd_alloc(k_timeout_t timeout)
 	return buf;
 }
 
-#if defined(CONFIG_BT_CONN)
 /* Asynchronous HCI command operations. An operation is caller-owned storage
  * for one command. It is queued without a command buffer, the TX processor
  * gives it a buffer and encodes its parameters, and from then on it is sent
@@ -855,31 +832,6 @@ static int cmd_op_rsp(struct bt_hci_cmd_op *op, const struct bt_hci_cmd_step *st
 
 	return err;
 }
-#else
-static struct bt_hci_cmd_op *cmd_op_detach(struct net_buf *buf)
-{
-	ARG_UNUSED(buf);
-
-	return NULL;
-}
-
-static void cmd_op_sent(struct net_buf *buf)
-{
-	ARG_UNUSED(buf);
-}
-
-static void cmd_op_complete(struct bt_hci_cmd_op *op, int result)
-{
-	ARGS_UNUSED(op, result);
-}
-
-static int cmd_op_rsp(struct bt_hci_cmd_op *op, uint8_t status, struct net_buf *evt)
-{
-	ARGS_UNUSED(op, evt);
-
-	return status;
-}
-#endif /* CONFIG_BT_CONN */
 
 /* Remove and return the outstanding command (bt_dev.sent_cmd). If buf is not
  * NULL, the command is only removed if it is buf. Returns NULL if there is no
@@ -1015,7 +967,6 @@ static bool cmd_tx_queue_put(struct net_buf *buf)
 	return open;
 }
 
-#if defined(CONFIG_BT_CONN)
 /* Start with no asynchronous command waiting for a buffer */
 static void cmd_ops_init(void)
 {
@@ -1208,43 +1159,6 @@ static void cmd_seq_sent(void)
 		bt_dev.cmd_seq_ahead--;
 	}
 }
-#else
-static void cmd_ops_init(void)
-{
-}
-
-static void cmd_ops_hold(bool hold)
-{
-	ARG_UNUSED(hold);
-}
-
-static struct net_buf *cmd_ops_purge_take(sys_slist_t *queue, sys_slist_t *buffered,
-					  sys_slist_t *ops)
-{
-	ARGS_UNUSED(queue, buffered, ops);
-
-	return NULL;
-}
-
-static void cmd_op_buf_free(struct net_buf *kept)
-{
-	ARG_UNUSED(kept);
-}
-
-static void cmd_ops_purge_complete(sys_slist_t *buffered, sys_slist_t *ops, int err)
-{
-	ARGS_UNUSED(buffered, ops, err);
-}
-
-static struct bt_hci_cmd_op *cmd_seq_give_up(void)
-{
-	return NULL;
-}
-
-static void cmd_seq_sent(void)
-{
-}
-#endif /* CONFIG_BT_CONN */
 
 /* Drop every queued command and complete each one with err. Used when the
  * HCI transport has been closed, when the Host has given up on the
@@ -1459,7 +1373,6 @@ int bt_hci_cmd_send(uint16_t opcode, struct net_buf *buf)
 	return 0;
 }
 
-#if defined(CONFIG_BT_CONN)
 /* Put the command that an operation is at into the buffer, which for a
  * sequence is the first of its remaining steps that has something to send.
  * Called on the TX processor without cmd_lock, as the encoders are code of
@@ -2001,38 +1914,6 @@ int bt_hci_cmd_op_cancel(struct bt_hci_cmd_op *op)
 
 	return 0;
 }
-#else
-static void cmd_rsp_taken(void)
-{
-}
-
-static void cmd_rsp_applied(void)
-{
-}
-
-static void cmd_ops_dispatch(void)
-{
-}
-
-static bool cmd_seq_lets(const struct net_buf *buf)
-{
-	ARG_UNUSED(buf);
-
-	return true;
-}
-
-static void cmd_op_applied(const struct bt_hci_cmd_op *op)
-{
-	ARG_UNUSED(op);
-}
-
-static int cmd_op_continue(struct bt_hci_cmd_op *op)
-{
-	ARG_UNUSED(op);
-
-	return 1;
-}
-#endif /* CONFIG_BT_CONN */
 
 /* A command timed out while Bluetooth is being enabled, and the Controller
  * has not sent anything since the transport was opened: it is missing,
@@ -2219,7 +2100,6 @@ int bt_hci_cmd_send_sync(uint16_t opcode, struct net_buf *buf,
 	return 0;
 }
 
-#if defined(CONFIG_BT_CONN)
 int bt_hci_cmd_op_result(const struct bt_hci_cmd_op *op, int result)
 {
 	uint16_t opcode = cmd_op_opcode(op);
@@ -2259,7 +2139,6 @@ int bt_hci_cmd_wait(struct bt_hci_cmd_future *future)
 	/* The operation belongs to the caller again */
 	return bt_hci_cmd_op_result(&future->op, future->result);
 }
-#endif /* CONFIG_BT_CONN */
 
 int bt_hci_le_rand(void *buffer, size_t len)
 {
