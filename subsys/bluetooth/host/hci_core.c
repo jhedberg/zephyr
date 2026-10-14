@@ -813,22 +813,37 @@ static int cmd_op_rsp(struct bt_hci_cmd_op *op, const struct bt_hci_cmd_step *st
 		      uint8_t status, struct net_buf *evt)
 {
 	bt_hci_cmd_rsp_t rsp = (step != NULL) ? step->rsp : op->desc->rsp;
-	int err;
+	int err = 0;
 
 	op->status = status;
 
-	if (status != BT_HCI_ERR_SUCCESS || rsp == NULL) {
-		return status;
+	if (status != BT_HCI_ERR_SUCCESS) {
+		if (step == NULL || (step->flags & BT_HCI_CMD_STEP_OPTIONAL) == 0U) {
+			return status;
+		}
+
+		LOG_DBG("opcode 0x%04x status 0x%02x %s, going on", cmd_op_opcode(op), status,
+			bt_hci_err_to_str(status));
 	}
 
-	if (step != NULL && evt->len < step->rp_len) {
-		LOG_ERR("opcode 0x%04x: %u bytes of return parameters, expected %u",
-			step->opcode, evt->len, step->rp_len);
-		return -EMSGSIZE;
+	if (rsp != NULL) {
+		if (status == BT_HCI_ERR_SUCCESS && step != NULL && evt->len < step->rp_len) {
+			LOG_ERR("opcode 0x%04x: %u bytes of return parameters, expected %u",
+				step->opcode, evt->len, step->rp_len);
+			return -EMSGSIZE;
+		}
+
+		err = rsp(op, evt);
+		__ASSERT(err <= 0, "Handler of opcode 0x%04x returned %d", cmd_op_opcode(op), err);
 	}
 
-	err = rsp(op, evt);
-	__ASSERT(err <= 0, "Handler of opcode 0x%04x returned %d", cmd_op_opcode(op), err);
+	/* The handler of an optional step has been told of the refusal, which is
+	 * not what the sequence completes with unless the handler has ended it:
+	 * bt_hci_cmd_op_status() then still returns the refusal.
+	 */
+	if (err == 0) {
+		op->status = BT_HCI_ERR_SUCCESS;
+	}
 
 	return err;
 }

@@ -52,8 +52,9 @@ typedef int (*bt_hci_cmd_encode_t)(struct net_buf *buf, struct bt_hci_cmd_op *op
 
 /** @brief Handler of the return parameters of an asynchronous HCI command.
  *
- *  Called when the controller has responded to the command with success. For
- *  a Command Complete event, @p rp holds its return parameters, starting with
+ *  Called when the controller has responded to the command with success, or
+ *  has refused the command of a step with BT_HCI_CMD_STEP_OPTIONAL. For a
+ *  Command Complete event, @p rp holds its return parameters, starting with
  *  the status; for a Command Status event, @p rp is empty. It is called before
  *  the command buffer is released and before the operation is handed back.
  *  bt_hci_cmd_op_status() already returns the status at this point.
@@ -161,6 +162,18 @@ struct bt_hci_cmd_op {
  */
 #define BT_HCI_CMD_SKIP 1
 
+/** @brief Flag of a step whose command may fail.
+ *
+ *  For a command that the controller need not support. When the controller
+ *  refuses the command of the step, the handler of the step is told, with
+ *  the status in bt_hci_cmd_op_status() and the return parameters that came
+ *  with the refusal, and unless it ends the sequence, the sequence goes on
+ *  with the next step as after a success: the refusal is not what the
+ *  sequence completes with. A failure of another kind, such as a timeout,
+ *  still ends the sequence.
+ */
+#define BT_HCI_CMD_STEP_OPTIONAL BIT(0)
+
 /** @brief One command of a sequence, see struct bt_hci_cmd_seq. */
 struct bt_hci_cmd_step {
 	/** Command OpCode */
@@ -171,6 +184,8 @@ struct bt_hci_cmd_step {
 	 *  handler is not called.
 	 */
 	uint8_t rp_len;
+	/** BT_HCI_CMD_STEP_OPTIONAL, or 0 */
+	uint8_t flags;
 	/** Parameter encoder, or NULL for a command without parameters. It
 	 *  may also return BT_HCI_CMD_SKIP, without having added anything,
 	 *  when the step has nothing to send: the sequence goes on with the
