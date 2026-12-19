@@ -8,10 +8,12 @@ project(host_cmd)
 
 target_sources(app PRIVATE
   src/driver.c
+  src/conn_cmds.c
   src/deadline.c
   src/disconnect.c
   src/op.c
   src/op_no_reset.c
+  src/seq.c
 )
 
 # The suites use internal headers of the Host

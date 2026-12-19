@@ -27,6 +27,9 @@
 
 #include "hci_cmd_op.h"
 
+/* The first of the BT_CONN_CMD_* flags that stand for a command */
+#define BT_CONN_CMD_FIRST BT_CONN_CMD_DISCONNECT
+
 typedef enum __packed {
 	BT_CONN_DISCONNECTED,         /* Disconnected, conn is completely down */
 	BT_CONN_DISCONNECT_COMPLETE,  /* Received disconn comp event, transition to DISCONNECTED */
@@ -83,7 +86,6 @@ enum {
 	BT_CONN_BR_PAIRING_INITIATOR,         /* local host starts authentication */
 	BT_CONN_CLEANUP,                      /* Disconnected, pending cleanup */
 	BT_CONN_TX_FAILED,                    /* Sending failed, pending disconnect */
-	BT_CONN_AUTO_INIT_PROCEDURES_DONE,    /* Auto-initiated procedures have run */
 	BT_CONN_PERIPHERAL_PARAM_UPDATE,      /* If periph param update timer fired */
 	BT_CONN_PERIPHERAL_PARAM_AUTO_UPDATE, /* If periph param auto update on timer fired */
 	BT_CONN_PERIPHERAL_PARAM_SET,         /* If periph param were set from app */
@@ -105,6 +107,21 @@ enum {
 	BT_CONN_CTE_TX_PARAMS_SET,            /* CTE transmission parameters are set */
 	BT_CONN_CTE_REQ_ENABLED,              /* CTE request procedure is enabled */
 	BT_CONN_CTE_RSP_ENABLED,              /* CTE response procedure is enabled */
+
+	/* The HCI commands that the connection sends through its one command
+	 * operation. A flag is set from when its command is asked for until
+	 * the command is handed to the operation, and by a request that comes
+	 * after that until the command takes its parameters. When several are
+	 * set, their commands are sent in the order that they have here.
+	 */
+	BT_CONN_CMD_DISCONNECT,               /* HCI Disconnect */
+	BT_CONN_CMD_REMOTE_FEATURES,          /* HCI LE Read Remote Features */
+	BT_CONN_CMD_REMOTE_VERSION,           /* HCI Read Remote Version Information */
+	BT_CONN_CMD_AUTO_PHY,                 /* HCI LE Set PHY, to the automatic preference */
+	BT_CONN_CMD_AUTO_FRAME_SPACE,         /* HCI LE Frame Space Update, to the lowest spacing */
+	BT_CONN_CMD_AUTO_DATA_LEN,            /* HCI LE Set Data Length, to the maximum */
+	BT_CONN_CMD_CONN_UPDATE,              /* HCI LE Connection Update */
+	BT_CONN_CMD_BUSY,                     /* One of the commands is on its way */
 
 	/* Total number of flags - must be at the end of the enum */
 	BT_CONN_NUM_FLAGS,
@@ -284,7 +301,7 @@ struct bt_conn {
 	/* Connection error or reason for disconnect */
 	uint8_t			err;
 
-	/* Reason code that disconnect_op sends to the controller */
+	/* Reason code that the HCI Disconnect command sends to the controller */
 	uint8_t			disconnect_reason;
 
 	bt_conn_state_t state;
@@ -326,11 +343,11 @@ struct bt_conn {
 	 */
 	struct k_work_delayable	deferred_work;
 
-	/* The operation that sends the HCI Disconnect command of this
-	 * connection. While the operation is pending it owns a reference to the
-	 * connection, see conn_hci_send().
+	/* The operation that sends the HCI commands of this connection, one of
+	 * BT_CONN_CMD_* at a time. While the operation is pending it owns a
+	 * reference to the connection, see conn_hci_send().
 	 */
-	struct bt_hci_cmd_op	disconnect_op;
+	struct bt_hci_cmd_op	cmd_op;
 
 	union {
 		struct bt_conn_le	le;
@@ -559,8 +576,32 @@ void bt_conn_br_role_changed(struct bt_conn *conn, uint8_t status);
 
 void bt_conn_br_packet_type_changed(struct bt_conn *conn, uint8_t status, uint16_t packet_type);
 
+/* Send an HCI LE Connection Update command and wait for the response of
+ * the controller, which is returned as by bt_hci_cmd_send_sync(). -ENOTCONN
+ * if the connection is gone.
+ */
 int bt_conn_le_conn_update(struct bt_conn *conn,
 			   const struct bt_le_conn_param *param);
+
+/* The same for an update that the Host starts on its own and that nobody
+ * waits for. The call does not wait for the controller or for a command
+ * buffer. It takes the host lock (bt_dev_lock()) to copy the parameters into
+ * the connection, so they need not outlast the call. Of several requests
+ * that have not been sent yet the last one counts, and a refusal of the
+ * controller is logged. The request holds a reference to the connection of
+ * its own, so the caller may release its reference once the call has
+ * returned.
+ */
+int bt_conn_le_conn_update_nowait(struct bt_conn *conn, const struct bt_le_conn_param *param);
+
+/* Whether an update that bt_conn_le_conn_update_nowait() was asked for is
+ * pending: from the request until the done function of its command is called,
+ * which is after the controller has responded to the command or the command
+ * has been given up. Called with the host lock (bt_dev_lock()) held: the
+ * request, and the step from the request to the operation of the connection,
+ * are made with that lock held.
+ */
+bool bt_conn_le_conn_update_is_pending(const struct bt_conn *conn);
 
 void bt_conn_notify_remote_info(struct bt_conn *conn);
 
