@@ -997,6 +997,15 @@ static ZTEST(cmd_op, test_no_buffer)
 	(void)test_cmd_bufs_hold();
 	zassert_ok(bt_hci_cmd_send_future(&req, &param_cmd), "Sending the operation failed");
 
+	/* A credit brings the operation no buffer, and does not give it more
+	 * time: neither one that the Host already has, nor one that the
+	 * controller has taken back and grants again.
+	 */
+	(void)k_sleep(K_MSEC(TEST_DEADLINE_MS / 2));
+	test_credit_grant();
+	test_credit_revoke();
+	test_credit_grant();
+
 	zassert_ok(test_future_wait(&req, TEST_PAST_DEADLINE), "The future was not resolved");
 	waited = k_uptime_get() - start;
 	zassert_equal(req.result, -ENOBUFS, "The result is %d", req.result);
@@ -1088,6 +1097,47 @@ static ZTEST(cmd_op, test_cancel_encoded_without_credit)
 	zassert_ok(bt_hci_cmd_send_sync(TEST_OPCODE, NULL, NULL),
 		   "The Host gave up on a controller that owed it nothing");
 	zassert_equal(test_cmd.count, 2U, "The controller got %u commands", test_cmd.count);
+}
+
+/* An operation has its buffer but no credit, and a second one waits for a
+ * buffer. The deadline is held against the controller, which a buffer that is
+ * freed in the meantime does not change: the Host gives up on the controller
+ * when the time of the first operation has passed.
+ */
+static ZTEST(cmd_op, test_freed_buffer_without_credit)
+{
+	static struct bt_hci_cmd_future second;
+	unsigned int held;
+	int64_t start;
+	int64_t waited;
+
+	/* The controller responds, and takes no further command */
+	test_cmd.ncmd = 0U;
+	zassert_ok(bt_hci_cmd_send_sync(TEST_OPCODE, NULL, NULL), "The command failed");
+
+	start = k_uptime_get();
+	zassert_ok(bt_hci_cmd_send_future(&req, &param_cmd), "Sending the operation failed");
+	test_settle();
+	zassert_equal(encode_count, 1U, "The operation got no buffer");
+
+	held = test_cmd_bufs_hold();
+	zassert_true(held > 0U, "No command buffer left to free");
+	zassert_ok(bt_hci_cmd_send_future(&second, &plain_cmd),
+		   "Sending the second operation failed");
+
+	(void)k_sleep(K_MSEC(TEST_DEADLINE_MS / 2));
+	net_buf_unref(test_cmd_bufs[0]);
+	test_cmd_bufs[0] = NULL;
+
+	zassert_ok(test_future_wait(&req, TEST_PAST_DEADLINE), "The future was not resolved");
+	waited = k_uptime_get() - start;
+	zassert_within(waited, TEST_DEADLINE_MS, TEST_DEADLINE_SLACK_MS,
+		       "The operation took %lld ms", waited);
+	zassert_equal(req.result, -EHOSTDOWN, "The result is %d", req.result);
+	zassert_ok(test_future_wait(&second, TEST_TIMEOUT), "The second future was not resolved");
+	zassert_equal(test_cmd.count, 1U, "The controller got %u commands", test_cmd.count);
+
+	recover();
 }
 
 /* The operations reach the controller in the order in which they were sent */
