@@ -221,8 +221,7 @@ static ZTEST(cmd_deadline, test_send_failure)
 }
 
 /* A command that gets no response ends with the deadline, and so does the one
- * queued behind it, whose sender is the system workqueue: the queue that
- * transmits commands when there is no TX processor thread. After that nothing
+ * queued behind it, whose sender is the system workqueue. After that nothing
  * is accepted, a response that still arrives completes nothing, and a disable
  * and enable cycle brings Bluetooth back.
  */
@@ -300,16 +299,12 @@ static ZTEST(cmd_deadline, test_no_credit)
 }
 
 /* A work item on the system workqueue waits for a command buffer while the
- * pool is held by a thread whose command is still to be sent. Without a TX
- * processor thread it is the system workqueue that sends the commands, so
- * that command is not sent and its buffer not freed. The deadline gives the
- * command up, not the controller.
+ * pool is held by a thread whose command is still to be sent. The TX
+ * processor sends that command, and its buffer goes to the work item.
  */
 static ZTEST(cmd_deadline, test_tx_held_up_by_alloc)
 {
 	unsigned int count;
-	int64_t start;
-	int64_t waited;
 	int err;
 
 	count = test_cmd_bufs_hold();
@@ -318,28 +313,14 @@ static ZTEST(cmd_deadline, test_tx_held_up_by_alloc)
 	zassert_true(k_work_submit(&alloc_work) >= 0, "Starting the work item failed");
 	zassert_ok(k_sem_take(&alloc_started, TEST_TIMEOUT), "The work item did not start");
 
-	start = k_uptime_get();
 	err = bt_hci_cmd_send_sync(TEST_OPCODE, net_buf_take(&test_cmd_bufs[0]), NULL);
-	waited = k_uptime_get() - start;
 
 	test_cmd_bufs_release();
 
 	zassert_ok(k_sem_take(&alloc_done, TEST_TIMEOUT), "The work item got no buffer");
 	zassert_ok(alloc_err, "The command of the work item gave %d", alloc_err);
 
-	if (IS_ENABLED(CONFIG_BT_TX_PROCESSOR_THREAD)) {
-		zassert_ok(err, "The command gave %d", err);
-		zassert_equal(test_cmd.count, 2U, "The controller got %u commands", test_cmd.count);
-		return;
-	}
-
-	zassert_equal(err, -ENOBUFS, "The command gave %d (!= %d)", err, -ENOBUFS);
-	zassert_within(waited, TEST_DEADLINE_MS, TEST_DEADLINE_SLACK_MS,
-		       "The command took %lld ms", waited);
-	zassert_equal(test_cmd.count, 1U, "The controller got %u commands", test_cmd.count);
-
-	/* The controller has not been given up on */
-	zassert_ok(bt_hci_cmd_send_sync(TEST_OPCODE, NULL, NULL), "The next command failed");
+	zassert_ok(err, "The command gave %d", err);
 	zassert_equal(test_cmd.count, 2U, "The controller got %u commands", test_cmd.count);
 }
 

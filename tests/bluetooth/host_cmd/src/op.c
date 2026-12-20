@@ -1225,14 +1225,12 @@ static ZTEST(cmd_op, test_callback_releases_object)
 	}
 }
 
-/* A synchronous sender on the system workqueue sends the commands that are
- * ahead of its own by itself where the TX processor shares that queue. It
- * leaves the operations alone: their encoders rely on the host lock, which it
- * does not hold.
+/* A handler on the system workqueue sends an operation and then a
+ * synchronous command. The encoder of the operation runs with the host lock
+ * held, which the handler does not hold.
  */
 static int syswq_send_err;
 static int syswq_sync_err;
-static unsigned int syswq_encode_count;
 
 static void syswq_sender_handler(struct k_work *work)
 {
@@ -1240,7 +1238,6 @@ static void syswq_sender_handler(struct k_work *work)
 
 	syswq_send_err = bt_hci_cmd_send_future(&req, &param_cmd);
 	syswq_sync_err = bt_hci_cmd_send_sync(TEST_OPCODE, NULL, NULL);
-	syswq_encode_count = encode_count;
 	k_sem_give(&work_done);
 }
 
@@ -1256,14 +1253,6 @@ static ZTEST(cmd_op, test_sender_on_system_workqueue)
 	zassert_equal(req.result, 0, "The result is %d", req.result);
 	zassert_equal(test_cmd.count, 2U, "The controller got %u commands", test_cmd.count);
 	zassert_false(has_encode_run_unlocked, "The encoder ran without the host lock");
-
-	if (!IS_ENABLED(CONFIG_BT_TX_PROCESSOR_THREAD)) {
-		zassert_equal(syswq_encode_count, 0U,
-			      "The operation was encoded by the synchronous sender");
-		zassert_equal(test_cmd_plen[0], 0U, "The operation overtook the sender");
-		zassert_equal(test_cmd_plen[1], 1U, "The operation had %u parameter bytes",
-			      test_cmd_plen[1]);
-	}
 }
 
 /* A sender on the system workqueue waits for a command buffer while an
@@ -1455,10 +1444,9 @@ static void waiter_handler(struct k_work *work)
 	k_sem_give(&work_done);
 }
 
-/* The wait works on the system workqueue too, where the TX processor runs in
- * one scenario of this suite: the waiter then gives the operation its buffer
- * and sends the command by itself. Nothing is free for it at first: the
- * controller has a command, and the pool has no buffer.
+/* The wait works on the system workqueue too. Nothing is free for the
+ * operation at first: the controller has a command, and the pool has no
+ * buffer.
  */
 static ZTEST(cmd_op, test_wait_on_system_workqueue)
 {

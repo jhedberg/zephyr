@@ -188,9 +188,9 @@ static ZTEST(cmd_op_no_reset, test_disable_hands_back_all)
 	test_cmd_pool_check();
 }
 
-/* A synchronous sender on the system workqueue waits for a command credit where
- * the TX processor shares that queue. Nothing that a controller without a reset
- * could send wakes it up during bt_disable(), so the disable has to.
+/* A synchronous sender on the system workqueue waits for its command, which
+ * waits for a command credit. Nothing that a controller without a reset could
+ * send completes the command during bt_disable(), so the disable has to.
  */
 static int disable_sender_err;
 
@@ -204,8 +204,6 @@ static void disable_sender_handler(struct k_work *work)
 
 static ZTEST(cmd_op_no_reset, test_disable_wakes_credit_waiter)
 {
-	Z_TEST_SKIP_IFDEF(CONFIG_BT_TX_PROCESSOR_THREAD);
-
 	/* Taken back at once: the Host handles the event in this call */
 	test_credit_revoke();
 
