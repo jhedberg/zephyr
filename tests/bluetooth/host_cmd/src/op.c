@@ -1216,6 +1216,54 @@ static ZTEST(cmd_op, test_sender_on_system_workqueue)
 	}
 }
 
+/* A sender on the system workqueue waits for a command buffer while an
+ * operation is queued. Without the TX processor thread the operation is given
+ * no buffer before the sender has returned, so the sender gets both buffers
+ * that would otherwise be kept for the operation: the one that is freed while
+ * it waits for the pool, and the one that its own first command frees.
+ */
+static int syswq_sync_errs[2];
+
+static void syswq_waiting_sender_handler(struct k_work *work)
+{
+	ARG_UNUSED(work);
+
+	syswq_send_err = bt_hci_cmd_send_future(&req, &param_cmd);
+
+	ARRAY_FOR_EACH(syswq_sync_errs, i) {
+		struct net_buf *buf = bt_hci_cmd_alloc(K_FOREVER);
+
+		syswq_sync_errs[i] = bt_hci_cmd_send_sync(TEST_OPCODE, buf, NULL);
+	}
+
+	k_sem_give(&work_done);
+}
+
+static ZTEST(cmd_op, test_sender_on_system_workqueue_waits_for_buffer)
+{
+	unsigned int held = test_cmd_bufs_hold();
+
+	k_work_init(&syswq_work, syswq_waiting_sender_handler);
+	zassert_true(k_work_submit(&syswq_work) >= 0, "Starting the sender failed");
+	test_settle();
+	zassert_equal(test_cmd.count, 0U, "A command was sent without a free buffer");
+
+	/* The one buffer that the sender and the operation have */
+	net_buf_unref(test_cmd_bufs[held - 1U]);
+	test_cmd_bufs[held - 1U] = NULL;
+
+	zassert_ok(k_sem_take(&work_done, TEST_TIMEOUT), "The sender did not finish");
+	zassert_ok(test_future_wait(&req, TEST_TIMEOUT), "The operation did not complete");
+	zassert_ok(syswq_send_err, "Sending the operation failed");
+	zassert_ok(syswq_sync_errs[0], "The first synchronous command failed");
+	zassert_ok(syswq_sync_errs[1], "The second synchronous command failed");
+	zassert_equal(req.result, 0, "The result is %d", req.result);
+	zassert_equal(test_cmd.count, 3U, "The controller got %u commands", test_cmd.count);
+
+	test_cmd_bufs_release();
+	test_cmd_pool_check();
+}
+
 /* The controller takes the command credit back before anything has used it:
  * what wakes up a synchronous sender does not let it send, and its command is
  * sent when the next credit comes. Where the TX processor shares the system
