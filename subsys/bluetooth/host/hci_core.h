@@ -511,9 +511,6 @@ struct bt_dev {
 	struct bt_dev_br	br;
 #endif
 
-	/* Number of commands controller can accept */
-	struct k_sem		ncmd_sem;
-
 	/* Last sent HCI command, protected by cmd_lock */
 	struct net_buf		*sent_cmd;
 
@@ -524,8 +521,20 @@ struct bt_dev {
 	sys_slist_t		cmd_tx_queue;
 	struct k_spinlock	cmd_lock;
 
-	/* The command deadline, see cmd_deadline_expired() in hci_core.c */
-	struct k_timer		cmd_deadline;
+	/* The controller accepts another command: the latest
+	 * Num_HCI_Command_Packets that it sent, in any Command Complete or
+	 * Command Status event, was not zero. Before the first such event
+	 * this is assumed to be true, unless CONFIG_BT_WAIT_NOP makes the
+	 * Host wait for that event, see bt_enable(). Protected by cmd_lock.
+	 */
+	bool			cmd_allowed;
+
+	/* The Host may send the next queued command: the controller accepts
+	 * one (cmd_allowed) and none is outstanding (sent_cmd). The TX
+	 * processor takes the credit when it sends a command. Protected by
+	 * cmd_lock.
+	 */
+	bool			cmd_credit;
 
 	/* cmd_deadline is running, or it has expired and its handler has not
 	 * finished yet. The remaining time of the timer cannot tell the
@@ -535,13 +544,8 @@ struct bt_dev {
 	 */
 	bool			cmd_deadline_active;
 
-	/* The controller accepts another command: the latest
-	 * Num_HCI_Command_Packets that it sent, in any Command Complete or
-	 * Command Status event, was not zero. Before the first such event
-	 * this is assumed to be true, unless CONFIG_BT_WAIT_NOP makes the
-	 * Host wait for that event, see bt_enable(). Protected by cmd_lock.
-	 */
-	bool			cmd_allowed;
+	/* The command deadline, see cmd_deadline_expired() in hci_core.c */
+	struct k_timer		cmd_deadline;
 
 #if defined(CONFIG_BT_CONN)
 	/* cmd_op_queue holds the asynchronous commands that wait for a

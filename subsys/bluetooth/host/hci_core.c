@@ -808,7 +808,6 @@ static struct net_buf *cmd_sent_take(struct net_buf *buf)
 {
 	k_spinlock_key_t key;
 	struct net_buf *sent;
-	bool has_credit = false;
 
 	key = k_spin_lock(&bt_dev.cmd_lock);
 
@@ -819,17 +818,15 @@ static struct net_buf *cmd_sent_take(struct net_buf *buf)
 		 * controller still accepts commands if it did when the
 		 * command was sent.
 		 */
-		has_credit = bt_dev.cmd_allowed;
+		if (bt_dev.cmd_allowed) {
+			bt_dev.cmd_credit = true;
+		}
 		cmd_deadline_restart();
 	} else {
 		sent = NULL;
 	}
 
 	k_spin_unlock(&bt_dev.cmd_lock, key);
-
-	if (has_credit) {
-		k_sem_give(&bt_dev.ncmd_sem);
-	}
 
 	return sent;
 }
@@ -843,7 +840,7 @@ static struct net_buf *cmd_sent_take(struct net_buf *buf)
  * controller would accept more: a response is matched to its command by
  * position and opcode alone, so if two commands with the same opcode were
  * sent, the response to the first one could complete the second one. The
- * credit (bt_dev.ncmd_sem) is therefore given only while no command is
+ * credit (bt_dev.cmd_credit) is therefore given only while no command is
  * outstanding (bt_dev.sent_cmd). While one is, the count is only recorded,
  * and the response to that command gives the credit based on its own count.
  */
@@ -858,6 +855,9 @@ static void cmd_credit_update(uint8_t ncmd)
 	was_waiting = cmd_waits_for_controller();
 	bt_dev.cmd_allowed = (ncmd > 0U);
 	has_credit = bt_dev.cmd_allowed && bt_dev.sent_cmd == NULL;
+	if (has_credit) {
+		bt_dev.cmd_credit = true;
+	}
 	if (was_waiting && !cmd_waits_for_controller()) {
 		/* Progress for a queued command that was waiting for the
 		 * credit. A credit that the Host already had, or that no
@@ -869,7 +869,6 @@ static void cmd_credit_update(uint8_t ncmd)
 	k_spin_unlock(&bt_dev.cmd_lock, key);
 
 	if (has_credit) {
-		k_sem_give(&bt_dev.ncmd_sem);
 		bt_tx_irq_raise();
 	}
 }
@@ -4204,7 +4203,7 @@ static void hci_cmd_complete(struct net_buf *buf)
 	LOG_DBG("opcode 0x%04x", rsp.opcode);
 
 	/* HOST_NUM_COMPLETED_PACKETS should not generate a response under normal operation.
-	 * The generation of this command ignores `ncmd_sem`, so should not be given here.
+	 * The generation of this command ignores the command credit, which is not given here.
 	 */
 	if (rsp.opcode == BT_HCI_OP_HOST_NUM_COMPLETED_PACKETS) {
 		LOG_WRN("Unexpected HOST_NUM_COMPLETED_PACKETS, status 0x%02x %s",
@@ -4861,8 +4860,8 @@ static void hci_event(struct net_buf *buf)
 	net_buf_unref(buf);
 }
 
-/* Pass the next queued command to the driver. The caller has taken the
- * command credit.
+/* Pass the next queued command to the driver, if the Host has the command
+ * credit (bt_dev.cmd_credit). The credit is taken with it.
  */
 static bool hci_core_send_cmd(void)
 {
@@ -4872,6 +4871,13 @@ static bool hci_core_send_cmd(void)
 	int err;
 
 	key = k_spin_lock(&bt_dev.cmd_lock);
+
+	if (!bt_dev.cmd_credit) {
+		k_spin_unlock(&bt_dev.cmd_lock, key);
+		return false;
+	}
+
+	bt_dev.cmd_credit = false;
 
 	if (bt_dev.sent_cmd != NULL) {
 		/* Not reachable, as the credit is only given while no
@@ -4884,8 +4890,8 @@ static bool hci_core_send_cmd(void)
 		return false;
 	}
 
-	/* The credit only wakes the sender up: a response may have set the
-	 * allowed count to zero again since the credit was given.
+	/* A response may have set the allowed count to zero again since the
+	 * credit was given.
 	 */
 	if (!bt_dev.cmd_allowed) {
 		k_spin_unlock(&bt_dev.cmd_lock, key);
@@ -4895,8 +4901,8 @@ static bool hci_core_send_cmd(void)
 	/* The queue may have been purged since the caller checked it */
 	node = cmd_admission_open() ? sys_slist_get(&bt_dev.cmd_tx_queue) : NULL;
 	if (node == NULL) {
+		bt_dev.cmd_credit = true;
 		k_spin_unlock(&bt_dev.cmd_lock, key);
-		k_sem_give(&bt_dev.ncmd_sem);
 		return false;
 	}
 
@@ -6572,15 +6578,11 @@ int bt_enable(bt_ready_cb_t cb)
 
 	ready_cb = cb;
 
-	/* Give cmd_sem allowing to send first HCI_Reset cmd, the only
-	 * exception is if the controller requests to wait for an
-	 * initial Command Complete for NOP.
+	/* Give the command credit that allows the first HCI_Reset command to
+	 * be sent, unless the controller requests to wait for an initial
+	 * Command Complete for NOP.
 	 */
-	if (!IS_ENABLED(CONFIG_BT_WAIT_NOP)) {
-		k_sem_init(&bt_dev.ncmd_sem, 1, 1);
-	} else {
-		k_sem_init(&bt_dev.ncmd_sem, 0, 1);
-	}
+	bt_dev.cmd_credit = !IS_ENABLED(CONFIG_BT_WAIT_NOP);
 	bt_dev.cmd_allowed = !IS_ENABLED(CONFIG_BT_WAIT_NOP);
 	sys_slist_init(&bt_dev.cmd_tx_queue);
 	cmd_ops_init();
@@ -7105,9 +7107,7 @@ static bool process_pending_cmd(void)
 	}
 
 	if (!sys_slist_is_empty(&bt_dev.cmd_tx_queue)) {
-		if (k_sem_take(&bt_dev.ncmd_sem, K_NO_WAIT) == 0) {
-			return hci_core_send_cmd();
-		}
+		return hci_core_send_cmd();
 	}
 
 	return false;
@@ -7124,7 +7124,7 @@ static void tx_processor(struct k_work *item)
 	 * host-lock sections.
 	 *
 	 * Ordering rule: no code may wait, while holding the host lock,
-	 * on anything produced by the HCI prio path (ncmd_sem, command
+	 * on anything produced by the HCI prio path (the command credit, command
 	 * completion). All resource acquisitions on this path are K_NO_WAIT.
 	 * Note that the HCI driver's send() is called with the lock held;
 	 * drivers that deliver events synchronously from send() (e.g. the
