@@ -7113,7 +7113,7 @@ static bool process_pending_cmd(void)
 	return false;
 }
 
-static void tx_processor(struct k_work *item)
+static void tx_processor(void)
 {
 	LOG_DBG("TX process start");
 
@@ -7155,29 +7155,35 @@ exit:
 	bt_dev_unlock();
 }
 
-/**
- * This work item shall never be cancelled.
+/* What bt_tx_irq_raise() gives and the thread of the TX processor waits for.
+ * One is enough for any number of raises: the TX processor looks at
+ * everything that is pending each time it runs.
  */
-static K_WORK_DEFINE(tx_work, tx_processor);
+static K_SEM_DEFINE(tx_sem, 0, 1);
 
+static struct k_thread bt_tx_processor_thread;
 static K_KERNEL_STACK_DEFINE(bt_tx_processor_stack, CONFIG_BT_TX_PROCESSOR_STACK_SIZE);
 
-/**
- * This work queue shall never be stopped, drained or plugged.
- */
-static struct k_work_q bt_tx_processor_workq;
+static void bt_tx_processor_entry(void *p1, void *p2, void *p3)
+{
+	ARGS_UNUSED(p1, p2, p3);
+
+	while (true) {
+		(void)k_sem_take(&tx_sem, K_FOREVER);
+		tx_processor();
+		/* Let the threads of the same priority run before the next
+		 * pass, as a workqueue does between two work items.
+		 */
+		k_yield();
+	}
+}
 
 static int bt_tx_processor_init(void)
 {
-	struct k_work_queue_config cfg = {};
-
-	if (IS_ENABLED(CONFIG_THREAD_NAME)) {
-		cfg.name = "bt_tx_processor";
-	}
-
-	k_work_queue_start(&bt_tx_processor_workq, bt_tx_processor_stack,
-			   K_KERNEL_STACK_SIZEOF(bt_tx_processor_stack),
-			   CONFIG_BT_TX_PROCESSOR_THREAD_PRIO, &cfg);
+	(void)k_thread_create(&bt_tx_processor_thread, bt_tx_processor_stack,
+			      K_KERNEL_STACK_SIZEOF(bt_tx_processor_stack), bt_tx_processor_entry,
+			      NULL, NULL, NULL, CONFIG_BT_TX_PROCESSOR_THREAD_PRIO, 0, K_NO_WAIT);
+	(void)k_thread_name_set(&bt_tx_processor_thread, "bt_tx_processor");
 
 	return 0;
 }
@@ -7189,33 +7195,8 @@ static int bt_tx_processor_init(void)
  */
 SYS_INIT(bt_tx_processor_init, POST_KERNEL, 999);
 
-/**
- * This function shall not be called before init level APPLICATION.
- */
 void bt_tx_irq_raise(void)
 {
-	int __maybe_unused err;
 	LOG_DBG("kick TX");
-	err = k_work_submit_to_queue(&bt_tx_processor_workq, &tx_work);
-	__ASSERT(err >= 0, "%d", err);
-	/* Assertions:
-	 *
-	 * EBUSY shall not occur because `bt_tx_processor_workq` shall
-	 * never be draining or plugged, and `tx_work` shall never be
-	 * cancelled.
-	 *
-	 * EINVAL is not possible because taking address of variable
-	 * cannot result in the null pointer.
-	 *
-	 * ENODEV shall not occur because `bt_tx_processor_workq` shall
-	 * never be stopped, is started before init level APPLICATION,
-	 * and this function shall not be called before init level
-	 * APPLICATION.
-	 *
-	 * The above is an exhaustive list of the API errors.
-	 *
-	 * Defensive coding: If any error occurs and asserts are
-	 * disabled, the program will recover if bt_tx_irq_raise is
-	 * called again and is successful. No cleanup is needed.
-	 */
+	k_sem_give(&tx_sem);
 }
