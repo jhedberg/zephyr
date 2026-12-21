@@ -10,6 +10,7 @@ target_sources(app PRIVATE
   src/driver.c
   src/deadline.c
   src/disconnect.c
+  src/enable.c
   src/op.c
   src/op_no_reset.c
   src/seq.c
