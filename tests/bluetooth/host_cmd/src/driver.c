@@ -47,6 +47,11 @@
 
 struct test_cmd_script test_cmd;
 struct test_cmd_script test_disconnect;
+struct test_cmd_script test_other;
+uint16_t test_other_opcode;
+uint8_t test_other_params[TEST_OTHER_PARAMS_MAX];
+uint16_t test_log[TEST_LOG_MAX];
+unsigned int test_log_len;
 uint8_t test_cmd_plen[TEST_CMD_PLEN_MAX];
 unsigned int test_reset_count;
 unsigned int test_close_count;
@@ -88,16 +93,17 @@ void test_cmd_respond(struct test_cmd_script *script)
 {
 	struct net_buf *evt;
 
-	if (script == &test_disconnect) {
+	if (script == &test_disconnect || script == &test_other) {
 		struct bt_hci_evt_cmd_status *status;
 
 		status = evt_create(&evt, BT_HCI_EVT_CMD_STATUS, sizeof(*status));
 		status->status = script->status;
 		status->ncmd = script->ncmd;
-		status->opcode = sys_cpu_to_le16(BT_HCI_OP_DISCONNECT);
+		status->opcode = sys_cpu_to_le16((script == &test_other) ? test_other_opcode
+									  : BT_HCI_OP_DISCONNECT);
 		bt_hci_recv(hci_dev, evt);
 
-		if (script->status == BT_HCI_ERR_SUCCESS) {
+		if (script == &test_disconnect && script->status == BT_HCI_ERR_SUCCESS) {
 			test_disconnect_complete(BT_HCI_ERR_LOCALHOST_TERM_CONN);
 		}
 	} else {
@@ -269,8 +275,16 @@ static void disconnect_rsp_handler(struct k_work *work)
 	test_cmd_respond(&test_disconnect);
 }
 
+static void other_rsp_handler(struct k_work *work)
+{
+	ARG_UNUSED(work);
+
+	test_cmd_respond(&test_other);
+}
+
 static K_WORK_DELAYABLE_DEFINE(cmd_rsp_work, cmd_rsp_handler);
 static K_WORK_DELAYABLE_DEFINE(disconnect_rsp_work, disconnect_rsp_handler);
+static K_WORK_DELAYABLE_DEFINE(other_rsp_work, other_rsp_handler);
 
 static void scripted(struct test_cmd_script *script, struct k_work_delayable *work)
 {
@@ -325,6 +339,9 @@ void test_disconnect_complete(uint8_t reason)
 	bt_hci_recv(hci_dev, evt);
 }
 
+/* The command buffer that the controller keeps, see test_cmd_script.keep */
+static struct net_buf *kept_cmd;
+
 static void cmd_handle(struct net_buf *cmd)
 {
 	struct bt_hci_cmd_hdr *chdr;
@@ -334,6 +351,24 @@ static void cmd_handle(struct net_buf *cmd)
 
 	chdr = net_buf_pull_mem(cmd, sizeof(*chdr));
 	opcode = sys_le16_to_cpu(chdr->opcode);
+
+	if (test_log_len < ARRAY_SIZE(test_log)) {
+		test_log[test_log_len] = opcode;
+	}
+
+	test_log_len++;
+
+	if (opcode == test_other_opcode) {
+		(void)memset(test_other_params, 0, sizeof(test_other_params));
+		(void)memcpy(test_other_params, cmd->data,
+			     MIN(cmd->len, sizeof(test_other_params)));
+		if (test_other.keep && kept_cmd == NULL) {
+			kept_cmd = net_buf_ref(cmd);
+		}
+
+		scripted(&test_other, &other_rsp_work);
+		return;
+	}
 
 	switch (opcode) {
 	case TEST_OPCODE:
@@ -408,6 +443,10 @@ static int send_err(const struct net_buf *buf)
 		return test_disconnect.send_err;
 	}
 
+	if (opcode == test_other_opcode) {
+		return test_other.send_err;
+	}
+
 	return 0;
 }
 
@@ -466,9 +505,14 @@ void test_driver_reset(void)
 
 	(void)k_work_cancel_delayable(&cmd_rsp_work);
 	(void)k_work_cancel_delayable(&disconnect_rsp_work);
+	(void)k_work_cancel_delayable(&other_rsp_work);
+	net_buf_drop(&kept_cmd);
 
 	test_cmd = respond_at_once;
 	test_disconnect = respond_at_once;
+	test_other = respond_at_once;
+	test_other_opcode = 0U;
+	test_log_len = 0U;
 	test_reset_count = 0U;
 	test_close_count = 0U;
 	k_sem_reset(&script_sem);
@@ -478,6 +522,8 @@ void test_driver_release(void)
 {
 	bool is_cmd_held = (test_cmd.rsp_count < test_cmd.count);
 	bool is_disconnect_held = (test_disconnect.rsp_count < test_disconnect.count);
+	bool is_other_held = (test_other.rsp_count < test_other.count);
+	uint16_t other_opcode = test_other_opcode;
 
 	test_driver_reset();
 
@@ -487,6 +533,13 @@ void test_driver_release(void)
 
 	if (is_disconnect_held) {
 		test_cmd_respond(&test_disconnect);
+	}
+
+	if (is_other_held) {
+		/* The response names the command */
+		test_other_opcode = other_opcode;
+		test_cmd_respond(&test_other);
+		test_other_opcode = 0U;
 	}
 
 	test_credit_grant();

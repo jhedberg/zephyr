@@ -12,6 +12,7 @@ target_sources(app PRIVATE
   src/disconnect.c
   src/op.c
   src/op_no_reset.c
+  src/seq.c
 )
 
 # The suites use internal headers of the Host
