@@ -524,6 +524,23 @@ struct bt_dev {
 	/* Queue for incoming HCI events & ACL data */
 	sys_slist_t rx_queue;
 
+#if defined(CONFIG_BT_CONN_TX)
+	/* The threads that wait for TX callbacks, see bt_conn_tx_notify().
+	 * Protected by conn_state_lock of conn.c, but for the work item.
+	 */
+	struct {
+		sys_slist_t waiters;
+		/* On the TX notify workqueue, runs the callbacks for them */
+		struct k_work work;
+		/* Wakes a bt_disable() that occupies the thread of that
+		 * workqueue and does it instead, or NULL
+		 */
+		struct k_sem *wake_disable;
+		/* The Bluetooth workqueue is handling a received packet */
+		bool is_rx_handling;
+	} tx_wait;
+#endif /* CONFIG_BT_CONN_TX */
+
 	/* Queue for outgoing HCI commands, protected by cmd_lock */
 	sys_slist_t		cmd_tx_queue;
 	struct k_spinlock	cmd_lock;

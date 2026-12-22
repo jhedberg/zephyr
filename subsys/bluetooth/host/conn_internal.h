@@ -470,6 +470,25 @@ static inline bool bt_conn_is_sco(const struct bt_conn *conn)
 
 void bt_conn_tx_notify(struct bt_conn *conn, bool wait_for_completion);
 
+/* Runs the TX callbacks that threads wait for, as the work item
+ * bt_dev.tx_wait.work of the TX notify workqueue
+ */
+void bt_conn_tx_waiters_handler(struct k_work *work);
+
+/* Whether the current thread is that of the TX notify workqueue */
+bool bt_conn_is_tx_notify_thread(void);
+
+/* Whether the Bluetooth workqueue is handling a received packet, for
+ * bt_conn_tx_serve_rx()
+ */
+void bt_conn_rx_handling_set(bool is_rx_handling);
+
+/* For a caller on the thread of the TX notify workqueue: wait until the
+ * Bluetooth workqueue has handled the packet that it is at, and run the TX
+ * callbacks that it waits for meanwhile.
+ */
+void bt_conn_tx_serve_rx(void);
+
 void bt_conn_reset_rx_state(struct bt_conn *conn);
 
 /* Process incoming data for a connection */

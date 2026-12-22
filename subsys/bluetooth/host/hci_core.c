@@ -173,6 +173,9 @@ static void init_work(struct k_work *work);
 
 struct bt_dev bt_dev = {
 	.init          = Z_WORK_INITIALIZER(init_work),
+#if defined(CONFIG_BT_CONN_TX)
+	.tx_wait.work  = Z_WORK_INITIALIZER(bt_conn_tx_waiters_handler),
+#endif /* CONFIG_BT_CONN_TX */
 #if defined(CONFIG_BT_PRIVACY)
 	.rpa_timeout   = CONFIG_BT_RPA_TIMEOUT,
 	.rpa_update_timeout = CONFIG_BT_RPA_TIMEOUT,
@@ -6686,7 +6689,7 @@ static void init_work(struct k_work *work)
 	}
 }
 
-static void rx_work_handler(struct k_work *work)
+static void rx_packet_handle(void)
 {
 	uint8_t type;
 	int err;
@@ -6742,6 +6745,25 @@ static void rx_work_handler(struct k_work *work)
 		if (err < 0) {
 			LOG_ERR("Could not submit rx_work: %d", err);
 		}
+	}
+}
+
+static void rx_work_handler(struct k_work *work)
+{
+	ARG_UNUSED(work);
+
+	if (IS_ENABLED(CONFIG_BT_CONN_TX)) {
+		/* Set before the handler looks for bt_disable(): one that
+		 * does not find it set need not wait, as the handler then
+		 * finds that bt_disable() has started.
+		 */
+		bt_conn_rx_handling_set(true);
+	}
+
+	rx_packet_handle();
+
+	if (IS_ENABLED(CONFIG_BT_CONN_TX)) {
+		bt_conn_rx_handling_set(false);
 	}
 }
 
@@ -6921,6 +6943,12 @@ int bt_disable(void)
 
 	if (bt_is_work_thread()) {
 		(void)k_work_cancel(&rx_work);
+	} else if (IS_ENABLED(CONFIG_BT_CONN_TX) && bt_conn_is_tx_notify_thread()) {
+		/* The handler of the packet may wait for TX callbacks, which
+		 * only this thread runs.
+		 */
+		(void)k_work_cancel(&rx_work);
+		bt_conn_tx_serve_rx();
 	} else {
 		struct k_work_sync sync;
 

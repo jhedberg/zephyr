@@ -66,6 +66,11 @@ LOG_MODULE_REGISTER(bt_conn);
 
 K_FIFO_DEFINE(free_tx);
 
+/* Held for every write of conn->state, and for the check before it, and for
+ * bt_dev.tx_wait
+ */
+static struct k_spinlock conn_state_lock;
+
 #if defined(CONFIG_BT_CONN_TX_NOTIFY_WQ)
 static struct k_work_q conn_tx_workq;
 static K_KERNEL_STACK_DEFINE(conn_tx_workq_thread_stack, CONFIG_BT_CONN_TX_NOTIFY_WQ_STACK_SIZE);
@@ -433,32 +438,139 @@ static void tx_notify_process(struct bt_conn *conn)
 		bt_tx_irq_raise();
 	}
 }
+
+/* Run the callbacks that are due on the thread of the TX notify workqueue */
+static void tx_notify_inline(struct bt_conn *conn)
+{
+	/* What the queued work would do is done here, and a TX context
+	 * completed later queues it again. Running work is this context
+	 * itself, and cancelling it would refuse the next submission.
+	 */
+	if ((k_work_busy_get(&conn->tx_complete_work) & K_WORK_RUNNING) == 0) {
+		(void)k_work_cancel(&conn->tx_complete_work);
+	}
+
+	tx_notify_process(conn);
+}
+
+/* A thread that waits for the TX callbacks of a connection, which it keeps
+ * for that time
+ */
+struct tx_waiter {
+	sys_snode_t node;
+	struct bt_conn *conn;
+	struct k_sem done;
+};
+
+void bt_conn_tx_waiters_handler(struct k_work *work)
+{
+	ARG_UNUSED(work);
+
+	while (true) {
+		struct tx_waiter *waiter;
+		k_spinlock_key_t key;
+		sys_snode_t *node;
+
+		key = k_spin_lock(&conn_state_lock);
+		node = sys_slist_get(&bt_dev.tx_wait.waiters);
+		k_spin_unlock(&conn_state_lock, key);
+
+		if (node == NULL) {
+			return;
+		}
+
+		waiter = CONTAINER_OF(node, struct tx_waiter, node);
+		tx_notify_inline(waiter->conn);
+		k_sem_give(&waiter->done);
+	}
+}
+
+/* Wait until the TX notify workqueue has run the callbacks that are due. Not
+ * with k_work_flush(), which only the workqueue itself ends: its thread may be
+ * in bt_disable(), waiting for the caller, see bt_conn_tx_serve_rx().
+ */
+static void tx_notify_wait(struct bt_conn *conn)
+{
+	struct tx_waiter waiter = {
+		.conn = conn,
+	};
+	__maybe_unused int err;
+	k_spinlock_key_t key;
+
+	(void)k_sem_init(&waiter.done, 0, 1);
+
+	key = k_spin_lock(&conn_state_lock);
+	sys_slist_append(&bt_dev.tx_wait.waiters, &waiter.node);
+	if (bt_dev.tx_wait.wake_disable != NULL) {
+		k_sem_give(bt_dev.tx_wait.wake_disable);
+	}
+	k_spin_unlock(&conn_state_lock, key);
+
+	err = k_work_submit_to_queue(tx_notify_workqueue_get(), &bt_dev.tx_wait.work);
+	__ASSERT(err >= 0, "couldn't submit (err %d)", err);
+
+	(void)k_sem_take(&waiter.done, K_FOREVER);
+}
+
+bool bt_conn_is_tx_notify_thread(void)
+{
+	return k_current_get() == k_work_queue_thread_get(tx_notify_workqueue_get());
+}
+
+void bt_conn_rx_handling_set(bool is_rx_handling)
+{
+	k_spinlock_key_t key;
+
+	key = k_spin_lock(&conn_state_lock);
+	bt_dev.tx_wait.is_rx_handling = is_rx_handling;
+	if (!is_rx_handling && bt_dev.tx_wait.wake_disable != NULL) {
+		k_sem_give(bt_dev.tx_wait.wake_disable);
+	}
+	k_spin_unlock(&conn_state_lock, key);
+}
+
+void bt_conn_tx_serve_rx(void)
+{
+	k_spinlock_key_t key;
+	struct k_sem wake;
+	bool is_waiting;
+
+	(void)k_sem_init(&wake, 0, 1);
+
+	key = k_spin_lock(&conn_state_lock);
+	bt_dev.tx_wait.wake_disable = &wake;
+	k_spin_unlock(&conn_state_lock, key);
+
+	do {
+		bt_conn_tx_waiters_handler(NULL);
+
+		key = k_spin_lock(&conn_state_lock);
+		is_waiting = bt_dev.tx_wait.is_rx_handling;
+		if (!is_waiting) {
+			bt_dev.tx_wait.wake_disable = NULL;
+		}
+		k_spin_unlock(&conn_state_lock, key);
+
+		if (is_waiting) {
+			(void)k_sem_take(&wake, K_FOREVER);
+		}
+	} while (is_waiting);
+}
 #endif /* CONFIG_BT_CONN_TX */
 
 void bt_conn_tx_notify(struct bt_conn *conn, bool wait_for_completion)
 {
 #if defined(CONFIG_BT_CONN_TX)
 	/* Ensure that function is called only from a single context. */
-	if (k_current_get() == k_work_queue_thread_get(tx_notify_workqueue_get())) {
-		/* What the queued work would do is done here, and a TX context
-		 * completed later queues it again. Running work is this context
-		 * itself, and cancelling it would refuse the next submission.
-		 */
-		if ((k_work_busy_get(&conn->tx_complete_work) & K_WORK_RUNNING) == 0) {
-			(void)k_work_cancel(&conn->tx_complete_work);
-		}
-
-		tx_notify_process(conn);
+	if (bt_conn_is_tx_notify_thread()) {
+		tx_notify_inline(conn);
+	} else if (wait_for_completion) {
+		tx_notify_wait(conn);
 	} else {
-		struct k_work_sync sync;
 		__maybe_unused int err;
 
 		err = k_work_submit_to_queue(tx_notify_workqueue_get(), &conn->tx_complete_work);
 		__ASSERT(err >= 0, "couldn't submit (err %d)", err);
-
-		if (wait_for_completion) {
-			(void)k_work_flush(&conn->tx_complete_work, &sync);
-		}
 	}
 #else
 	ARG_UNUSED(conn);
@@ -1543,9 +1655,6 @@ static struct bt_conn *conn_lookup_handle(struct bt_conn *conns, size_t size,
 
 	return NULL;
 }
-
-/* Held for every write of conn->state, and for the check before it */
-static struct k_spinlock conn_state_lock;
 
 /* Run the exit and entry actions of a transition from old_state to state,
  * after the new state has been stored
