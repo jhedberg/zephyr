@@ -1114,6 +1114,48 @@ static void l2cap_pdu_recv(uint16_t cid, const uint8_t *data, uint16_t len)
 	bt_hci_recv(dev, buf);
 }
 
+static int workq_disable_err;
+static K_SEM_DEFINE(workq_disabled_sem, 0, 1);
+
+static void workq_disable_handler(struct k_work *work)
+{
+	const uint8_t data = 0x00U;
+
+	ARG_UNUSED(work);
+
+	l2cap_pdu_recv(TEST_UNKNOWN_CID, &data, sizeof(data));
+
+	/* The Bluetooth workqueue has a higher priority: it takes the packet
+	 * and waits for this workqueue
+	 */
+	k_yield();
+
+	workq_disable_err = bt_disable();
+	k_sem_give(&workq_disabled_sem);
+}
+
+/* The system workqueue runs the TX callbacks of a connection. The Bluetooth
+ * workqueue waits for them before it handles data from the peer, and
+ * bt_disable() waits for it to have handled the data. That is not to stop both
+ * when bt_disable() is called on the system workqueue.
+ */
+static ZTEST(bt_conn_tx, test_disable_on_workqueue_during_reception)
+{
+	static K_WORK_DEFINE(workq_disable_work, workq_disable_handler);
+
+	if (IS_ENABLED(CONFIG_TEST_DRIVER_NO_CLOSE)) {
+		ztest_test_skip();
+	}
+
+	connect_as_peripheral();
+
+	k_sem_reset(&workq_disabled_sem);
+	zassert_true(k_work_submit(&workq_disable_work) >= 0, "Starting the caller failed");
+	zassert_ok(k_sem_take(&workq_disabled_sem, K_SECONDS(1)), "bt_disable() did not return");
+	zassert_ok(workq_disable_err, "Bluetooth disable failed (err %d)", workq_disable_err);
+	bt_conn_drop(&test_conn);
+}
+
 static void host_ncp_reset(void)
 {
 	atomic_clear(&host_ncp_num);
