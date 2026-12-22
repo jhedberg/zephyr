@@ -3830,7 +3830,10 @@ int bt_l2cap_chan_disconnect(struct bt_l2cap_chan *chan)
 	 */
 	bt_dev_lock();
 
-	if (l2cap_disconn_req(le_chan) == 0) {
+	if (le_chan->state == BT_L2CAP_DISCONNECTING) {
+		/* The request is with the peer, or disc_work_handler() sends it */
+		LOG_DBG("chan %p is being disconnected", chan);
+	} else if (l2cap_disconn_req(le_chan) == 0) {
 		l2cap_chan_set_state(chan, BT_L2CAP_DISCONNECTING);
 	} else if (le_chan->state != BT_L2CAP_CONNECTED ||
 		   k_work_delayable_is_pending(&le_chan->rtx_work)) {

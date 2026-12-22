@@ -589,6 +589,26 @@ static ZTEST(host_l2cap_le_tx, test_disconnect_two)
 	tx_none();
 }
 
+/* A channel whose Disconnection Request is with the peer gets no second one */
+static ZTEST(host_l2cap_le_tx, test_disconnect_twice)
+{
+	static struct bt_l2cap_le_chan twice_chan;
+	/* Not a CID of the other tests */
+	const uint16_t peer_cid = PEER_CID + 8U;
+
+	chan_connect(&twice_chan, &chan_ops, peer_cid);
+
+	for (uint8_t i = 0U; i < 2U; i++) {
+		zassert_ok(bt_l2cap_chan_disconnect(&twice_chan.chan));
+		/* Until the request has gone out and its buffer is free again */
+		(void)k_sleep(K_MSEC(1));
+	}
+
+	zassert_equal(disconn_accept(), peer_cid);
+	tx_none();
+	zassert_equal(twice_chan.state, BT_L2CAP_DISCONNECTED);
+}
+
 /* A channel that waits for a security procedure, and what its callbacks saw */
 struct sec_chan {
 	struct bt_l2cap_le_chan le;
@@ -853,8 +873,8 @@ static ZTEST(host_l2cap_le_tx, test_credits_no_buf)
 	/* Until the Host gives up waiting for a buffer for the credits */
 	(void)k_sleep(BT_L2CAP_RTX_TIMEOUT);
 
-	/* The request sent first still holds the disconnect buffer */
-	zassert_equal(shutdown_disconnect_err, -ENOMEM);
+	/* The channel is being disconnected already */
+	zassert_ok(shutdown_disconnect_err);
 	zassert_equal(disconn_accept(), peer_cid);
 	zassert_equal(sdu_chan.state, BT_L2CAP_DISCONNECTED);
 
