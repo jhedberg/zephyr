@@ -98,9 +98,14 @@ Order
 
 An operation that is submitted after a disconnect of the same connection waits until that
 has completed, and finds what it has left. A completion comes
-before the callbacks for what it leads to that the function names. All operations of a
-connection complete before its ``disconnected`` callback, unless another thread submits
-them when it has just gone.
+before the callbacks for what it leads to that the function names, such as the first
+report of a scan. All operations of a connection complete before its
+``disconnected`` callback, unless another thread submits them when it has just gone.
+
+Those that scan are carried out one at a time for each Controller, so the scanner can be
+stopped and started with other parameters without waiting for the first operation. The
+result of each operation is what the synchronous function would have returned if it had
+been called when the operations before it had completed.
 
 Disconnecting
 *************
@@ -114,10 +119,19 @@ A cancel of a disconnect that has started does not keep the connection: the oper
 completes with ``-EINPROGRESS``, for an application that does not want to wait until a peer
 that does not respond is given up.
 
+Synchronous functions
+*********************
+
+A synchronous function does not wait for operations that were submitted before it, and can
+get ahead of those that have not started. It is refused with ``-EBUSY`` if it would get into
+the middle of one that is being carried out. That also holds in the callbacks of the Host, as
+it goes on to invoke them while the Controller handles the commands of an operation. It is
+simplest to use either the synchronous or the asynchronous functions for scanning.
+
 API Reference
 *************
 
 .. doxygengroup:: bt_async
 
-The functions that start an operation are described with the synchronous ones, in
-:ref:`bluetooth_connection_mgmt`.
+The functions that scan and disconnect are described with the synchronous
+ones, in :ref:`bt_gap` and :ref:`bluetooth_connection_mgmt`.
