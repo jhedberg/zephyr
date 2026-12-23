@@ -48,8 +48,10 @@
  * looks for the peer.
  *
  * An operation that is accepted after a disconnect of the same connection waits until that has
- * completed, and is judged in the same way. Operations for different connections do not depend on
- * each other.
+ * completed, and is judged in the same way. Others for one connection can be in progress side by
+ * side, and which of them wait for each other is not part of the API, unless the functions say so.
+ * What is to come after the completion of one, such as a disconnect after the last data, is
+ * submitted then. Operations for different connections do not depend on each other.
  *
  * <b>Synchronous functions.</b> They do not wait for operations that have not started, but do not
  * get into the middle of one that scans, advertises or connects either: bt_le_scan_start(),
@@ -78,10 +80,11 @@
  *   what it was for. That has not happened, and will not.
  * - -EINPROGRESS: bt_async_cancel() has ended the operation when what it was for could not be
  *   stopped any more. That goes on without the operation.
- * - -EHOSTDOWN: bt_disable() ended the operation, or the Controller has stopped responding. In the
- *   second case nothing works before bt_disable() and bt_enable() have been called, and a
- *   synchronous function that waits for a command in a thread of the application raises an
- *   assertion, as it does without operations.
+ * - -ENOTCONN: The connection was gone, or went before the operation had completed.
+ * - -EHOSTDOWN: bt_disable() ended the operation, or the Controller has stopped responding. That
+ *   takes precedence over -ENOTCONN. In the second case nothing works before bt_disable() and
+ *   bt_enable() have been called, and a synchronous function that waits for a command in a thread
+ *   of the application raises an assertion, as it does without operations.
  *
  * The completion comes before the callbacks for what it leads to that the function names. Any other
  * callback can come first.

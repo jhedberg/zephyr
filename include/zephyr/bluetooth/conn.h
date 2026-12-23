@@ -1870,9 +1870,10 @@ int bt_conn_disconnect(struct bt_conn *conn, uint8_t reason);
  *  From the start of the operation until it completes, other functions for the connection return
  *  -ENOTCONN, also if the controller then refuses the request.
  *
- *  A cancel is in time until the request is started, which only waits for another disconnect of the
- *  same connection. After that, it only ends the operation, as soon as the controller has responded
- *  to the request: that is what limits the wait after a cancel.
+ *  The request only waits for another disconnect of the same connection. All other operations for
+ *  the connection that have not completed by then do so with -ENOTCONN when it is down. A cancel is
+ *  in time until the request is started. After that, it only ends the operation, as soon as the
+ *  controller has responded to the request: that is what limits the wait after a cancel.
  *
  *  The connection object is free for another connection when the callback has returned and the
  *  application has released its references, which is not so yet in the completion callback. If all

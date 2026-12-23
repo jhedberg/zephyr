@@ -2880,12 +2880,13 @@ static void disconnect_async_abort(struct bt_async_op *op, int err)
 static const struct bt_async_proc disconnect_async_proc = {
 	.start = disconnect_async_start,
 	.abort = disconnect_async_abort,
+	.ends_conn = true,
 };
 
 /* From here on the connection goes down, whatever happens */
 static void disconnect_async_accepted(struct bt_conn *conn)
 {
-	struct bt_async_op *op = bt_async_conn_find(conn, &disconnect_async_proc);
+	struct bt_async_op *op = bt_async_conn_find(conn, &disconnect_async_proc, NULL, NULL);
 
 	atomic_set_bit(conn->flags, BT_CONN_DISCONNECT_ACCEPTED);
 
@@ -2898,7 +2899,7 @@ static void disconnect_async_accepted(struct bt_conn *conn)
 static void disconnect_async_failed(struct bt_conn *conn, int err)
 {
 	atomic_clear_bit(conn->flags, BT_CONN_DISCONNECT_ACCEPTED);
-	bt_async_conn_complete(conn, &disconnect_async_proc, err);
+	bt_async_conn_complete(conn, &disconnect_async_proc, NULL, NULL, err);
 }
 
 int bt_conn_disconnect_async(struct bt_conn *conn, uint8_t reason, struct bt_async_op *op)
@@ -3105,7 +3106,7 @@ static int create_conn_cancel(struct bt_conn *conn)
 /* The connection has come up: disconnect it if that was asked for before */
 static void disconnect_async_connected(struct bt_conn *conn)
 {
-	const struct bt_async_op *op = bt_async_conn_find(conn, &disconnect_async_proc);
+	const struct bt_async_op *op = bt_async_conn_find(conn, &disconnect_async_proc, NULL, NULL);
 
 	if (op != NULL) {
 		/* An error ends the operation. -ENOTCONN: it goes down without this. */

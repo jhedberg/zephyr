@@ -129,8 +129,10 @@ static struct bt_async_op *op_find_done(bool only_waiters)
  */
 static void op_set_done(struct bt_async_op *op, int result)
 {
-	if (bt_dev.async.state == ASYNC_DOWN && result == -ETIMEDOUT) {
-		/* What a command returns that a lost Controller has not responded to */
+	if (bt_dev.async.state == ASYNC_DOWN && (result == -ETIMEDOUT || result == -ENOTCONN)) {
+		/* A command that a lost Controller has not responded to, and a connection that
+		 * bt_disable() has ended
+		 */
 		result = -EHOSTDOWN;
 	}
 
@@ -216,6 +218,26 @@ bool bt_async_is_cancelled(const struct bt_async_op *op)
 	return (op->_priv.flags & OP_FLAG_CANCELLED) != 0U;
 }
 
+bool bt_async_any(bt_async_match_t match, const void *arg)
+{
+	bool is_found = false;
+	k_spinlock_key_t key;
+	sys_snode_t *node;
+
+	key = k_spin_lock(&bt_dev.async.lock);
+
+	SYS_SLIST_FOR_EACH_NODE(&bt_dev.async.ops, node) {
+		if (op_of(node)->_priv.state != OP_DONE && match(op_of(node), arg)) {
+			is_found = true;
+			break;
+		}
+	}
+
+	k_spin_unlock(&bt_dev.async.lock, key);
+
+	return is_found;
+}
+
 void bt_async_cancel(struct bt_async_op *op)
 {
 	bool is_in_progress = true;
@@ -263,10 +285,11 @@ int bt_async_conn_submit(struct bt_conn *conn, struct bt_async_op *op,
 	return err;
 }
 
-/* The first operation for the connection that has started with proc and has not completed, or NULL.
- * Called with the lock held.
+/* The first operation for the connection that has started with proc and has not completed, and for
+ * which match, if that is not NULL, returns true. NULL if there is none. Called with the lock held.
  */
-static struct bt_async_op *conn_op_find(struct bt_conn *conn, const struct bt_async_proc *proc)
+static struct bt_async_op *conn_op_find(struct bt_conn *conn, const struct bt_async_proc *proc,
+					bt_async_match_t match, const void *arg)
 {
 	sys_snode_t *node;
 
@@ -274,7 +297,7 @@ static struct bt_async_op *conn_op_find(struct bt_conn *conn, const struct bt_as
 		struct bt_async_op *op = op_of(node);
 
 		if (op->_priv.state == OP_ACTIVE && op->_priv.conn == conn &&
-		    op->_priv.proc == proc) {
+		    op->_priv.proc == proc && (match == NULL || match(op, arg))) {
 			return op;
 		}
 	}
@@ -282,14 +305,15 @@ static struct bt_async_op *conn_op_find(struct bt_conn *conn, const struct bt_as
 	return NULL;
 }
 
-void bt_async_conn_complete(struct bt_conn *conn, const struct bt_async_proc *proc, int result)
+void bt_async_conn_complete(struct bt_conn *conn, const struct bt_async_proc *proc,
+			    bt_async_match_t match, const void *arg, int result)
 {
 	struct bt_async_op *op;
 	k_spinlock_key_t key;
 
 	key = k_spin_lock(&bt_dev.async.lock);
 
-	while ((op = conn_op_find(conn, proc)) != NULL) {
+	while ((op = conn_op_find(conn, proc, match, arg)) != NULL) {
 		op_set_done(op, result);
 	}
 
@@ -298,21 +322,20 @@ void bt_async_conn_complete(struct bt_conn *conn, const struct bt_async_proc *pr
 	work_submit();
 }
 
-struct bt_async_op *bt_async_conn_find(struct bt_conn *conn, const struct bt_async_proc *proc)
+struct bt_async_op *bt_async_conn_find(struct bt_conn *conn, const struct bt_async_proc *proc,
+				       bt_async_match_t match, const void *arg)
 {
 	struct bt_async_op *op;
 	k_spinlock_key_t key;
 
 	key = k_spin_lock(&bt_dev.async.lock);
-	op = conn_op_find(conn, proc);
+	op = conn_op_find(conn, proc, match, arg);
 	k_spin_unlock(&bt_dev.async.lock, key);
 
 	return op;
 }
 
-/* Completes all operations for a connection that is gone, which is what they were for. Returns
- * whether there were any.
- */
+/* Completes all operations for a connection that is gone. Returns whether there were any. */
 static bool conn_ops_end(struct bt_conn *conn)
 {
 	bool has_ops = false;
@@ -325,7 +348,7 @@ static bool conn_ops_end(struct bt_conn *conn)
 		struct bt_async_op *op = op_of(node);
 
 		if (op->_priv.conn == conn && op->_priv.state != OP_DONE) {
-			op_set_done(op, 0);
+			op_set_done(op, op->_priv.proc->ends_conn ? 0 : -ENOTCONN);
 			has_ops = true;
 		}
 	}
@@ -354,8 +377,8 @@ void bt_async_conn_end_all(struct bt_conn *conn)
 	} while (conn_ops_end(conn));
 }
 
-/* Whether another operation for the same connection is in progress: those behind it are judged by
- * what it has left. Called with the lock held.
+/* Whether an operation that is to end the connection of this one is in progress. Called with the
+ * lock held.
  */
 static bool op_is_held(const struct bt_async_op *op)
 {
@@ -364,7 +387,8 @@ static bool op_is_held(const struct bt_async_op *op)
 	SYS_SLIST_FOR_EACH_NODE(&bt_dev.async.ops, node) {
 		const struct bt_async_op *other = op_of(node);
 
-		if (other->_priv.conn == op->_priv.conn && other->_priv.state == OP_ACTIVE) {
+		if (other->_priv.state == OP_ACTIVE && other->_priv.conn == op->_priv.conn &&
+		    other->_priv.proc->ends_conn) {
 			return true;
 		}
 	}

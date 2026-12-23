@@ -51,6 +51,13 @@ struct bt_async_proc {
 	 */
 	void (*abort)(struct bt_async_op *op, int err);
 
+	/* It is there to end the connection, so it has succeeded when that is gone. The operations
+	 * behind it for the same connection start when it has completed, and it does not wait for
+	 * others itself but those that are for the same: a peer that does not respond cannot keep
+	 * it from starting.
+	 */
+	bool ends_conn;
+
 	/* What an operation that is not for a connection changes, see bt_async_sync_begin(), or
 	 * NULL. Called under a spinlock.
 	 */
@@ -86,14 +93,26 @@ void bt_async_complete(struct bt_async_op *op, int result);
 /* The application has asked for a cancel since the operation was accepted */
 bool bt_async_is_cancelled(const struct bt_async_op *op);
 
-/* Completes the operations for the connection that have started with proc. Called in any thread. */
-void bt_async_conn_complete(struct bt_conn *conn, const struct bt_async_proc *proc, int result);
+/* Whether the operation is one that the caller looks for. Called under a spinlock. */
+typedef bool (*bt_async_match_t)(struct bt_async_op *op, const void *arg);
 
-/* The first of them, or NULL. The operation is valid on the Bluetooth workqueue. */
-struct bt_async_op *bt_async_conn_find(struct bt_conn *conn, const struct bt_async_proc *proc);
+/* An operation that has been accepted and has not completed matches. Called in any thread. */
+bool bt_async_any(bt_async_match_t match, const void *arg);
 
-/* Completes all operations for a connection that is gone, or that has not come up, with success.
- * Called in any thread, and followed by bt_async_deliver() before the callback that tells of that.
+/* Completes the operations for the connection that have started with proc, and for which match, if
+ * that is not NULL, returns true. Called in any thread.
+ */
+void bt_async_conn_complete(struct bt_conn *conn, const struct bt_async_proc *proc,
+			    bt_async_match_t match, const void *arg, int result);
+
+/* The first of those that have started, or NULL. The operation is valid on the Bluetooth
+ * workqueue, or for as long as something else keeps it from completing.
+ */
+struct bt_async_op *bt_async_conn_find(struct bt_conn *conn, const struct bt_async_proc *proc,
+				       bt_async_match_t match, const void *arg);
+
+/* Completes all operations for a connection that is gone, or that has not come up, from any thread.
+ * Followed by bt_async_deliver() before the callback that tells of that.
  */
 void bt_async_conn_end(struct bt_conn *conn);
 
