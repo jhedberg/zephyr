@@ -42,10 +42,23 @@ static const bt_addr_le_t other_peer = {
 
 static struct bt_conn *conn;
 static struct bt_conn *other_conn;
+static struct bt_le_ext_adv *set;
 
 static const struct bt_data ad[] = {
 	BT_DATA_BYTES(BT_DATA_FLAGS, BT_LE_AD_GENERAL | BT_LE_AD_NO_BREDR),
 };
+
+#if defined(CONFIG_BT_EXT_ADV)
+static uint8_t long_val[2][200];
+static const struct bt_data ad_long[] = {
+	BT_DATA(BT_DATA_MANUFACTURER_DATA, long_val[0], sizeof(long_val[0])),
+	BT_DATA(BT_DATA_MANUFACTURER_DATA, long_val[1], sizeof(long_val[1])),
+};
+#endif /* CONFIG_BT_EXT_ADV */
+
+#define SET_CONN                                                                                   \
+	BT_LE_ADV_PARAM(BT_LE_ADV_OPT_EXT_ADV | BT_LE_ADV_OPT_CONN, BT_GAP_ADV_FAST_INT_MIN_2,     \
+			BT_GAP_ADV_FAST_INT_MAX_2, NULL)
 
 typedef void (*async_fn_t)(struct bt_async_op *op, int *ret);
 
@@ -94,6 +107,47 @@ static void adv_identity(int *ret)
 					       BT_GAP_ADV_FAST_INT_MAX_2, NULL),
 			       ad, 1U, NULL, 0U);
 }
+
+#if defined(CONFIG_BT_EXT_ADV)
+CALL(set_create, bt_le_ext_adv_create(SET_CONN, NULL, &set),
+	bt_le_ext_adv_create_async(BT_DEV_DEFAULT, SET_CONN, NULL, &set, op))
+CALL(set_create_invalid,
+	bt_le_ext_adv_create(BT_LE_ADV_PARAM(BT_LE_ADV_OPT_CODED, BT_GAP_ADV_FAST_INT_MIN_2,
+		BT_GAP_ADV_FAST_INT_MAX_2, NULL),
+		NULL, &set),
+	bt_le_ext_adv_create_async(BT_DEV_DEFAULT,
+		BT_LE_ADV_PARAM(BT_LE_ADV_OPT_CODED, BT_GAP_ADV_FAST_INT_MIN_2,
+		BT_GAP_ADV_FAST_INT_MAX_2, NULL),
+		NULL, &set, op))
+CALL(set_param, bt_le_ext_adv_update_param(set, BT_LE_EXT_ADV_NCONN),
+	bt_le_ext_adv_update_param_async(set, BT_LE_EXT_ADV_NCONN, op))
+CALL(set_data, bt_le_ext_adv_set_data(set, ad, 1U, NULL, 0U),
+	bt_le_ext_adv_set_data_async(set, ad, 1U, NULL, 0U, op))
+CALL(set_data_long, bt_le_ext_adv_set_data(set, ad_long, 2U, NULL, 0U),
+	bt_le_ext_adv_set_data_async(set, ad_long, 2U, NULL, 0U, op))
+CALL(set_data_scan, bt_le_ext_adv_set_data(set, NULL, 0U, ad, 1U),
+	bt_le_ext_adv_set_data_async(set, NULL, 0U, ad, 1U, op))
+CALL(set_delete, bt_le_ext_adv_delete(set), bt_le_ext_adv_delete_async(set, op))
+
+static void set_create_and_start(int *ret)
+{
+	set_create(ret);
+	if (*ret == 0) {
+		*ret = bt_le_ext_adv_start(set, NULL);
+	}
+}
+
+/* All sets are in use */
+static void sets_use(int *ret)
+{
+	struct bt_le_ext_adv *sets[CONFIG_BT_EXT_ADV_MAX_ADV_SET];
+
+	*ret = 0;
+	ARRAY_FOR_EACH(sets, i) {
+		*ret |= bt_le_ext_adv_create(BT_LE_EXT_ADV_NCONN, NULL, &sets[i]);
+	}
+}
+#endif /* CONFIG_BT_EXT_ADV */
 
 static void create_other(int *ret)
 {
@@ -192,6 +246,26 @@ static const struct equiv_case cases[] = {
 	CASE(adv_identity, create),
 #endif /* !CONFIG_BT_PRIVACY || CONFIG_BT_EXT_ADV */
 	CASES_CMD(NULL, create, "I"),
+
+#if defined(CONFIG_BT_EXT_ADV)
+	CASE(NULL, set_create),
+	CASE(NULL, set_create_invalid),
+	CASE(sets_use, set_create),
+	CASES_CMD(NULL, set_create, "AP:0"),
+	CASE(set_create, set_param),
+	CASE(set_create_and_start, set_param),
+	CASES_CMD(set_create, set_param, "AP:0"),
+	CASE(set_create, set_data),
+	CASE(set_create, set_data_long),
+	CASE(set_create, set_data_scan),
+	CASE(set_create_and_start, set_data),
+	CASE(set_create_and_start, set_data_long),
+	CASES_CMD(set_create, set_data, "AD:0"),
+	CASES_CMD(set_create, set_data_long, "AD:0"),
+	CASE(set_create, set_delete),
+	CASE(set_create_and_start, set_delete),
+	CASES_CMD(set_create, set_delete, "AX:0"),
+#endif /* CONFIG_BT_EXT_ADV */
 };
 
 struct outcome {
@@ -202,6 +276,8 @@ struct outcome {
 	char later[64];
 	/* What the controller does, and whether the application has got an object */
 	char state[64];
+	/* The advertising sets that the controller has */
+	char sets[16];
 	/* The parameters and the data that it has got, without the addresses */
 	uint32_t hash;
 };
@@ -225,13 +301,17 @@ static void hash_add(uint32_t *hash, const void *data, size_t len)
 
 static uint32_t ctlr_hash(void)
 {
-	static const char *const names[] = {"SP", "S1", "I"};
+	static const char *const names[] = {"SP", "S1", "I", "AP"};
 	uint32_t hash = 0U;
 
 	ARRAY_FOR_EACH(names, i) {
 		const void *param = ctlr_param(names[i]);
 
 		hash_add(&hash, (param != NULL) ? param : "", (param != NULL) ? UINT8_MAX : 1U);
+	}
+
+	ARRAY_FOR_EACH_PTR(ctlr.adv, adv) {
+		hash_add(&hash, &adv->ad, sizeof(adv->ad));
 	}
 
 	return hash;
@@ -256,6 +336,7 @@ static void run(const struct equiv_case *c, bool is_async, struct outcome *out)
 	settle();
 	conn_put(&conn);
 	conn_put(&other_conn);
+	set = NULL;
 	zassert_ok(bt_enable(NULL), "%s", c->name);
 	settle();
 
@@ -306,9 +387,11 @@ static void run(const struct equiv_case *c, bool is_async, struct outcome *out)
 
 	settle();
 	(void)snprintf(out->later, sizeof(out->later), "%s", ctlr_log());
-	(void)snprintf(out->state, sizeof(out->state), "s%d i%d a%d%d%d c%d", ctlr.scanning,
+	(void)snprintf(out->state, sizeof(out->state), "s%d i%d a%d%d%d c%d o%d", ctlr.scanning,
 		       ctlr.initiating, ctlr.adv[0].enabled, ctlr.adv[1].enabled,
-		       ctlr.adv[2].enabled, conn != NULL);
+		       ctlr.adv[2].enabled, conn != NULL, set != NULL);
+	(void)snprintf(out->sets, sizeof(out->sets), "%d%d%d%d", ctlr.adv[0].exists,
+		       ctlr.adv[1].exists, ctlr.adv[2].exists, ctlr.adv[3].exists);
 	out->hash = ctlr_hash();
 
 	zexpect_true(c->refuse == NULL || ctlr_has_refused(), "%s: not sent", c->name);
@@ -359,6 +442,8 @@ static void compare_all(bool is_public)
 
 		zexpect_str_equal(async.cmds, sync.cmds, "%s: sent \"%s\", synchronous \"%s\"",
 				  c->name, async.cmds, sync.cmds);
+		zexpect_str_equal(async.sets, sync.sets, "%s: sets %s, synchronous %s", c->name,
+				  async.sets, sync.sets);
 		zexpect_equal(async.hash, sync.hash, "%s: not the same parameters", c->name);
 	}
 }

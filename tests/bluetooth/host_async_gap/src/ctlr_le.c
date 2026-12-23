@@ -43,6 +43,7 @@ static K_SEM_DEFINE(held_sem, 0, 1);
 static bool has_scan_params;
 /* The own address types in the parameters */
 static uint8_t scan_own_type;
+static uint8_t adv_own_type[CTLR_SETS];
 
 /* See ctlr_param() */
 static struct {
@@ -53,6 +54,7 @@ static struct {
 	{.name = "S1"},
 	{.name = "SP"},
 	{.name = "I"},
+	{.name = "AP"},
 };
 
 static void param_record(const char *name, const uint8_t *val, uint8_t len)
@@ -171,6 +173,10 @@ static void cmd_name(uint16_t opcode, const uint8_t *param, char name[NAME_SIZE]
 		base = "AS";
 		set = param[0];
 		break;
+	case BT_HCI_OP_LE_REMOVE_ADV_SET:
+		base = "AX";
+		set = param[0];
+		break;
 	case BT_HCI_OP_LE_SET_RANDOM_ADDRESS:
 		base = "R";
 		break;
@@ -208,6 +214,19 @@ static bool own_addr_is_set(uint8_t own_type, const bt_addr_t *random_addr)
 {
 	return (own_type != BT_HCI_OWN_ADDR_RANDOM && own_type != BT_HCI_OWN_ADDR_RPA_OR_RANDOM) ||
 	       !bt_addr_eq(random_addr, BT_ADDR_ANY);
+}
+
+/* The Controller has the data of a set, with this fragment */
+static void data_set(uint8_t *dst, uint16_t *dst_len, const uint8_t *data, uint8_t len, uint8_t op)
+{
+	if (op == BT_HCI_LE_EXT_ADV_OP_COMPLETE_DATA || op == BT_HCI_LE_EXT_ADV_OP_FIRST_FRAG) {
+		*dst_len = 0U;
+	}
+
+	if (*dst_len + len <= BT_GAP_ADV_MAX_EXT_ADV_DATA_LEN) {
+		(void)memcpy(&dst[*dst_len], data, len);
+		*dst_len += len;
+	}
 }
 
 static uint8_t scan_apply(uint16_t opcode, const uint8_t *param)
@@ -250,9 +269,19 @@ static uint8_t adv_apply(uint16_t opcode, const uint8_t *param)
 			return BT_HCI_ERR_CMD_DISALLOWED;
 		}
 
+		ctlr.adv[0].exists = true;
+		adv_own_type[0] = ((const struct bt_hci_cp_le_set_adv_param *)param)->own_addr_type;
 		return BT_HCI_ERR_SUCCESS;
 	default:
 		/* The parameter of the enable */
+		if (!ctlr.adv[0].exists) {
+			return BT_HCI_ERR_CMD_DISALLOWED;
+		}
+
+		if (param[0] != 0U && !own_addr_is_set(adv_own_type[0], &ctlr.random_addr)) {
+			return BT_HCI_ERR_INVALID_PARAM;
+		}
+
 		ctlr.adv[0].enabled = (param[0] != 0U);
 		return BT_HCI_ERR_SUCCESS;
 	}
@@ -269,9 +298,55 @@ static uint8_t set_apply(uint16_t opcode, const uint8_t *param)
 			return BT_HCI_ERR_CMD_DISALLOWED;
 		}
 
+		ctlr.adv[param[0]].exists = true;
+		adv_own_type[param[0]] =
+			((const struct bt_hci_cp_le_set_ext_adv_param *)param)->own_addr_type;
+		return BT_HCI_ERR_SUCCESS;
+	case BT_HCI_OP_LE_SET_EXT_ADV_DATA:
+	{
+		const struct bt_hci_cp_le_set_ext_adv_data *cp = (const void *)param;
+
+		if (ctlr.adv[cp->handle].enabled &&
+		    cp->op != BT_HCI_LE_EXT_ADV_OP_COMPLETE_DATA) {
+			return BT_HCI_ERR_CMD_DISALLOWED;
+		}
+
+		data_set(ctlr.adv[cp->handle].ad.val, &ctlr.adv[cp->handle].ad.len, cp->data,
+			 cp->len, cp->op);
+		return BT_HCI_ERR_SUCCESS;
+	}
+	case BT_HCI_OP_LE_SET_ADV_SET_RANDOM_ADDR:
+		if (!ctlr.adv[param[0]].exists) {
+			return BT_HCI_ERR_UNKNOWN_ADV_IDENTIFIER;
+		}
+
+		if (ctlr.adv[param[0]].enabled) {
+			/* Allowed for a set that is not connectable, but the address would then
+			 * change before the data does
+			 */
+			return BT_HCI_ERR_CMD_DISALLOWED;
+		}
+
+		bt_addr_copy(&ctlr.adv[param[0]].addr, (const bt_addr_t *)&param[1]);
+		return BT_HCI_ERR_SUCCESS;
+	case BT_HCI_OP_LE_REMOVE_ADV_SET:
+		if (ctlr.adv[param[0]].enabled) {
+			return BT_HCI_ERR_CMD_DISALLOWED;
+		}
+
+		(void)memset(&ctlr.adv[param[0]], 0, sizeof(ctlr.adv[0]));
 		return BT_HCI_ERR_SUCCESS;
 	default: {
 		const uint8_t set = enable->s[0].handle;
+
+		if (!ctlr.adv[set].exists) {
+			return BT_HCI_ERR_UNKNOWN_ADV_IDENTIFIER;
+		}
+
+		if (enable->enable != 0U &&
+		    !own_addr_is_set(adv_own_type[set], &ctlr.adv[set].addr)) {
+			return BT_HCI_ERR_INVALID_PARAM;
+		}
 
 		ctlr.adv[set].enabled = (enable->enable != 0U);
 		return BT_HCI_ERR_SUCCESS;
@@ -336,6 +411,9 @@ static uint8_t cmd_apply(uint16_t opcode, const uint8_t *param)
 	case BT_HCI_OP_LE_SET_ADV_ENABLE:
 		return adv_apply(opcode, param);
 	case BT_HCI_OP_LE_SET_EXT_ADV_PARAM:
+	case BT_HCI_OP_LE_SET_EXT_ADV_DATA:
+	case BT_HCI_OP_LE_SET_ADV_SET_RANDOM_ADDR:
+	case BT_HCI_OP_LE_REMOVE_ADV_SET:
 	case BT_HCI_OP_LE_SET_EXT_ADV_ENABLE:
 		return set_apply(opcode, param);
 	case BT_HCI_OP_LE_SET_RANDOM_ADDRESS:

@@ -244,6 +244,13 @@ static ZTEST(gap_async_rpa, test_rotation_asked_for_twice)
 }
 
 #if defined(CONFIG_BT_EXT_ADV)
+TEST_OP_DEFINE(data_op, "data");
+
+static uint8_t val[] = {0x01U};
+static const struct bt_data data[] = {
+	BT_DATA(BT_DATA_MANUFACTURER_DATA, val, sizeof(val)),
+};
+
 /* What the callback for the end of an address does */
 static void (*on_expired)(struct bt_le_ext_adv *adv);
 
@@ -254,6 +261,17 @@ static bool expired(struct bt_le_ext_adv *adv)
 	}
 
 	return true;
+}
+
+static void set_data(struct bt_le_ext_adv *adv)
+{
+	zexpect_ok(bt_le_ext_adv_set_data(adv, data, ARRAY_SIZE(data), NULL, 0U));
+}
+
+static void set_data_async(struct bt_le_ext_adv *adv)
+{
+	zexpect_ok(bt_le_ext_adv_set_data_async(adv, data, ARRAY_SIZE(data), NULL, 0U,
+						&data_op.op));
 }
 
 static void do_connect(struct bt_le_ext_adv *adv)
@@ -279,6 +297,26 @@ static void set_start(void (*fn)(struct bt_le_ext_adv *adv))
 	(void)ctlr_log();
 }
 
+/* Data for the new address is there before the set runs with that if the synchronous function sets
+ * it. An operation is carried out after the rotation, whichever thread that is in.
+ */
+static ZTEST(gap_async_rpa, test_data_in_rpa_expired)
+{
+	set_start(set_data);
+	rotate();
+	EXPECT_CMDS("A0:0 AD:0 R R:0 A1:0");
+
+	on_expired = set_data_async;
+	rotate();
+	EXPECT_EVENTS("data=0");
+	EXPECT_CMDS("A0:0 R R:0 A1:0 AD:0");
+
+	call_start(0U, oob_get);
+	zexpect_ok(call_wait(0U));
+	EXPECT_EVENTS("data=0");
+	EXPECT_CMDS("A0:0 R R:0 A1:0 AD:0");
+}
+
 /* That needs a new address as well, unless it comes after the rotation */
 static ZTEST(gap_async_rpa, test_connect_in_rpa_expired)
 {
@@ -288,6 +326,22 @@ static ZTEST(gap_async_rpa, test_connect_in_rpa_expired)
 	zassert_true(ctlr.initiating);
 	ctlr_initiator_end(BT_HCI_ERR_SUCCESS);
 	EXPECT_EVENTS("op=0 C=0");
+}
+
+/* A new address is refused while an operation creates a set as well */
+static ZTEST(gap_async_rpa, test_rotation_asked_for_during_create)
+{
+	struct bt_le_ext_adv *adv = NULL;
+
+	ctlr_hold("AP:0");
+	zassert_ok(bt_le_ext_adv_create_async(BT_DEV_DEFAULT, BT_LE_EXT_ADV_NCONN, NULL, &adv,
+					      &op.op));
+	ctlr_held_wait();
+	call_start(0U, oob_get);
+	zexpect_equal(call_wait(0U), -EBUSY);
+	ctlr_release();
+	EXPECT_EVENTS("op=0");
+	zexpect_ok(oob_get());
 }
 
 #endif /* CONFIG_BT_EXT_ADV */

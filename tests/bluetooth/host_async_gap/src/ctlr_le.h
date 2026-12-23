@@ -10,6 +10,7 @@
 #include <stdint.h>
 
 #include <zephyr/bluetooth/addr.h>
+#include <zephyr/bluetooth/gap.h>
 
 #include "ctlr.h"
 
@@ -27,7 +28,14 @@ struct ctlr_state {
 	bt_addr_t random_addr;
 	/* Legacy advertising, or one per set */
 	struct {
+		bool exists;
 		bool enabled;
+		bt_addr_t addr;
+		/* Advertising data, with all fragments */
+		struct {
+			uint8_t val[BT_GAP_ADV_MAX_EXT_ADV_DATA_LEN];
+			uint16_t len;
+		} ad;
 	} adv[CTLR_SETS];
 	/* Commands that the Host should not have sent in this state */
 	unsigned int disallowed;
@@ -50,6 +58,7 @@ void ctlr_le_reset(void);
  *
  *  S0 S1     scan disable, enable         SP  scan parameters
  *  A0 A1     advertising disable, enable  AP AD AS  its parameters, data and scan response data
+ *  AX        advertising set removed
  *  R         random address               L+  peer added to the resolving list
  *  I IC      create connection, cancel    D   disconnect
  *
@@ -58,7 +67,7 @@ void ctlr_le_reset(void);
 const char *ctlr_log(void);
 
 /* The parameters of the last command with this name but for the handle, or NULL if there was none.
- * Kept for S1, SP and I.
+ * Kept for S1, SP, I and AP.
  */
 const void *ctlr_param(const char *name);
 
