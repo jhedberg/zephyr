@@ -589,9 +589,9 @@ Other notable changes
   * :kconfig:option:`CONFIG_BT_PRIVACY` can now be enabled in Broadcaster- and Observer-only builds,
     without :kconfig:option:`CONFIG_BT_SMP`.
   * With :kconfig:option:`CONFIG_BT_ASYNC_API` (experimental), an application can scan, advertise,
-    connect and disconnect, exchange the ATT_MTU, discover, read and write the attributes of a
-    GATT server, and send SDUs on L2CAP channels without waiting for the Host in any thread. Each
-    operation is in memory of the application and reports its own result, see
+    connect and disconnect, exchange the ATT_MTU, discover, read, write and subscribe to the
+    attributes of a GATT server, and send SDUs on L2CAP channels without waiting for the Host in any
+    thread. Each operation is in memory of the application and reports its own result, see
     :ref:`bluetooth_async`.
 
 * Hardware information

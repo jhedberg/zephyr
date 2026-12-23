@@ -124,8 +124,9 @@ report, without waiting for the first one:
                                           BT_LE_CONN_PARAM_DEFAULT, &conn, &connect_op);
    }
 
-The result of each operation is what the synchronous function would have returned if it had
-been called when the operations before it had completed.
+The :zephyr:code-sample:`ble_central_async` sample does that. The result of each
+operation is what the synchronous function would have returned if it had been called
+when the operations before it had completed.
 
 Connecting and disconnecting
 ****************************
@@ -154,6 +155,71 @@ An attempt to connect that was given up ends with an event of the Controller. Wi
 :kconfig:option:`CONFIG_BT_ASYNC_API`, :c:func:`bt_conn_le_create` and
 :c:func:`bt_conn_le_create_synced` return ``-EALREADY`` until the Controller has told that, also in
 an application that only uses synchronous functions.
+
+A central without a thread of its own
+*************************************
+
+The :zephyr:code-sample:`ble_central_async` sample collects the measurements of a heart
+rate sensor. It has one operation for each step that can be in progress at the same time,
+and each completion callback starts the next step.
+
+**Scan and connect.** The callback for a report stops the scanner and connects, in one go.
+The attempt has a timeout, which is a result of the operation like any other:
+
+.. literalinclude:: ../../../../../samples/bluetooth/central_async/src/main.c
+   :language: c
+   :start-at: static void device_found(
+   :end-before: static void disconnected(
+
+**Security.** There is no operation for it. :c:func:`bt_conn_set_security` does not wait, and
+the ``security_changed`` callback tells the result. It has no order against completions, and
+the peer can ask for security as well, so the application looks at the level that there is:
+
+.. literalinclude:: ../../../../../samples/bluetooth/central_async/src/main.c
+   :language: c
+   :start-at: static void connect_done(
+   :end-before: static bool find_hrs(
+
+**Discover, subscribe, write.** An error of the peer is a positive result, and a local one a
+negative one. After ``-ENOTCONN``, the ``disconnected`` callback follows, and there is nothing
+to clean up in the completion callback:
+
+.. literalinclude:: ../../../../../samples/bluetooth/central_async/src/main.c
+   :language: c
+   :start-at: static void subscribe_done(
+   :end-before: static uint8_t ccc_found(
+
+**A peer that does not respond.** ATT gives a peer 30 seconds, and then the connection is gone.
+A cancel has no effect on a subscribe that has been sent. To give up earlier, disconnect:
+:c:func:`bt_conn_disconnect_async` does not wait for the subscribe, which completes with
+``-ENOTCONN`` then. Here a work item does that. As it runs in another thread, it takes a
+reference to the connection, and its operation is not part of the memory of the connection:
+
+.. literalinclude:: ../../../../../samples/bluetooth/central_async/src/main.c
+   :language: c
+   :start-at: static void setup_timeout(
+   :end-before: static K_WORK_DELAYABLE_DEFINE(
+
+**The connection is lost.** Free the memory of a connection in the ``disconnected`` callback, and
+nowhere else. All operations of the connection have completed then, also those that a completion
+callback has submitted since it was lost, and the Host does not use what they have borrowed.
+This holds for all that is submitted in callbacks of the Host. An operation that another thread
+submits needs memory of its own.
+
+The parameters of a subscription are an exception. For a bonded peer, the Host keeps the
+subscription, and uses them when the peer is connected again. Either they stay where they are,
+or the application sets :c:enumerator:`BT_GATT_SUBSCRIBE_FLAG_VOLATILE`, as the sample does: the
+subscription ends with the connection then, before the callback. Then the application can start
+again:
+
+.. literalinclude:: ../../../../../samples/bluetooth/central_async/src/main.c
+   :language: c
+   :start-at: static void disconnected(
+   :end-before: BT_CONN_CB_DEFINE(
+
+**The end.** :c:func:`bt_disable` ends all operations, and the connections, which the
+``disconnected`` callback is told as well. When it returns in a thread of the application, every
+completion callback has returned. What a callback submits meanwhile is refused with ``-EHOSTDOWN``.
 
 API Reference
 *************
