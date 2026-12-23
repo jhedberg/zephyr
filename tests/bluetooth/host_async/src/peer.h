@@ -17,10 +17,17 @@
  * else that the Host sends.
  */
 
-/* It has one value that can be read, that of a characteristic */
+/* Its first service has one characteristic with a CCC descriptor, its second service has none,
+ * and there are no attributes behind that
+ */
 #define PEER_SVC_UUID    0xfff0U
 #define PEER_CHRC_UUID   0xfff1U
+#define PEER_SVC2_UUID   0xfff2U
+#define PEER_SVC_HANDLE  0x0001U
+#define PEER_CHRC_HANDLE 0x0002U
 #define PEER_VAL_HANDLE  0x0003U
+#define PEER_CCC_HANDLE  0x0004U
+#define PEER_SVC2_HANDLE 0x0005U
 
 #define PEER_VAL_MAX 128U
 

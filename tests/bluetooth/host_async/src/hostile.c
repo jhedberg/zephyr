@@ -35,11 +35,13 @@ static struct bt_conn *conns[CONFIG_BT_MAX_CONN];
 /* What the operations of a connection use */
 static struct {
 	struct bt_gatt_read_params read;
+	struct bt_gatt_discover_params discover;
 	struct bt_gatt_read_params last_read;
 } params[CONFIG_BT_MAX_CONN];
 
 enum {
 	OP_READ,
+	OP_DISCOVER,
 	OP_LAST_READ,
 	OP_DISCONNECT,
 	OP_CNT,
@@ -53,6 +55,12 @@ static uint8_t read_func(struct bt_conn *conn, uint8_t err, struct bt_gatt_read_
 	return BT_GATT_ITER_CONTINUE;
 }
 
+static uint8_t discover_func(struct bt_conn *conn, const struct bt_gatt_attr *attr,
+			     struct bt_gatt_discover_params *p)
+{
+	return BT_GATT_ITER_CONTINUE;
+}
+
 /* Submits one operation of each kind on a connection, without waiting for any of them */
 static void submit_all(unsigned int idx, bool with_disconnect)
 {
@@ -61,6 +69,12 @@ static void submit_all(unsigned int idx, bool with_disconnect)
 		.handle_count = 1U,
 		.single.handle = PEER_VAL_HANDLE,
 	};
+	params[idx].discover = (struct bt_gatt_discover_params){
+		.func = discover_func,
+		.start_handle = BT_ATT_FIRST_ATTRIBUTE_HANDLE,
+		.end_handle = BT_ATT_LAST_ATTRIBUTE_HANDLE,
+		.type = BT_GATT_DISCOVER_PRIMARY,
+	};
 	params[idx].last_read = params[idx].read;
 
 	for (size_t i = 0U; i < OP_CNT; i++) {
@@ -68,6 +82,8 @@ static void submit_all(unsigned int idx, bool with_disconnect)
 	}
 
 	zassert_ok(bt_gatt_read_async(conns[idx], &params[idx].read, &ops[idx][OP_READ].op));
+	zassert_ok(bt_gatt_discover_async(conns[idx], &params[idx].discover,
+					  &ops[idx][OP_DISCOVER].op));
 	zassert_ok(bt_gatt_read_async(conns[idx], &params[idx].last_read,
 				      &ops[idx][OP_LAST_READ].op));
 	if (with_disconnect) {

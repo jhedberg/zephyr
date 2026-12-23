@@ -46,6 +46,8 @@ static struct bt_conn *conn;
 static uint8_t data[PEER_VAL_MAX];
 static size_t data_len;
 static unsigned int data_cnt;
+static uint16_t handles[8];
+static unsigned int attr_cnt;
 /* Told the end or an error, or invoked at all if it should not be */
 static unsigned int unexpected_cnt;
 
@@ -56,6 +58,7 @@ static void gatt_before(void *fixture)
 {
 	data_len = 0U;
 	data_cnt = 0U;
+	attr_cnt = 0U;
 	unexpected_cnt = 0U;
 	iter = BT_GATT_ITER_CONTINUE;
 	in_data = NULL;
@@ -85,6 +88,22 @@ static uint8_t read_func(struct bt_conn *c, uint8_t err, struct bt_gatt_read_par
 		data_len += len;
 	}
 
+	if (in_data != NULL) {
+		in_data();
+	}
+
+	return iter;
+}
+
+static uint8_t discover_func(struct bt_conn *c, const struct bt_gatt_attr *attr,
+			     struct bt_gatt_discover_params *params)
+{
+	if (c != conn || attr == NULL) {
+		unexpected_cnt++;
+		return BT_GATT_ITER_STOP;
+	}
+
+	handles[attr_cnt++ % ARRAY_SIZE(handles)] = attr->handle;
 	if (in_data != NULL) {
 		in_data();
 	}
@@ -239,6 +258,61 @@ static ZTEST(async_gatt, test_timeout)
 	zexpect_equal(test_conn_events.disconnected, 1U);
 	zexpect_true(second.seq < test_conn_events.disconnected_seq);
 	zexpect_equal(atomic_get(&peer.req_count), 1);
+}
+
+static ZTEST(async_gatt, test_discover)
+{
+	struct bt_gatt_discover_params params = {
+		.func = discover_func,
+		.start_handle = BT_ATT_FIRST_ATTRIBUTE_HANDLE,
+		.end_handle = BT_ATT_LAST_ATTRIBUTE_HANDLE,
+		.type = BT_GATT_DISCOVER_PRIMARY,
+	};
+	struct test_op op;
+
+	test_op_init(&op);
+
+	/* The end of the range is an error response for the Host, and a success for the caller */
+	zassert_ok(bt_gatt_discover_async(conn, &params, &op.op));
+	zexpect_equal(test_op_wait(&op), 0);
+	zassert_equal(attr_cnt, 2U);
+	zexpect_equal(handles[0], PEER_SVC_HANDLE);
+	zexpect_equal(handles[1], PEER_SVC2_HANDLE);
+
+	/* So is a service that is not there */
+	params.start_handle = BT_ATT_FIRST_ATTRIBUTE_HANDLE;
+	params.uuid = BT_UUID_DECLARE_16(PEER_CHRC_UUID);
+	zassert_ok(bt_gatt_discover_async(conn, &params, &op.op));
+	zexpect_equal(test_op_wait(&op), 0);
+	zexpect_equal(attr_cnt, 2U);
+
+	params.start_handle = BT_ATT_FIRST_ATTRIBUTE_HANDLE;
+	params.uuid = NULL;
+	params.type = BT_GATT_DISCOVER_CHARACTERISTIC;
+	zassert_ok(bt_gatt_discover_async(conn, &params, &op.op));
+	zexpect_equal(test_op_wait(&op), 0);
+	zassert_equal(attr_cnt, 3U);
+	zexpect_equal(handles[2], PEER_CHRC_HANDLE);
+
+	params.start_handle = PEER_VAL_HANDLE;
+	params.type = BT_GATT_DISCOVER_DESCRIPTOR;
+	iter = BT_GATT_ITER_STOP;
+	zassert_ok(bt_gatt_discover_async(conn, &params, &op.op));
+	zexpect_equal(test_op_wait(&op), 0);
+	zassert_equal(attr_cnt, 4U);
+	zexpect_equal(handles[3], PEER_CCC_HANDLE);
+
+	/* An error that bt_gatt_discover() cannot tell from the end of the range */
+	params.start_handle = BT_ATT_FIRST_ATTRIBUTE_HANDLE;
+	peer.err = BT_ATT_ERR_INSUFFICIENT_RESOURCES;
+	zassert_ok(bt_gatt_discover_async(conn, &params, &op.op));
+	zexpect_equal(test_op_wait(&op), BT_ATT_ERR_INSUFFICIENT_RESOURCES);
+	peer.err = 0U;
+
+	/* What the arguments alone do not tell is a result */
+	params.type = BT_GATT_DISCOVER_STD_CHAR_DESC;
+	zassert_ok(bt_gatt_discover_async(conn, &params, &op.op));
+	zexpect_equal(test_op_wait(&op), -EINVAL);
 }
 
 /* More requests than the pools of the Host have room for */
@@ -574,6 +648,42 @@ static ZTEST(async_gatt, test_params_of_sync_procedure)
 	zexpect_true(peer_respond(CTLR_HANDLE(0)));
 	test_settle();
 	zexpect_equal(data_cnt, 1U);
+}
+
+static struct bt_gatt_discover_params chain_params;
+static int chain_ret;
+
+static void chain_sync_discover(void)
+{
+	chain_params.start_handle = PEER_CHRC_HANDLE;
+	chain_ret = bt_gatt_discover(conn, &chain_params);
+}
+
+/* How a discovery is chained with the synchronous function, in the callback for data. The operation
+ * is about to complete, and must not have a request then.
+ */
+static ZTEST(async_gatt, test_sync_function_in_data_callback)
+{
+	struct test_op op;
+
+	test_op_init(&op);
+	chain_ret = TEST_NO_RESULT;
+	chain_params = (struct bt_gatt_discover_params){
+		.func = discover_func,
+		.start_handle = BT_ATT_FIRST_ATTRIBUTE_HANDLE,
+		.end_handle = BT_ATT_LAST_ATTRIBUTE_HANDLE,
+		.type = BT_GATT_DISCOVER_ATTRIBUTE,
+	};
+	in_data = chain_sync_discover;
+	iter = BT_GATT_ITER_STOP;
+
+	zassert_ok(bt_gatt_discover_async(conn, &chain_params, &op.op));
+	zexpect_equal(test_op_wait(&op), 0);
+	(void)memset(&op, 0xa5, sizeof(op));
+	test_settle();
+	zexpect_equal(chain_ret, -EBUSY);
+	zexpect_equal(attr_cnt, 1U);
+	zexpect_equal(atomic_get(&peer.req_count), 1);
 }
 
 static ZTEST(async_gatt, test_no_connection_object)

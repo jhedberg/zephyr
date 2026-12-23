@@ -47,6 +47,36 @@ static void rsp_error(const uint8_t *req, uint16_t handle, uint8_t err)
 	(void)net_buf_simple_add_u8(&rsp, err);
 }
 
+/* Services with the UUID of the request, or all of them if that is 0 */
+static bool rsp_services(uint16_t start, uint16_t uuid, bool has_uuids)
+{
+	static const struct {
+		uint16_t start;
+		uint16_t end;
+		uint16_t uuid;
+	} svcs[] = {
+		{PEER_SVC_HANDLE, PEER_CCC_HANDLE, PEER_SVC_UUID},
+		{PEER_SVC2_HANDLE, PEER_SVC2_HANDLE, PEER_SVC2_UUID},
+	};
+	bool is_found = false;
+
+	ARRAY_FOR_EACH_PTR(svcs, svc) {
+		if (svc->start < start || (uuid != 0U && svc->uuid != uuid)) {
+			continue;
+		}
+
+		net_buf_simple_add_le16(&rsp, svc->start);
+		net_buf_simple_add_le16(&rsp, svc->end);
+		if (has_uuids) {
+			net_buf_simple_add_le16(&rsp, svc->uuid);
+		}
+
+		is_found = true;
+	}
+
+	return is_found;
+}
+
 static uint8_t build_rsp(const uint8_t *req, size_t len)
 {
 	const uint16_t arg = (len >= 3U) ? sys_get_le16(&req[1]) : 0U;
@@ -55,10 +85,27 @@ static uint8_t build_rsp(const uint8_t *req, size_t len)
 	net_buf_simple_reset(&rsp);
 
 	switch (req[0]) {
+	case BT_ATT_OP_READ_GROUP_REQ:
+		(void)net_buf_simple_add_u8(&rsp, BT_ATT_OP_READ_GROUP_RSP);
+		(void)net_buf_simple_add_u8(&rsp, 6U);
+		return rsp_services(arg, 0U, true) ? 0U : BT_ATT_ERR_ATTRIBUTE_NOT_FOUND;
+	case BT_ATT_OP_FIND_TYPE_REQ:
+		(void)net_buf_simple_add_u8(&rsp, BT_ATT_OP_FIND_TYPE_RSP);
+		return rsp_services(arg, sys_get_le16(&req[7]), false) ?
+		       0U : BT_ATT_ERR_ATTRIBUTE_NOT_FOUND;
 	case BT_ATT_OP_READ_TYPE_REQ: {
 		const uint16_t uuid = sys_get_le16(&req[5]);
 
 		(void)net_buf_simple_add_u8(&rsp, BT_ATT_OP_READ_TYPE_RSP);
+		if (uuid == BT_UUID_GATT_CHRC_VAL && arg <= PEER_CHRC_HANDLE) {
+			(void)net_buf_simple_add_u8(&rsp, 7U);
+			net_buf_simple_add_le16(&rsp, PEER_CHRC_HANDLE);
+			(void)net_buf_simple_add_u8(&rsp, 0x1aU);
+			net_buf_simple_add_le16(&rsp, PEER_VAL_HANDLE);
+			net_buf_simple_add_le16(&rsp, PEER_CHRC_UUID);
+			return 0U;
+		}
+
 		if (uuid == PEER_CHRC_UUID && arg <= PEER_VAL_HANDLE) {
 			(void)net_buf_simple_add_u8(&rsp, 2U + VAL_LEN_DEFAULT);
 			net_buf_simple_add_le16(&rsp, PEER_VAL_HANDLE);
@@ -68,6 +115,16 @@ static uint8_t build_rsp(const uint8_t *req, size_t len)
 
 		return BT_ATT_ERR_ATTRIBUTE_NOT_FOUND;
 	}
+	case BT_ATT_OP_FIND_INFO_REQ:
+		(void)net_buf_simple_add_u8(&rsp, BT_ATT_OP_FIND_INFO_RSP);
+		(void)net_buf_simple_add_u8(&rsp, BT_ATT_INFO_16);
+		if (arg <= PEER_CCC_HANDLE) {
+			net_buf_simple_add_le16(&rsp, PEER_CCC_HANDLE);
+			net_buf_simple_add_le16(&rsp, BT_UUID_GATT_CCC_VAL);
+			return 0U;
+		}
+
+		return BT_ATT_ERR_ATTRIBUTE_NOT_FOUND;
 	case BT_ATT_OP_READ_REQ:
 	case BT_ATT_OP_READ_BLOB_REQ: {
 		const size_t offset = (req[0] == BT_ATT_OP_READ_BLOB_REQ) ?
