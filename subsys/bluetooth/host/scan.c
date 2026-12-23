@@ -49,6 +49,8 @@ LOG_MODULE_REGISTER(bt_scan);
 struct scanner_state {
 	ATOMIC_DEFINE(scan_flags, BT_LE_SCAN_USER_NUM_FLAGS);
 	struct bt_le_scan_param explicit_scan_param;
+	/* When the scan with a timeout was started, in ms of uptime */
+	uint32_t limited_start;
 	struct bt_le_scan_param used_scan_param;
 };
 
@@ -310,6 +312,7 @@ static int start_le_scan_ext(struct bt_le_scan_param *scan_param)
 
 	if (scan_param->timeout > 0) {
 		atomic_set_bit(bt_dev.flags, BT_DEV_SCAN_LIMITED);
+		scan_state.limited_start = k_uptime_get_32();
 
 		/* Allow bt_le_oob_get_local to be called directly before
 		 * starting a scan limited by timeout.
@@ -797,12 +800,28 @@ check_pending_conn:
 }
 
 #if defined(CONFIG_BT_EXT_ADV)
+/* Whether the time of the scan that is running has passed. The clocks of the Host and of the
+ * controller differ, so an eighth of the time is allowed for that.
+ */
+static bool scan_time_has_passed(void)
+{
+	const uint32_t duration = 10U * scan_state.explicit_scan_param.timeout;
+
+	return k_uptime_get_32() - scan_state.limited_start >= duration - duration / 8U;
+}
+
 void bt_hci_le_scan_timeout(struct net_buf *buf)
 {
 	struct bt_le_scan_cb *listener, *next;
+	int err;
 
-	int err = bt_le_scan_user_remove(BT_LE_SCAN_USER_EXPLICIT_SCAN);
+	if (!atomic_test_bit(bt_dev.flags, BT_DEV_SCAN_LIMITED) || !scan_time_has_passed()) {
+		/* That of a scan that the application has stopped meanwhile */
+		LOG_DBG("Not for the scan that is running");
+		return;
+	}
 
+	err = bt_le_scan_user_remove(BT_LE_SCAN_USER_EXPLICIT_SCAN);
 	if (err) {
 		k_yield();
 		err = bt_le_scan_user_remove(BT_LE_SCAN_USER_EXPLICIT_SCAN);
