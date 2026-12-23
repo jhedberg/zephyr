@@ -408,3 +408,48 @@ static ZTEST(host_central, test_cancel_refused)
 	k_sleep(TEST_TIMEOUT);
 	zassert_equal(cancel_cmd.count, 1U, "Cancelled %u times", cancel_cmd.count);
 }
+
+static void adv_report_send(void)
+{
+	struct le_adv_report {
+		struct bt_hci_evt_le_meta_event meta;
+		struct bt_hci_evt_le_advertising_report report;
+		struct bt_hci_evt_le_advertising_info info;
+		int8_t rssi;
+	} __packed;
+	struct le_adv_report *evt;
+	struct net_buf *buf;
+
+	evt = evt_create(&buf, BT_HCI_EVT_LE_META_EVENT, sizeof(*evt));
+	evt->meta.subevent = BT_HCI_EVT_LE_ADVERTISING_REPORT;
+	evt->report.num_reports = 1U;
+	evt->info.evt_type = BT_HCI_ADV_IND;
+	bt_addr_le_copy(&evt->info.addr, &peer);
+	bt_hci_recv(hci_dev, buf);
+}
+
+/* A connection is refused while the Host looks for the peer of another one, and that goes on */
+static ZTEST(host_central, test_second_creation)
+{
+	const bt_addr_le_t second_peer = {
+		.type = BT_ADDR_LE_RANDOM,
+		.a.val = {0x07U, 0x02U, 0x03U, 0x04U, 0x05U, 0xc6U},
+	};
+	struct bt_conn *second = NULL;
+
+	host_resolving_set();
+	zassert_ok(create(0U));
+
+	zassert_equal(bt_conn_le_create(&second_peer, BT_CONN_LE_CREATE_CONN,
+					BT_LE_CONN_PARAM_DEFAULT, &second), -EALREADY);
+	zassert_is_null(second);
+	zassert_equal(create_auto(), -EINVAL);
+	zassert_true(is_scanning, "The Host does not look for the peer any more");
+	zassert_equal(create_cmd.count, 0U, "Created without a peer");
+
+	adv_report_send();
+	k_sleep(K_TICKS(1));
+	conn_complete_send(BT_HCI_ERR_SUCCESS);
+	zassert_ok(k_sem_take(&connected_sem, TEST_TIMEOUT), "Not connected");
+	zassert_equal(connected_err, 0U, "Told error 0x%02x", connected_err);
+}
