@@ -1493,6 +1493,10 @@ Bluetooth Host
   it has to set a longer timeout, or to connect again when the connected callback reports
   ``BT_HCI_ERR_UNKNOWN_CONN_ID``.
 
+* While the Host looks for a peer in this way, :c:func:`bt_conn_le_create_auto` returns ``-EINVAL``
+  and :c:func:`bt_conn_le_create_synced` returns ``-EALREADY``, as they do while the Controller
+  creates a connection. The pending connection never came up after such a call before.
+
 Bluetooth Mesh
 ==============
 

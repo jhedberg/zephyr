@@ -5038,6 +5038,31 @@ static void create_param_setup(const struct bt_conn_le_create_param *param)
 	(BT_CONN_LE_OPT_DECISIONS | BT_CONN_LE_OPT_DECISIONS_ONLY |                                \
 	 BT_CONN_LE_OPT_DECISIONS_LIST_ONLY)
 
+/* Whether a connection is being created, also if the Host is still looking for the peer with the
+ * scanner
+ */
+static bool is_creating_conn(void)
+{
+	struct bt_conn *conn;
+
+	if (atomic_test_bit(bt_dev.flags, BT_DEV_INITIATING)) {
+		return true;
+	}
+
+	if (!IS_ENABLED(CONFIG_BT_SMP)) {
+		return false;
+	}
+
+	conn = bt_conn_lookup_state_le(BT_ID_DEFAULT, NULL, BT_CONN_SCAN_BEFORE_INITIATING);
+	if (conn == NULL) {
+		return false;
+	}
+
+	bt_conn_unref(conn);
+
+	return true;
+}
+
 #if defined(CONFIG_BT_FILTER_ACCEPT_LIST)
 static int create_auto_decision_check(const struct bt_conn_le_create_param *create_param)
 {
@@ -5098,7 +5123,7 @@ int bt_conn_le_create_auto(const struct bt_conn_le_create_param *create_param,
 		return -EINVAL;
 	}
 
-	if (atomic_test_bit(bt_dev.flags, BT_DEV_INITIATING)) {
+	if (is_creating_conn()) {
 		return -EINVAL;
 	}
 
@@ -5207,7 +5232,7 @@ static int conn_le_create_common_checks(const bt_addr_le_t *peer,
 		return -EAGAIN;
 	}
 
-	if (atomic_test_bit(bt_dev.flags, BT_DEV_INITIATING)) {
+	if (is_creating_conn()) {
 		LOG_DBG("Conn check failed: device is already initiating.");
 		return -EALREADY;
 	}
