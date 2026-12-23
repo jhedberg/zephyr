@@ -632,10 +632,22 @@ struct bt_dev {
 		/* For the threads in bt_async_wait() */
 		struct k_mutex		wait_lock;
 		struct k_condvar	wait_cond;
+		/* What the operation that is being started changes, or NULL */
+		const void		*starting;
+		/* That operation sets the random address that is not that of an advertising set */
+		bool			sets_addr;
+		/* The synchronous functions that keep operations from starting, in other threads
+		 * than that of the Bluetooth workqueue
+		 */
+		uint8_t			sync_cnt;
+		/* Those on the Bluetooth workqueue, one in the other. Only used there. */
+		uint8_t			work_depth;
 		/* Whether operations are accepted, see async.c */
 		uint8_t			state;
 		/* A completion callback is being invoked */
 		bool			is_delivering;
+		/* What the Host has put off meanwhile, see bt_async_host_begin() */
+		uint8_t			deferred;
 		/* Carries them out and hands them back, on the Bluetooth workqueue */
 		struct k_work		work;
 	} async;
@@ -806,6 +818,10 @@ uint8_t bt_get_phy(uint8_t hci_phy);
 int bt_get_df_cte_type(uint8_t hci_cte_type);
 
 int bt_le_create_conn(const struct bt_conn *conn);
+/* Goes on with a connection that was to be created while the commands of an operation were on their
+ * way
+ */
+void bt_le_initiator_go_on(void);
 /* Returns -EAGAIN if the driver has not sent the command */
 int bt_le_create_conn_cancel(void);
 int bt_le_create_conn_synced(const struct bt_conn *conn, const struct bt_le_ext_adv *adv,

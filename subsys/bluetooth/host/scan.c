@@ -35,6 +35,7 @@
 #include <sys/types.h>
 
 #include "addr_internal.h"
+#include "async_internal.h"
 #include "common/bt_str.h"
 #include "conn_internal.h"
 #include "direction_internal.h"
@@ -506,7 +507,7 @@ static enum scan_action get_scan_action(struct bt_le_scan_param *scan_param)
 	}
 }
 
-static int scan_update(void)
+static int scan_update_now(void)
 {
 	int32_t err;
 
@@ -557,6 +558,19 @@ static int scan_update(void)
 	k_mutex_unlock(&scan_update_mutex);
 
 	return err;
+}
+
+static int scan_update(void)
+{
+	int err;
+
+	if (IS_ENABLED(CONFIG_BT_ASYNC_API) && !bt_async_host_begin(BT_ASYNC_DEFER_SCAN)) {
+		return 0;
+	}
+
+	err = scan_update_now();
+
+	return IS_ENABLED(CONFIG_BT_ASYNC_API) ? bt_async_sync_end(err) : err;
 }
 
 static int scan_check_if_state_allowed(enum bt_le_scan_user flag)
@@ -613,11 +627,68 @@ int bt_le_scan_user_remove(enum bt_le_scan_user flag)
 	return scan_update();
 }
 
+/* Create the connection that the scanner was started for. conn->le.resp_addr is the address that
+ * the peer advertises with. Takes the reference.
+ */
+static void pending_conn_create(struct bt_conn *conn)
+{
+	int err;
+
+	/* Stop the scanner if there is no other reason to have it running.
+	 * Ignore possible failures here, since the user is guaranteed to be removed
+	 * and the scanner state is updated once the initiator starts / stops.
+	 */
+	err = bt_le_scan_user_remove(BT_LE_SCAN_USER_CONN);
+	if (err) {
+		LOG_DBG("Error while removing conn user from scanner (%d)", err);
+	}
+
+	if (bt_le_create_conn(conn)) {
+		goto failed;
+	}
+
+	bt_conn_set_state(conn, BT_CONN_INITIATING);
+	bt_conn_unref(conn);
+	return;
+
+failed:
+	conn->err = BT_HCI_ERR_UNSPECIFIED;
+	bt_conn_set_state(conn, BT_CONN_DISCONNECTED);
+	bt_conn_unref(conn);
+	/* Just a best-effort check if the scanner should be started. */
+	err = bt_le_scan_user_remove(BT_LE_SCAN_USER_NONE);
+
+	if (err) {
+		LOG_WRN("Error while updating the scanner (%d)", err);
+	}
+}
+
+#if defined(CONFIG_BT_ASYNC_API) && defined(CONFIG_BT_CENTRAL)
+void bt_le_scan_pending_conn(void)
+{
+	struct bt_conn *conn;
+
+	conn = bt_conn_lookup_state_le(BT_ID_DEFAULT, NULL, BT_CONN_SCAN_BEFORE_INITIATING);
+	if (conn == NULL) {
+		return;
+	}
+
+	if (bt_addr_le_eq(&conn->le.resp_addr, BT_ADDR_LE_ANY) ||
+	    !bt_async_host_begin(BT_ASYNC_DEFER_INITIATOR)) {
+		/* This is another attempt, whose peer has not been found yet, or it waits again */
+		bt_conn_unref(conn);
+		return;
+	}
+
+	pending_conn_create(conn);
+	(void)bt_async_sync_end(0);
+}
+#endif /* CONFIG_BT_ASYNC_API && CONFIG_BT_CENTRAL */
+
 static void check_pending_conn(const bt_addr_le_t *id_addr, const bt_addr_le_t *addr,
 			       uint8_t adv_props)
 {
 	struct bt_conn *conn;
-	int err;
 
 	/* No connections are allowed during explicit scanning
 	 * when the controller does not support concurrent scanning and initiating.
@@ -637,33 +708,18 @@ static void check_pending_conn(const bt_addr_le_t *id_addr, const bt_addr_le_t *
 		return;
 	}
 
-	/* Stop the scanner if there is no other reason to have it running.
-	 * Ignore possible failures here, since the user is guaranteed to be removed
-	 * and the scanner state is updated once the initiator starts / stops.
-	 */
-	err = bt_le_scan_user_remove(BT_LE_SCAN_USER_CONN);
-	if (err) {
-		LOG_DBG("Error while removing conn user from scanner (%d)", err);
-	}
-
 	bt_addr_le_copy(&conn->le.resp_addr, addr);
-	if (bt_le_create_conn(conn)) {
-		goto failed;
+
+	if (IS_ENABLED(CONFIG_BT_ASYNC_API) && !bt_async_host_begin(BT_ASYNC_DEFER_INITIATOR)) {
+		/* See bt_le_scan_pending_conn() */
+		bt_conn_unref(conn);
+		return;
 	}
 
-	bt_conn_set_state(conn, BT_CONN_INITIATING);
-	bt_conn_unref(conn);
-	return;
+	pending_conn_create(conn);
 
-failed:
-	conn->err = BT_HCI_ERR_UNSPECIFIED;
-	bt_conn_set_state(conn, BT_CONN_DISCONNECTED);
-	bt_conn_unref(conn);
-	/* Just a best-effort check if the scanner should be started. */
-	err = bt_le_scan_user_remove(BT_LE_SCAN_USER_NONE);
-
-	if (err) {
-		LOG_WRN("Error while updating the scanner (%d)", err);
+	if (IS_ENABLED(CONFIG_BT_ASYNC_API)) {
+		(void)bt_async_sync_end(0);
 	}
 }
 
@@ -2003,10 +2059,9 @@ static bool valid_le_scan_param(const struct bt_le_scan_param *param)
 	return true;
 }
 
-int bt_le_scan_start(const struct bt_le_scan_param *param, bt_le_scan_cb_t cb)
+/* What keeps the application from scanning with these parameters */
+static int scan_start_check(const struct bt_le_scan_param *param)
 {
-	int err;
-
 	if (!atomic_test_bit(bt_dev.flags, BT_DEV_READY)) {
 		return -EAGAIN;
 	}
@@ -2042,6 +2097,18 @@ int bt_le_scan_start(const struct bt_le_scan_param *param, bt_le_scan_cb_t cb)
 		return -EINVAL;
 	}
 
+	return 0;
+}
+
+BT_ASYNC_INNER_FN(bt_le_scan_start)(const struct bt_le_scan_param *param, bt_le_scan_cb_t cb)
+{
+	int err;
+
+	err = scan_start_check(param);
+	if (err != 0) {
+		return err;
+	}
+
 	/* Prevent multiple threads to try to enable explicit scanning at the same time.
 	 * That could lead to unwanted overwriting of scan_state.explicit_scan_param.
 	 */
@@ -2068,7 +2135,7 @@ int bt_le_scan_start(const struct bt_le_scan_param *param, bt_le_scan_cb_t cb)
 	return err;
 }
 
-int bt_le_scan_stop(void)
+BT_ASYNC_INNER_FN(bt_le_scan_stop)(void)
 {
 	__maybe_unused int unlock_err;
 	int err;
@@ -2100,6 +2167,24 @@ int bt_le_scan_stop(void)
 
 	return err;
 }
+
+#if defined(CONFIG_BT_ASYNC_API)
+/* The synchronous functions, next to operations */
+int bt_le_scan_start(const struct bt_le_scan_param *param, bt_le_scan_cb_t cb)
+{
+	int err = bt_async_sync_begin(BT_ASYNC_SCANNER, true);
+
+	return (err != 0) ? err : bt_async_sync_end(BT_ASYNC_INNER(bt_le_scan_start)(param, cb));
+}
+
+int bt_le_scan_stop(void)
+{
+	/* The scanner can start again for its other users, with a new address */
+	int err = bt_async_sync_begin(BT_ASYNC_SCANNER, true);
+
+	return (err != 0) ? err : bt_async_sync_end(BT_ASYNC_INNER(bt_le_scan_stop)());
+}
+#endif /* CONFIG_BT_ASYNC_API */
 
 int bt_le_scan_cb_register(struct bt_le_scan_cb *cb)
 {
@@ -2177,8 +2262,8 @@ struct bt_le_per_adv_sync *bt_le_per_adv_sync_lookup_addr(const bt_addr_le_t *ad
 	return NULL;
 }
 
-int bt_le_per_adv_sync_create(const struct bt_le_per_adv_sync_param *param,
-			      struct bt_le_per_adv_sync **out_sync)
+BT_ASYNC_INNER_FN(bt_le_per_adv_sync_create)(
+	const struct bt_le_per_adv_sync_param *param, struct bt_le_per_adv_sync **out_sync)
 {
 	struct bt_hci_cp_le_per_adv_create_sync *cp;
 	struct net_buf *buf;
@@ -2345,7 +2430,7 @@ static int bt_le_per_adv_sync_terminate(struct bt_le_per_adv_sync *per_adv_sync)
 	return 0;
 }
 
-int bt_le_per_adv_sync_delete(struct bt_le_per_adv_sync *per_adv_sync)
+BT_ASYNC_INNER_FN(bt_le_per_adv_sync_delete)(struct bt_le_per_adv_sync *per_adv_sync)
 {
 	int err = 0;
 
@@ -2373,6 +2458,26 @@ int bt_le_per_adv_sync_delete(struct bt_le_per_adv_sync *per_adv_sync)
 
 	return err;
 }
+
+#if defined(CONFIG_BT_ASYNC_API)
+/* Never refused, but in a callback nothing of what they change is put off for a synchronous
+ * function that another thread is in the middle of
+ */
+int bt_le_per_adv_sync_create(const struct bt_le_per_adv_sync_param *param,
+			      struct bt_le_per_adv_sync **out_sync)
+{
+	(void)bt_async_sync_begin(NULL, false);
+
+	return bt_async_sync_end(BT_ASYNC_INNER(bt_le_per_adv_sync_create)(param, out_sync));
+}
+
+int bt_le_per_adv_sync_delete(struct bt_le_per_adv_sync *per_adv_sync)
+{
+	(void)bt_async_sync_begin(NULL, false);
+
+	return bt_async_sync_end(BT_ASYNC_INNER(bt_le_per_adv_sync_delete)(per_adv_sync));
+}
+#endif /* CONFIG_BT_ASYNC_API */
 
 int bt_le_per_adv_sync_cb_register(struct bt_le_per_adv_sync_cb *cb)
 {

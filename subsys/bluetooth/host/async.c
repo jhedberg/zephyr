@@ -449,8 +449,7 @@ static bool op_is_held(const struct bt_async_op *op)
 	SYS_SLIST_FOR_EACH_NODE(&bt_dev.async.ops, node) {
 		const struct bt_async_op *other = op_of(node);
 
-		if (op->_priv.conn != NULL && other->_priv.conn == op->_priv.conn &&
-		    other->_priv.state == OP_ACTIVE) {
+		if (other->_priv.conn == op->_priv.conn && other->_priv.state == OP_ACTIVE) {
 			return true;
 		}
 	}
@@ -458,12 +457,131 @@ static bool op_is_held(const struct bt_async_op *op)
 	return false;
 }
 
+/* Whether it has the random address that is not that of an advertising set */
+static bool has_common_addr(const void *object)
+{
+	return object == BT_ASYNC_SCANNER || object == BT_ASYNC_INITIATOR ||
+	       (object == BT_ASYNC_ADVERTISER &&
+		!(IS_ENABLED(CONFIG_BT_EXT_ADV) && BT_DEV_FEAT_LE_EXT_ADV(bt_dev.le.features)));
+}
+
+/* Whether an operation that is being started keeps others from the object, or from the common
+ * address. Called with the lock held.
+ */
+static bool is_being_started(const void *object, bool sets_addr)
+{
+	if (object == BT_ASYNC_ANY) {
+		return bt_dev.async.starting != NULL;
+	}
+
+	return (object != NULL && object == bt_dev.async.starting) ||
+	       (sets_addr && bt_dev.async.sets_addr && has_common_addr(object));
+}
+
+/* No operation starts before bt_async_sync_end(). Called with the lock held. */
+static void sync_count(void)
+{
+	if (bt_is_work_thread()) {
+		/* They start on this workqueue, so not in the middle of what runs here */
+		bt_dev.async.work_depth++;
+		return;
+	}
+
+	bt_dev.async.sync_cnt++;
+}
+
+/* Keeps operations and everything else that scans, advertises or connects apart. Returns whether
+ * the caller can go on. A synchronous function is refused otherwise, with what 0. What the Host
+ * does by itself is put off, with what one of BT_ASYNC_DEFER_*.
+ */
+static bool sync_enter(const void *object, bool sets_addr, uint8_t what)
+{
+	k_spinlock_key_t key;
+	bool can_go_on;
+
+	key = k_spin_lock(&bt_dev.async.lock);
+
+	if (bt_is_work_thread() && what != 0U && bt_dev.async.sync_cnt != 0U &&
+	    bt_dev.async.work_depth == 0U) {
+		/* Another thread is in the middle of a synchronous function. What a synchronous
+		 * function does that is called in a callback is not put off for that.
+		 */
+		can_go_on = false;
+	} else if (bt_is_work_thread()) {
+		/* The start function of an operation may be what has called this */
+		can_go_on = true;
+	} else {
+		can_go_on = !is_being_started(object, sets_addr);
+	}
+
+	if (can_go_on) {
+		sync_count();
+	} else {
+		bt_dev.async.deferred |= what;
+	}
+
+	k_spin_unlock(&bt_dev.async.lock, key);
+
+	return can_go_on;
+}
+
+int bt_async_sync_begin(const void *object, bool sets_addr)
+{
+	return sync_enter(object, sets_addr, 0U) ? 0 : -EBUSY;
+}
+
+bool bt_async_host_begin(uint8_t what)
+{
+	/* A synchronous function for the scanner that can go on also can here */
+	return (what == BT_ASYNC_DEFER_SCAN) ? sync_enter(BT_ASYNC_SCANNER, true, what)
+					     : sync_enter(BT_ASYNC_ANY, false, what);
+}
+
+int bt_async_sync_end(int result)
+{
+	k_spinlock_key_t key;
+	bool has_work = false;
+
+	key = k_spin_lock(&bt_dev.async.lock);
+
+	if (bt_is_work_thread()) {
+		bt_dev.async.work_depth--;
+	} else {
+		bt_dev.async.sync_cnt--;
+		has_work = !sys_slist_is_empty(&bt_dev.async.ops) || bt_dev.async.deferred != 0U;
+	}
+
+	k_spin_unlock(&bt_dev.async.lock, key);
+
+	if (has_work) {
+		work_submit();
+	}
+
+	return result;
+}
+
 /* Whether the operation has its turn. There is none while bt_disable() is under way, or after the
  * controller was lost. Called with the lock held.
  */
 static bool op_can_start(const struct bt_async_op *op)
 {
-	return op->_priv.state == OP_QUEUED && bt_dev.async.state == ASYNC_OPEN && !op_is_held(op);
+	if (op->_priv.state != OP_QUEUED || bt_dev.async.state != ASYNC_OPEN) {
+		return false;
+	}
+
+	return (op->_priv.conn != NULL) ? !op_is_held(op)
+					: bt_dev.async.sync_cnt == 0U &&
+						  bt_dev.async.deferred == 0U;
+}
+
+/* What the operation changes is its own until start_ended(). Called with the lock held. */
+static void start_begins(struct bt_async_op *op)
+{
+	if (op->_priv.proc->object != NULL) {
+		bt_dev.async.starting = op->_priv.proc->object(op);
+		bt_dev.async.sets_addr = op->_priv.proc->sets_addr &&
+					 has_common_addr(bt_dev.async.starting);
+	}
 }
 
 static struct bt_async_op *op_start_next(void)
@@ -478,6 +596,7 @@ static struct bt_async_op *op_start_next(void)
 		if (op_can_start(op_of(node))) {
 			op = op_of(node);
 			op->_priv.state = OP_ACTIVE;
+			start_begins(op);
 			break;
 		}
 	}
@@ -485,6 +604,13 @@ static struct bt_async_op *op_start_next(void)
 	k_spin_unlock(&bt_dev.async.lock, key);
 
 	return op;
+}
+
+/* What an operation changes is free for others. Called with the lock held. */
+static void start_ended(void)
+{
+	bt_dev.async.starting = NULL;
+	bt_dev.async.sets_addr = false;
 }
 
 static bool async_is_down(void)
@@ -499,10 +625,34 @@ static bool async_is_down(void)
 	return is_down;
 }
 
+/* Does what the Host has put off for an operation or for a synchronous function of another thread.
+ * While bt_disable() is under way that has to wait again, and when it has torn down the Host there
+ * is nothing to do any more.
+ */
+static void deferred_run(void)
+{
+	k_spinlock_key_t key;
+	uint8_t what = 0U;
+
+	key = k_spin_lock(&bt_dev.async.lock);
+
+	if (bt_dev.async.sync_cnt == 0U && bt_dev.async.state != ASYNC_HELD) {
+		what = (bt_dev.async.state == ASYNC_OPEN) ? bt_dev.async.deferred : 0U;
+		bt_dev.async.deferred = 0U;
+	}
+
+	k_spin_unlock(&bt_dev.async.lock, key);
+
+	if (what != 0U) {
+		bt_gap_async_deferred(what);
+	}
+}
+
 /* Starts the next operation. Returns false if there is none. */
 static bool op_run_next(void)
 {
 	struct bt_async_op *op;
+	k_spinlock_key_t key;
 	int result;
 
 	op = op_start_next();
@@ -513,6 +663,13 @@ static bool op_run_next(void)
 	LOG_DBG("op %p", op);
 
 	result = op->_priv.proc->start(op);
+
+	key = k_spin_lock(&bt_dev.async.lock);
+	if (op->_priv.conn == NULL) {
+		start_ended();
+	}
+	k_spin_unlock(&bt_dev.async.lock, key);
+
 	if (result != BT_ASYNC_PENDING) {
 		bt_async_complete(op, result);
 	}
@@ -535,7 +692,8 @@ static void state_set(uint8_t state)
 		bt_dev.async.state = state;
 	}
 
-	has_ops = !sys_slist_is_empty(&bt_dev.async.ops) || bt_dev.async.is_delivering;
+	has_ops = !sys_slist_is_empty(&bt_dev.async.ops) || bt_dev.async.is_delivering ||
+		  bt_dev.async.deferred != 0U;
 
 	k_spin_unlock(&bt_dev.async.lock, key);
 
@@ -555,6 +713,7 @@ void bt_async_work_handler(struct k_work *work)
 	}
 
 	bt_async_deliver();
+	deferred_run();
 
 	if (op_run_next()) {
 		bt_async_deliver();
@@ -613,7 +772,8 @@ void bt_async_abort_all(void)
  */
 static bool thread_can_wait(void)
 {
-	return !bt_is_work_thread() && k_current_get() != k_work_queue_thread_get(&k_sys_work_q);
+	return !bt_is_work_thread() &&
+	       k_current_get() != k_work_queue_thread_get(&k_sys_work_q);
 }
 #endif /* CONFIG_ASSERT */
 

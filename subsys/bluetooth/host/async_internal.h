@@ -50,6 +50,14 @@ struct bt_async_proc {
 	 * refers to it. NULL if there is nothing to do.
 	 */
 	void (*abort)(struct bt_async_op *op, int err);
+
+	/* What an operation that is not for a connection changes, see bt_async_sync_begin(), or
+	 * NULL. Called under a spinlock.
+	 */
+	const void *(*object)(const struct bt_async_op *op);
+
+	/* It sets the address of the object */
+	bool sets_addr;
 };
 
 /* The arguments that bt_async_submit() has copied into the operation */
@@ -93,6 +101,55 @@ void bt_async_conn_end_all(struct bt_conn *conn);
  * bt_dev.async.work otherwise.
  */
 void bt_async_deliver(void);
+
+/* What bt_async_proc.object returns */
+#define BT_ASYNC_SCANNER    UINT_TO_POINTER(1U)
+#define BT_ASYNC_INITIATOR  UINT_TO_POINTER(2U)
+#define BT_ASYNC_ADVERTISER UINT_TO_POINTER(3U)
+
+/* For bt_async_sync_begin(): whatever the operation changes */
+#define BT_ASYNC_ANY UINT_TO_POINTER(4U)
+
+/* A synchronous function that scans, advertises or connects begins. No operation that does starts
+ * before it calls bt_async_sync_end(): they keep their places, and nobody waits. Called in any
+ * thread.
+ *
+ * Returns -EBUSY if an operation that changes the same object is being started. object can be NULL
+ * to not be refused. The scanner, the initiator and, without extended advertising, the advertiser
+ * have one random address in common: with sets_addr, -EBUSY is also returned if an operation that
+ * sets that is being started for another one of them.
+ */
+int bt_async_sync_begin(const void *object, bool sets_addr);
+
+/* What the Host does by itself, and puts off for an operation or a synchronous function */
+#define BT_ASYNC_DEFER_SCAN      BIT(0) /* Has the scanner run as its users want */
+#define BT_ASYNC_DEFER_ID        BIT(1) /* Changes the resolving list, see BT_DEV_ID_PENDING */
+#define BT_ASYNC_DEFER_INITIATOR BIT(2) /* Creates a connection, or goes on with that */
+
+/* The Host is about to do one of these. Returns false if it has to wait for an operation that is
+ * being started or, on the Bluetooth workqueue, for a synchronous function that another thread is
+ * in the middle of. It is done on that workqueue afterwards then, before another operation starts.
+ * Otherwise, bt_async_sync_end() follows, as after bt_async_sync_begin(). Called in any thread.
+ */
+bool bt_async_host_begin(uint8_t what);
+
+/* Does what was put off, on the Bluetooth workqueue */
+void bt_gap_async_deferred(uint8_t what);
+
+/* Returns the result, for the function to return */
+int bt_async_sync_end(int result);
+
+/* The code of a public function that has to look out for operations: a function of its own that the
+ * public one calls. In a build without operations it is the public one, so that is as if there were
+ * none. BT_ASYNC_INNER_FN() defines it, and BT_ASYNC_INNER() is its name.
+ */
+#if defined(CONFIG_BT_ASYNC_API)
+#define BT_ASYNC_INNER(_name)    _name##_inner
+#define BT_ASYNC_INNER_FN(_name) static int _name##_inner
+#else
+#define BT_ASYNC_INNER(_name)    _name
+#define BT_ASYNC_INNER_FN(_name) int _name
+#endif /* CONFIG_BT_ASYNC_API */
 
 /* The Host is ready: operations are accepted */
 void bt_async_open(void);

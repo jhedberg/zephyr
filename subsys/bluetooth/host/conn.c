@@ -5214,8 +5214,8 @@ static int create_auto_decision_check(const struct bt_conn_le_create_param *crea
 	return 0;
 }
 
-int bt_conn_le_create_auto(const struct bt_conn_le_create_param *create_param,
-			   const struct bt_le_conn_param *param)
+BT_ASYNC_INNER_FN(bt_conn_le_create_auto)(
+	const struct bt_conn_le_create_param *create_param, const struct bt_le_conn_param *param)
 {
 	struct bt_conn *conn;
 	int err;
@@ -5291,7 +5291,7 @@ int bt_conn_le_create_auto(const struct bt_conn_le_create_param *create_param,
 	return 0;
 }
 
-int bt_conn_create_auto_stop(void)
+BT_ASYNC_INNER_FN(bt_conn_create_auto_stop)(void)
 {
 	struct bt_conn *conn;
 	int err;
@@ -5402,8 +5402,9 @@ static struct bt_conn *conn_le_create_helper(const bt_addr_le_t *peer,
 	return conn;
 }
 
-int bt_conn_le_create(const bt_addr_le_t *peer, const struct bt_conn_le_create_param *create_param,
-		      const struct bt_le_conn_param *conn_param, struct bt_conn **ret_conn)
+BT_ASYNC_INNER_FN(bt_conn_le_create)(
+	const bt_addr_le_t *peer, const struct bt_conn_le_create_param *create_param,
+	const struct bt_le_conn_param *conn_param, struct bt_conn **ret_conn)
 {
 	struct bt_conn *conn;
 	int err;
@@ -5494,9 +5495,39 @@ int bt_conn_le_create(const bt_addr_le_t *peer, const struct bt_conn_le_create_p
 	return 0;
 }
 
-int bt_conn_le_create_synced(const struct bt_le_ext_adv *adv,
-			     const struct bt_conn_le_create_synced_param *synced_param,
-			     const struct bt_le_conn_param *conn_param, struct bt_conn **ret_conn)
+#if defined(CONFIG_BT_ASYNC_API)
+/* The synchronous functions, next to operations */
+int bt_conn_le_create(const bt_addr_le_t *peer, const struct bt_conn_le_create_param *create_param,
+		      const struct bt_le_conn_param *conn_param, struct bt_conn **ret_conn)
+{
+	int err = bt_async_sync_begin(BT_ASYNC_INITIATOR, true);
+
+	return (err != 0) ? err : bt_async_sync_end(BT_ASYNC_INNER(bt_conn_le_create)(
+					  peer, create_param, conn_param, ret_conn));
+}
+
+#if defined(CONFIG_BT_FILTER_ACCEPT_LIST)
+int bt_conn_le_create_auto(const struct bt_conn_le_create_param *create_param,
+			   const struct bt_le_conn_param *param)
+{
+	int err = bt_async_sync_begin(BT_ASYNC_INITIATOR, true);
+
+	return (err != 0) ? err : bt_async_sync_end(BT_ASYNC_INNER(bt_conn_le_create_auto)(
+					  create_param, param));
+}
+
+int bt_conn_create_auto_stop(void)
+{
+	int err = bt_async_sync_begin(BT_ASYNC_INITIATOR, true);
+
+	return (err != 0) ? err : bt_async_sync_end(BT_ASYNC_INNER(bt_conn_create_auto_stop)());
+}
+#endif /* CONFIG_BT_FILTER_ACCEPT_LIST */
+#endif /* CONFIG_BT_ASYNC_API */
+
+BT_ASYNC_INNER_FN(bt_conn_le_create_synced)(
+	const struct bt_le_ext_adv *adv, const struct bt_conn_le_create_synced_param *synced_param,
+	const struct bt_le_conn_param *conn_param, struct bt_conn **ret_conn)
 {
 	struct bt_conn *conn;
 	int err;
@@ -5560,6 +5591,18 @@ int bt_conn_le_create_synced(const struct bt_le_ext_adv *adv,
 	*ret_conn = conn;
 	return 0;
 }
+
+#if defined(CONFIG_BT_ASYNC_API)
+int bt_conn_le_create_synced(const struct bt_le_ext_adv *adv,
+			     const struct bt_conn_le_create_synced_param *synced_param,
+			     const struct bt_le_conn_param *conn_param, struct bt_conn **ret_conn)
+{
+	int err = bt_async_sync_begin(BT_ASYNC_INITIATOR, true);
+
+	return (err != 0) ? err : bt_async_sync_end(BT_ASYNC_INNER(bt_conn_le_create_synced)(
+					  adv, synced_param, conn_param, ret_conn));
+}
+#endif /* CONFIG_BT_ASYNC_API */
 #endif /* CONFIG_BT_CENTRAL */
 
 int bt_conn_le_conn_update(struct bt_conn *conn,

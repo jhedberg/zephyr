@@ -35,6 +35,7 @@
 #include "id.h"
 #include "scan.h"
 #include "adv.h"
+#include "async_internal.h"
 
 #define LOG_LEVEL CONFIG_BT_HCI_CORE_LOG_LEVEL
 LOG_MODULE_REGISTER(bt_adv);
@@ -1509,9 +1510,9 @@ void bt_le_lim_adv_cancel_timeout(struct bt_le_ext_adv *adv)
 }
 #endif /* CONFIG_BT_LIM_ADV */
 
-int bt_le_adv_start(const struct bt_le_adv_param *param,
-		    const struct bt_data *ad, size_t ad_len,
-		    const struct bt_data *sd, size_t sd_len)
+BT_ASYNC_INNER_FN(bt_le_adv_start)(
+	const struct bt_le_adv_param *param, const struct bt_data *ad, size_t ad_len,
+	const struct bt_data *sd, size_t sd_len)
 {
 	struct bt_le_ext_adv *adv;
 	int err;
@@ -1576,7 +1577,7 @@ static bool adv_begin_stop(struct bt_le_ext_adv *adv)
 	return ((unsigned long)old & ADV_STARTED_MASK) != 0UL;
 }
 
-int bt_le_adv_stop(void)
+BT_ASYNC_INNER_FN(bt_le_adv_stop)(void)
 {
 	struct bt_le_ext_adv *adv = bt_le_adv_lookup_legacy();
 	int err;
@@ -1970,6 +1971,8 @@ int bt_le_ext_adv_delete(struct bt_le_ext_adv *adv)
 #endif /* defined(CONFIG_BT_EXT_ADV) */
 
 #if defined(CONFIG_BT_LIM_ADV)
+#define ADV_TIMEOUT_RETRY_MS 10
+
 static void adv_timeout(struct k_work *work)
 {
 	int err = 0;
@@ -1988,6 +1991,12 @@ static void adv_timeout(struct k_work *work)
 #else
 	err = bt_le_adv_stop();
 #endif
+	if (IS_ENABLED(CONFIG_BT_ASYNC_API) && err == -EBUSY) {
+		/* An operation is being started that does not let it in between */
+		(void)bt_work_reschedule(dwork, K_MSEC(ADV_TIMEOUT_RETRY_MS));
+		return;
+	}
+
 	if (err) {
 		LOG_WRN("Failed to stop advertising: %d", err);
 	}
@@ -2687,3 +2696,30 @@ void bt_hci_le_scan_req_received(struct net_buf *buf)
 }
 #endif /* defined(CONFIG_BT_BROADCASTER) */
 #endif /* defined(CONFIG_BT_EXT_ADV) */
+
+#if defined(CONFIG_BT_ASYNC_API)
+/* Whether bt_le_adv_stop() gives the scanner a new address, if that runs. With extended
+ * advertising, they have none in common.
+ */
+#define ADV_STOP_SETS_ADDR                                                                         \
+	(IS_ENABLED(CONFIG_BT_OBSERVER) && !IS_ENABLED(CONFIG_BT_PRIVACY) &&                       \
+	 !IS_ENABLED(CONFIG_BT_SCAN_WITH_IDENTITY))
+
+/* The synchronous functions, next to operations */
+int bt_le_adv_start(const struct bt_le_adv_param *param,
+		    const struct bt_data *ad, size_t ad_len,
+		    const struct bt_data *sd, size_t sd_len)
+{
+	int err = bt_async_sync_begin(BT_ASYNC_ADVERTISER, true);
+
+	return (err != 0) ? err : bt_async_sync_end(BT_ASYNC_INNER(bt_le_adv_start)(
+					  param, ad, ad_len, sd, sd_len));
+}
+
+int bt_le_adv_stop(void)
+{
+	int err = bt_async_sync_begin(BT_ASYNC_ADVERTISER, ADV_STOP_SETS_ADDR);
+
+	return (err != 0) ? err : bt_async_sync_end(BT_ASYNC_INNER(bt_le_adv_stop)());
+}
+#endif /* CONFIG_BT_ASYNC_API */

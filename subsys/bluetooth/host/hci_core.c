@@ -3049,7 +3049,16 @@ static void initiator_restart(struct bt_conn *conn)
 {
 	int err;
 
+	if (IS_ENABLED(CONFIG_BT_ASYNC_API) && !bt_async_host_begin(BT_ASYNC_DEFER_INITIATOR)) {
+		/* See bt_le_initiator_go_on() */
+		return;
+	}
+
 	err = bt_le_create_conn(conn);
+	if (IS_ENABLED(CONFIG_BT_ASYNC_API)) {
+		(void)bt_async_sync_end(0);
+	}
+
 	if (err != 0) {
 		LOG_ERR("Failed to restart initiator (err %d)", err);
 
@@ -3097,6 +3106,29 @@ static void le_conn_complete_cancel(uint8_t err)
 
 	bt_conn_unref(conn);
 }
+
+#if defined(CONFIG_BT_ASYNC_API) && defined(CONFIG_BT_CENTRAL)
+void bt_le_initiator_go_on(void)
+{
+	struct bt_conn *conn = find_pending_connect(BT_HCI_ROLE_CENTRAL, NULL, NULL);
+
+	if (conn == NULL) {
+		bt_le_scan_pending_conn();
+		return;
+	}
+
+	if (!atomic_test_bit(bt_dev.flags, BT_DEV_INITIATING)) {
+		/* The controller has ended it for a new private address. It may have been given up
+		 * since then.
+		 */
+		le_conn_complete_cancel(BT_HCI_ERR_UNKNOWN_CONN_ID);
+	} else {
+		/* Another role had something to do */
+	}
+
+	bt_conn_unref(conn);
+}
+#endif /* CONFIG_BT_ASYNC_API && CONFIG_BT_CENTRAL */
 
 static void le_conn_complete_adv_timeout(void)
 {
@@ -4048,7 +4080,7 @@ static void unpair_remote(const struct bt_bond_info *info, void *data)
 	unpair(*id, &info->addr);
 }
 
-int bt_unpair(uint8_t id, const bt_addr_le_t *addr)
+BT_ASYNC_INNER_FN(bt_unpair)(uint8_t id, const bt_addr_le_t *addr)
 {
 	if (id >= CONFIG_BT_ID_MAX) {
 		return -EINVAL;
@@ -4071,6 +4103,16 @@ int bt_unpair(uint8_t id, const bt_addr_le_t *addr)
 
 	return 0;
 }
+
+#if defined(CONFIG_BT_ASYNC_API)
+int bt_unpair(uint8_t id, const bt_addr_le_t *addr)
+{
+	/* As bt_le_per_adv_sync_create(), for the resolving list */
+	(void)bt_async_sync_begin(NULL, false);
+
+	return bt_async_sync_end(BT_ASYNC_INNER(bt_unpair)(id, addr));
+}
+#endif /* CONFIG_BT_ASYNC_API */
 
 #endif /* CONFIG_BT_CONN */
 

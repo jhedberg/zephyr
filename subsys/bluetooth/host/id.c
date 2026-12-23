@@ -32,6 +32,7 @@
 #include <zephyr/toolchain.h>
 
 #include "adv.h"
+#include "async_internal.h"
 #include "common/bt_str.h"
 #include "common/rpa.h"
 #include "conn_internal.h"
@@ -1035,6 +1036,10 @@ void bt_id_pending_keys_update_set(struct bt_keys *keys, uint8_t flag)
 
 void bt_id_pending_keys_update(void)
 {
+	if (IS_ENABLED(CONFIG_BT_ASYNC_API) && !bt_async_host_begin(BT_ASYNC_DEFER_ID)) {
+		return;
+	}
+
 	if (atomic_test_and_clear_bit(bt_dev.flags, BT_DEV_ID_PENDING)) {
 		pending_id_del_update();
 
@@ -1044,6 +1049,10 @@ void bt_id_pending_keys_update(void)
 		} else {
 			bt_keys_foreach_type(BT_KEYS_IRK, pending_id_update, NULL);
 		}
+	}
+
+	if (IS_ENABLED(CONFIG_BT_ASYNC_API)) {
+		(void)bt_async_sync_end(0);
 	}
 }
 
@@ -1108,12 +1117,8 @@ struct bt_keys *bt_id_find_conflict(struct bt_keys *candidate)
 	return conflict.found;
 }
 
-void bt_id_add(struct bt_keys *keys)
+static void id_add(struct bt_keys *keys)
 {
-	if (keys == NULL) {
-		return;
-	}
-
 	struct bt_conn *conn;
 	int err;
 	bool enable_controller_res = true;
@@ -1245,6 +1250,24 @@ done:
 	}
 }
 
+void bt_id_add(struct bt_keys *keys)
+{
+	if (keys == NULL) {
+		return;
+	}
+
+	if (IS_ENABLED(CONFIG_BT_ASYNC_API) && !bt_async_host_begin(BT_ASYNC_DEFER_ID)) {
+		bt_id_pending_keys_update_set(keys, BT_KEYS_ID_PENDING_ADD);
+		return;
+	}
+
+	id_add(keys);
+
+	if (IS_ENABLED(CONFIG_BT_ASYNC_API)) {
+		(void)bt_async_sync_end(0);
+	}
+}
+
 static void keys_add_id(struct bt_keys *keys, void *data)
 {
 	if (keys->state & BT_KEYS_ID_ADDED) {
@@ -1288,7 +1311,7 @@ static void pending_id_del_set(const bt_addr_le_t *addr, struct bt_keys *keys)
 	atomic_set_bit(bt_dev.flags, BT_DEV_ID_PENDING);
 }
 
-static bool id_del(const bt_addr_le_t *addr, struct bt_keys *keys)
+static bool id_del_now(const bt_addr_le_t *addr, struct bt_keys *keys)
 {
 	struct bt_conn *conn;
 	int err;
@@ -1391,6 +1414,24 @@ done:
 	}
 
 	return true;
+}
+
+static bool id_del(const bt_addr_le_t *addr, struct bt_keys *keys)
+{
+	bool is_done;
+
+	if (IS_ENABLED(CONFIG_BT_ASYNC_API) && !bt_async_host_begin(BT_ASYNC_DEFER_ID)) {
+		pending_id_del_set(addr, keys);
+		return false;
+	}
+
+	is_done = id_del_now(addr, keys);
+
+	if (IS_ENABLED(CONFIG_BT_ASYNC_API)) {
+		(void)bt_async_sync_end(0);
+	}
+
+	return is_done;
 }
 
 void bt_id_del(struct bt_keys *keys)

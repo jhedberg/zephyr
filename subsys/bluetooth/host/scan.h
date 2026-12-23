@@ -56,6 +56,9 @@ int bt_le_scan_set_enable(uint8_t enable);
 
 void bt_periodic_sync_disable(void);
 
+/* The peer that the scanner was started for has been found: create the connection */
+void bt_le_scan_pending_conn(void);
+
 /**
  * Start / update the scanner.
  *

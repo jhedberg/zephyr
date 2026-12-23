@@ -24,6 +24,7 @@ if(CONFIG_BT_HCI_HOST)
   zephyr_library_sources_ifdef(
     CONFIG_BT_ASYNC_API
     async.c
+    gap_async.c
     )
   zephyr_library_sources_ifdef(
     CONFIG_BT_BROADCASTER
