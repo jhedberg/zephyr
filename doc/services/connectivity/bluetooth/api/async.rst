@@ -98,10 +98,13 @@ Order
 *****
 
 An operation that is submitted after a disconnect of the same connection waits until that
-has completed, and finds what it has left. A completion comes
-before the callbacks for what it leads to that the function names, such as the
-``connected`` callback. All operations of a connection complete before its
-``disconnected`` callback, unless another thread submits them when it has just gone.
+has completed. Others for one connection can be in progress at the same time, and which of
+them wait for each other is not part of the API, unless the functions say so. What is to come
+after the completion of one, such as a disconnect after the last data, is submitted then. A
+completion comes before the callbacks for what it leads to that the
+function names, such as the ``connected`` callback. All operations of a connection
+complete before its ``disconnected`` callback, unless another thread submits them when it
+has just gone.
 
 The operations that scan, advertise and create connections depend on each other: a
 Controller may not be able to initiate while it scans, and an advertiser and a
