@@ -1553,17 +1553,6 @@ static struct k_spinlock conn_state_lock;
 static void conn_state_actions(struct bt_conn *conn, bt_conn_state_t old_state,
 			       bt_conn_state_t state)
 {
-	/* Actions needed for exiting the old state */
-	switch (old_state) {
-	case BT_CONN_INITIATING:
-		if (IS_ENABLED(CONFIG_BT_CENTRAL) && bt_conn_is_le(conn)) {
-			k_work_cancel_delayable(&conn->deferred_work);
-		}
-		break;
-	default:
-		break;
-	}
-
 	/* Actions needed for entering the new state */
 	switch (state) {
 	case BT_CONN_CONNECTED:
@@ -1787,12 +1776,20 @@ void bt_conn_set_state(struct bt_conn *conn, bt_conn_state_t state)
 	}
 
 #if defined(CONFIG_BT_CENTRAL)
-	/* Another thread may leave INITIATING, and cancel the timeout in its
-	 * exit actions, before this thread runs the entry actions, so arm
-	 * the create timeout under the lock instead.
+	/* The create timeout is cancelled and armed under the lock: another
+	 * thread may leave the state right after this, and deferred_work()
+	 * takes a connection in BT_CONN_DISCONNECTED for one that was up. The
+	 * timeout goes on when the Host has looked for the peer with the
+	 * scanner and has found it.
 	 */
-	if (state == BT_CONN_INITIATING && bt_conn_is_le(conn) &&
-	    bt_dev.create_param.timeout != 0U) {
+	if (bt_conn_is_le(conn) &&
+	    (old_state == BT_CONN_INITIATING ||
+	     (old_state == BT_CONN_SCAN_BEFORE_INITIATING && state != BT_CONN_INITIATING))) {
+		(void)k_work_cancel_delayable(&conn->deferred_work);
+	}
+
+	if ((state == BT_CONN_INITIATING || state == BT_CONN_SCAN_BEFORE_INITIATING) &&
+	    bt_conn_is_le(conn) && bt_dev.create_param.timeout != 0U) {
 		(void)bt_work_schedule(&conn->deferred_work,
 				       K_MSEC(10 * bt_dev.create_param.timeout));
 	}
@@ -3054,6 +3051,13 @@ static void deferred_work(struct k_work *work)
 	}
 
 	if (!bt_conn_is_le(conn)) {
+		return;
+	}
+
+	if (IS_ENABLED(CONFIG_BT_CENTRAL) && conn->state == BT_CONN_SCAN_BEFORE_INITIATING) {
+		/* The peer has not been found in time */
+		conn->err = BT_HCI_ERR_UNKNOWN_CONN_ID;
+		bt_conn_set_state(conn, BT_CONN_DISCONNECTED);
 		return;
 	}
 

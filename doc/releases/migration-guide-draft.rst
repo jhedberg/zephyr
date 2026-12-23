@@ -1485,6 +1485,14 @@ Bluetooth Host
   :c:func:`bt_conn_le_create_auto`, the application has not seen the connection object before, and
   its peer address is ``BT_ADDR_LE_NONE``. To go on, the application has to call the function again.
 
+* The timeout of :c:func:`bt_conn_le_create` now also applies while the Host looks for the peer with
+  the scanner. The Host does that when there are more bonds than the resolving list of the Controller
+  can hold, so with any bond if the Controller has no such list. An attempt had no end then. It now
+  ends after :c:member:`bt_conn_le_create_param.timeout`, or after
+  :kconfig:option:`CONFIG_BT_CREATE_CONN_TIMEOUT` seconds if that is 0. An application that relied on
+  it has to set a longer timeout, or to connect again when the connected callback reports
+  ``BT_HCI_ERR_UNKNOWN_CONN_ID``.
+
 Bluetooth Mesh
 ==============
 
