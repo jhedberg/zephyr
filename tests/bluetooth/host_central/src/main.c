@@ -586,20 +586,22 @@ static ZTEST(host_central, test_unexpected_response)
 static uint8_t read_func(struct bt_conn *c, uint8_t err, struct bt_gatt_read_params *params,
 			 const void *data, uint16_t length)
 {
-	ARGS_UNUSED(c, params, data, length);
+	ARGS_UNUSED(c, params, length);
 
-	req_err = err;
-	k_sem_give(&req_done_sem);
+	if (data == NULL) {
+		req_err = err;
+		k_sem_give(&req_done_sem);
+	}
 
 	return BT_GATT_ITER_CONTINUE;
 }
 
-/* A handle in the response that is outside of the range of the request, here 0 */
-static ZTEST(host_central, test_read_by_uuid_range)
+static uint8_t read_by_uuid(const uint8_t *rsp, uint16_t rsp_len)
 {
-	static const uint8_t rsp[] = {BT_ATT_OP_READ_TYPE_RSP, 0x03U, 0x00U, 0x00U, 0x5aU};
 	static const struct bt_uuid_16 uuid = BT_UUID_INIT_16(BT_UUID_GAP_DEVICE_NAME_VAL);
-	static struct bt_gatt_read_params params = {
+	static struct bt_gatt_read_params params;
+
+	params = (struct bt_gatt_read_params){
 		.func = read_func,
 		.by_uuid.start_handle = BT_ATT_FIRST_ATTRIBUTE_HANDLE,
 		.by_uuid.end_handle = BT_ATT_LAST_ATTRIBUTE_HANDLE,
@@ -608,9 +610,34 @@ static ZTEST(host_central, test_read_by_uuid_range)
 
 	connect();
 	zassert_ok(bt_gatt_read(conn, &params));
-	att_recv(rsp, sizeof(rsp));
+	att_recv(rsp, rsp_len);
 	zassert_ok(k_sem_take(&req_done_sem, TEST_TIMEOUT), "The read has not ended");
-	zassert_equal(req_err, BT_ATT_ERR_UNLIKELY, "Told error 0x%02x", req_err);
+
+	return req_err;
+}
+
+/* A handle in the response that is outside of the range of the request, here 0 */
+static ZTEST(host_central, test_read_by_uuid_range)
+{
+	static const uint8_t rsp[] = {BT_ATT_OP_READ_TYPE_RSP, 0x03U, 0x00U, 0x00U, 0x5aU};
+
+	zassert_equal(read_by_uuid(rsp, sizeof(rsp)), BT_ATT_ERR_UNLIKELY);
+}
+
+/* A response that has the length of the values, and no value */
+static ZTEST(host_central, test_read_by_uuid_empty)
+{
+	static const uint8_t rsp[] = {BT_ATT_OP_READ_TYPE_RSP, 0x03U};
+
+	zassert_equal(read_by_uuid(rsp, sizeof(rsp)), BT_ATT_ERR_INVALID_PDU);
+}
+
+/* A response that is shorter than the length of the value in it */
+static ZTEST(host_central, test_read_by_uuid_partial)
+{
+	static const uint8_t rsp[] = {BT_ATT_OP_READ_TYPE_RSP, 0x08U, 0x01U, 0x00U, 0x5aU};
+
+	zassert_equal(read_by_uuid(rsp, sizeof(rsp)), BT_ATT_ERR_INVALID_PDU);
 }
 
 #if defined(CONFIG_BT_EXT_ADV)
