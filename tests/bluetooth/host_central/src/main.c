@@ -47,11 +47,13 @@ static const bt_addr_le_t peer = {
 	.a.val = {0x01U, 0x02U, 0x03U, 0x04U, 0x05U, 0xc6U},
 };
 
-/* The commands for a connection, and what the controller does with them */
+/* The commands for a connection, and what the controller or the driver does with them */
 static struct test_cmd {
 	uint16_t opcode;
 	/* Status of the responses */
 	uint8_t status;
+	/* How often the driver is to fail to send it */
+	unsigned int send_failures;
 	/* How often the controller has got it */
 	unsigned int count;
 } create_cmd, cancel_cmd;
@@ -70,7 +72,7 @@ static void *evt_create(struct net_buf **buf, uint8_t evt, uint8_t len)
 	return memset(net_buf_add(*buf, len), 0, len);
 }
 
-static void cmd_handle(struct net_buf *cmd)
+static int cmd_handle(struct net_buf *cmd)
 {
 	const struct bt_hci_cmd_hdr *hdr = net_buf_pull_mem(cmd, sizeof(*hdr));
 	const uint16_t opcode = sys_le16_to_cpu(hdr->opcode);
@@ -81,7 +83,14 @@ static void cmd_handle(struct net_buf *cmd)
 
 	if (opcode == BT_HCI_OP_HOST_NUM_COMPLETED_PACKETS) {
 		/* Has no response */
-		return;
+		return 0;
+	}
+
+	ARRAY_FOR_EACH(test_cmds, i) {
+		if (test_cmds[i]->opcode == opcode && test_cmds[i]->send_failures > 0U) {
+			test_cmds[i]->send_failures--;
+			return -EIO;
+		}
 	}
 
 	cc = evt_create(&buf, BT_HCI_EVT_CMD_COMPLETE, sizeof(*cc) + RP_SIZE);
@@ -139,6 +148,8 @@ static void cmd_handle(struct net_buf *cmd)
 	}
 
 	bt_hci_recv(hci_dev, buf);
+
+	return 0;
 }
 
 static int driver_open(const struct device *dev)
@@ -157,15 +168,19 @@ static int driver_close(const struct device *dev)
 
 static int driver_send(const struct device *dev, struct net_buf *buf)
 {
+	int err = 0;
+
 	ARG_UNUSED(dev);
 
 	if (net_buf_pull_u8(buf) == BT_HCI_H4_CMD) {
-		cmd_handle(buf);
+		err = cmd_handle(buf);
 	}
 
-	net_buf_unref(buf);
+	if (err == 0) {
+		net_buf_unref(buf);
+	}
 
-	return 0;
+	return err;
 }
 
 static DEVICE_API(bt_hci, driver_api) = {
@@ -346,4 +361,50 @@ static ZTEST(host_central, test_peer_not_found)
 
 	creation_end_expect(BT_HCI_ERR_UNKNOWN_CONN_ID);
 	zassert_equal(create_cmd.count, 0U, "Created without a peer");
+}
+
+/* The driver does not send the cancel, and the Host tries again each second */
+static void cancel_expect(void)
+{
+	k_sleep(K_MSEC(2 * MSEC_PER_SEC + 100));
+	zassert_equal(cancel_cmd.count, 1U, "Cancelled %u times", cancel_cmd.count);
+
+	conn_complete_send(BT_HCI_ERR_UNKNOWN_CONN_ID);
+	creation_end_expect(BT_HCI_ERR_UNKNOWN_CONN_ID);
+}
+
+/* The time for a creation has passed */
+static ZTEST(host_central, test_cancel_not_sent)
+{
+	cancel_cmd.send_failures = 2U;
+	zassert_ok(create(1U));
+	cancel_expect();
+}
+
+static ZTEST(host_central, test_disconnect_not_sent)
+{
+	cancel_cmd.send_failures = 2U;
+	zassert_ok(create(UINT16_MAX));
+	zassert_ok(bt_conn_disconnect(conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN));
+	cancel_expect();
+}
+
+/* An automatic creation goes on, and can be stopped again */
+static ZTEST(host_central, test_auto_stop_not_sent)
+{
+	cancel_cmd.send_failures = 1U;
+	zassert_ok(create_auto());
+	zassert_equal(bt_conn_create_auto_stop(), -EIO);
+	zassert_equal(create_auto(), -EALREADY);
+	zassert_ok(bt_conn_create_auto_stop());
+	zassert_equal(cancel_cmd.count, 1U, "Cancelled %u times", cancel_cmd.count);
+}
+
+/* It is not sent again if the controller refuses it */
+static ZTEST(host_central, test_cancel_refused)
+{
+	cancel_cmd.status = BT_HCI_ERR_UNSPECIFIED;
+	zassert_ok(create(50U));
+	k_sleep(TEST_TIMEOUT);
+	zassert_equal(cancel_cmd.count, 1U, "Cancelled %u times", cancel_cmd.count);
 }
