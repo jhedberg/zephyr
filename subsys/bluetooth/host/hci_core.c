@@ -2431,47 +2431,41 @@ static uint8_t get_create_conn_filter_policy(uint32_t options)
 	return BT_HCI_LE_CREATE_CONN_FP_FILTER;
 }
 
-int bt_le_create_conn_ext(const struct bt_conn *conn)
+/* Whether the initiator looks for the peers in the Filter Accept List */
+static bool conn_uses_filter(const struct bt_conn *conn)
+{
+	return IS_ENABLED(CONFIG_BT_FILTER_ACCEPT_LIST) &&
+	       atomic_test_bit(conn->flags, BT_CONN_AUTO_CONNECT);
+}
+
+/* The address that the initiator looks for */
+static const bt_addr_le_t *create_conn_peer_addr(const struct bt_conn *conn)
+{
+#if defined(CONFIG_BT_SMP)
+	if (bt_dev.le.rl_entries > bt_dev.le.rl_size) {
+		/* Host resolving is used, use the RPA directly. */
+		return &conn->le.resp_addr;
+	}
+#endif
+
+	return &conn->le.dst;
+}
+
+static void ext_create_conn_add(struct net_buf *buf, const struct bt_conn *conn,
+				uint8_t own_addr_type)
 {
 	struct bt_hci_cp_le_ext_create_conn *cp;
 	struct bt_hci_ext_conn_phy *phy;
-	struct bt_hci_cmd_state_set state;
-	bool use_filter = false;
-	struct net_buf *buf;
-	uint8_t own_addr_type;
-	int err;
-
-	if (IS_ENABLED(CONFIG_BT_FILTER_ACCEPT_LIST)) {
-		use_filter = atomic_test_bit(conn->flags, BT_CONN_AUTO_CONNECT);
-	}
-
-	err = bt_id_set_create_conn_own_addr(use_filter, &own_addr_type);
-	if (err) {
-		return err;
-	}
-
-	buf = bt_hci_cmd_alloc(K_FOREVER);
-	if (!buf) {
-		return -ENOBUFS;
-	}
 
 	cp = net_buf_add(buf, sizeof(*cp));
 	(void)memset(cp, 0, sizeof(*cp));
 
-	if (use_filter) {
+	if (conn_uses_filter(conn)) {
 		/* User Initiated procedure use fast scan parameters. */
 		bt_addr_le_copy(&cp->peer_addr, BT_ADDR_LE_ANY);
 		cp->filter_policy = get_create_conn_filter_policy(bt_dev.create_param.options);
 	} else {
-		const bt_addr_le_t *peer_addr = &conn->le.dst;
-
-#if defined(CONFIG_BT_SMP)
-		if (bt_dev.le.rl_entries > bt_dev.le.rl_size) {
-			/* Host resolving is used, use the RPA directly. */
-			peer_addr = &conn->le.resp_addr;
-		}
-#endif
-		bt_addr_le_copy(&cp->peer_addr, peer_addr);
+		bt_addr_le_copy(&cp->peer_addr, create_conn_peer_addr(conn));
 		cp->filter_policy = BT_HCI_LE_CREATE_CONN_FP_NO_FILTER;
 	}
 
@@ -2497,6 +2491,26 @@ int bt_le_create_conn_ext(const struct bt_conn *conn)
 			bt_dev.create_param.window_coded);
 		set_phy_conn_param(conn, phy);
 	}
+}
+
+int bt_le_create_conn_ext(const struct bt_conn *conn)
+{
+	struct bt_hci_cmd_state_set state;
+	struct net_buf *buf;
+	uint8_t own_addr_type;
+	int err;
+
+	err = bt_id_set_create_conn_own_addr(conn_uses_filter(conn), &own_addr_type);
+	if (err) {
+		return err;
+	}
+
+	buf = bt_hci_cmd_alloc(K_FOREVER);
+	if (!buf) {
+		return -ENOBUFS;
+	}
+
+	ext_create_conn_add(buf, conn, own_addr_type);
 
 	bt_hci_cmd_state_set_init(buf, &state, bt_dev.flags,
 				  BT_DEV_INITIATING, true);
@@ -2553,47 +2567,20 @@ int bt_le_create_conn_synced(const struct bt_conn *conn, const struct bt_le_ext_
 				    NULL);
 }
 
-static int bt_le_create_conn_legacy(const struct bt_conn *conn)
+static void create_conn_add(struct net_buf *buf, const struct bt_conn *conn, uint8_t own_addr_type)
 {
 	struct bt_hci_cp_le_create_conn *cp;
-	struct bt_hci_cmd_state_set state;
-	bool use_filter = false;
-	struct net_buf *buf;
-	uint8_t own_addr_type;
-	int err;
-
-	if (IS_ENABLED(CONFIG_BT_FILTER_ACCEPT_LIST)) {
-		use_filter = atomic_test_bit(conn->flags, BT_CONN_AUTO_CONNECT);
-	}
-
-	err = bt_id_set_create_conn_own_addr(use_filter, &own_addr_type);
-	if (err) {
-		return err;
-	}
-
-	buf = bt_hci_cmd_alloc(K_FOREVER);
-	if (!buf) {
-		return -ENOBUFS;
-	}
 
 	cp = net_buf_add(buf, sizeof(*cp));
 	memset(cp, 0, sizeof(*cp));
 	cp->own_addr_type = own_addr_type;
 
-	if (use_filter) {
+	if (conn_uses_filter(conn)) {
 		/* User Initiated procedure use fast scan parameters. */
 		bt_addr_le_copy(&cp->peer_addr, BT_ADDR_LE_ANY);
 		cp->filter_policy = BT_HCI_LE_CREATE_CONN_FP_FILTER;
 	} else {
-		const bt_addr_le_t *peer_addr = &conn->le.dst;
-
-#if defined(CONFIG_BT_SMP)
-		if (bt_dev.le.rl_entries > bt_dev.le.rl_size) {
-			/* Host resolving is used, use the RPA directly. */
-			peer_addr = &conn->le.resp_addr;
-		}
-#endif
-		bt_addr_le_copy(&cp->peer_addr, peer_addr);
+		bt_addr_le_copy(&cp->peer_addr, create_conn_peer_addr(conn));
 		cp->filter_policy = BT_HCI_LE_CREATE_CONN_FP_NO_FILTER;
 	}
 
@@ -2604,6 +2591,26 @@ static int bt_le_create_conn_legacy(const struct bt_conn *conn)
 	cp->conn_interval_max = sys_cpu_to_le16(conn->le.interval_max);
 	cp->conn_latency = sys_cpu_to_le16(conn->le.latency);
 	cp->supervision_timeout = sys_cpu_to_le16(conn->le.timeout);
+}
+
+static int bt_le_create_conn_legacy(const struct bt_conn *conn)
+{
+	struct bt_hci_cmd_state_set state;
+	struct net_buf *buf;
+	uint8_t own_addr_type;
+	int err;
+
+	err = bt_id_set_create_conn_own_addr(conn_uses_filter(conn), &own_addr_type);
+	if (err) {
+		return err;
+	}
+
+	buf = bt_hci_cmd_alloc(K_FOREVER);
+	if (!buf) {
+		return -ENOBUFS;
+	}
+
+	create_conn_add(buf, conn, own_addr_type);
 
 	bt_hci_cmd_state_set_init(buf, &state, bt_dev.flags,
 				  BT_DEV_INITIATING, true);
