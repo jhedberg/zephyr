@@ -18,7 +18,8 @@ to size and no limit on how many operations can wait. An operation that has been
 accepted completes exactly once, also when it is cancelled, when the connection
 goes, or when Bluetooth is disabled.
 
-The application is told of that by a completion callback:
+The application is told of that by a completion callback, or waits for it in a thread. With a
+completion callback:
 
 .. code-block:: c
 
@@ -41,6 +42,23 @@ event into its message queue there.
 Completion callbacks are invoked one at a time. The thread that does so is not part of the
 API and may change, and so its priority and its stack. The Host can go on with other work
 while the callback runs.
+
+With :c:macro:`BT_ASYNC_WAITABLE` in place of the callback, a thread waits for the operation:
+
+.. code-block:: c
+
+   static BT_ASYNC_OP_DEFINE(op, BT_ASYNC_WAITABLE);
+
+   err = bt_conn_disconnect_async(conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN, &op);
+   if (err == 0) {
+           (void)bt_async_wait(&op, K_FOREVER, &result);
+   }
+
+Only a thread of the application waits. A callback of the Host, or a work item on the system
+workqueue, can hold up what the operation needs to complete.
+
+A thread that sleeps in an object of its own, such as a message queue or :c:func:`k_poll`, uses
+an operation with a completion callback, which wakes it through that object.
 
 Memory
 ******
