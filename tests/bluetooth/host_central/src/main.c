@@ -1,0 +1,307 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 Silicon Laboratories Inc.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/* A central, with a controller and a peer in the test */
+
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+
+#include <zephyr/bluetooth/addr.h>
+#include <zephyr/bluetooth/bluetooth.h>
+#include <zephyr/bluetooth/buf.h>
+#include <zephyr/bluetooth/conn.h>
+#include <zephyr/bluetooth/gap.h>
+#include <zephyr/bluetooth/hci.h>
+#include <zephyr/bluetooth/hci_types.h>
+#include <zephyr/device.h>
+#include <zephyr/devicetree.h>
+#include <zephyr/drivers/bluetooth.h>
+#include <zephyr/kernel.h>
+#include <zephyr/net_buf.h>
+#include <zephyr/sys/byteorder.h>
+#include <zephyr/sys/util.h>
+#include <zephyr/ztest.h>
+
+#include "host/hci_core.h"
+
+#define DT_DRV_COMPAT zephyr_bt_hci_test
+
+/* The largest return parameters, those of Read Local Supported Commands */
+#define RP_SIZE sizeof(struct bt_hci_rp_read_supported_commands)
+
+#define TEST_CONN_HANDLE 0x0001U
+#define TEST_TIMEOUT     K_SECONDS(1)
+
+#define RPA_TIMEOUT_S 10U
+
+static const struct device *const hci_dev = DEVICE_DT_GET(DT_DRV_INST(0));
+
+static const bt_addr_le_t peer = {
+	.type = BT_ADDR_LE_RANDOM,
+	.a.val = {0x01U, 0x02U, 0x03U, 0x04U, 0x05U, 0xc6U},
+};
+
+/* The commands for a connection, and what the controller does with them */
+static struct test_cmd {
+	uint16_t opcode;
+	/* Status of the responses */
+	uint8_t status;
+	/* How often the controller has got it */
+	unsigned int count;
+} create_cmd, cancel_cmd;
+
+static void *evt_create(struct net_buf **buf, uint8_t evt, uint8_t len)
+{
+	struct bt_hci_evt_hdr *hdr;
+
+	*buf = bt_buf_get_evt(evt, false, K_FOREVER);
+	hdr = net_buf_add(*buf, sizeof(*hdr));
+	hdr->evt = evt;
+	hdr->len = len;
+
+	return memset(net_buf_add(*buf, len), 0, len);
+}
+
+static void cmd_handle(struct net_buf *cmd)
+{
+	const struct bt_hci_cmd_hdr *hdr = net_buf_pull_mem(cmd, sizeof(*hdr));
+	const uint16_t opcode = sys_le16_to_cpu(hdr->opcode);
+	struct test_cmd *test_cmds[] = {&create_cmd, &cancel_cmd};
+	struct bt_hci_evt_cmd_complete *cc;
+	struct net_buf *buf;
+	uint8_t *rp;
+
+	if (opcode == BT_HCI_OP_HOST_NUM_COMPLETED_PACKETS) {
+		/* Has no response */
+		return;
+	}
+
+	cc = evt_create(&buf, BT_HCI_EVT_CMD_COMPLETE, sizeof(*cc) + RP_SIZE);
+	cc->ncmd = 1U;
+	cc->opcode = hdr->opcode;
+	/* The first one is the status */
+	rp = (uint8_t *)&cc[1];
+
+	ARRAY_FOR_EACH(test_cmds, i) {
+		if (test_cmds[i]->opcode == opcode) {
+			test_cmds[i]->count++;
+			rp[0] = test_cmds[i]->status;
+		}
+	}
+
+	switch (opcode) {
+	case BT_HCI_OP_READ_LOCAL_FEATURES:
+		/* LE supported, BR/EDR not supported */
+		((struct bt_hci_rp_read_local_features *)rp)->features[4] = BIT(5) | BIT(6);
+		break;
+	case BT_HCI_OP_READ_SUPPORTED_COMMANDS:
+		(void)memset(((struct bt_hci_rp_read_supported_commands *)rp)->commands, 0xff,
+			     sizeof(((struct bt_hci_rp_read_supported_commands *)rp)->commands));
+		break;
+	case BT_HCI_OP_READ_BD_ADDR:
+		(void)memset(&((struct bt_hci_rp_read_bd_addr *)rp)->bdaddr, 0x11,
+			     sizeof(bt_addr_t));
+		break;
+	case BT_HCI_OP_LE_READ_LOCAL_FEATURES:
+		((struct bt_hci_rp_le_read_local_features *)rp)->features[0] =
+			BIT(BT_LE_FEAT_BIT_ENC) | BIT(BT_LE_FEAT_BIT_PRIVACY);
+		if (IS_ENABLED(CONFIG_BT_EXT_ADV)) {
+			((struct bt_hci_rp_le_read_local_features *)rp)->features[1] =
+				BIT(BT_LE_FEAT_BIT_EXT_ADV - 8);
+		}
+
+		break;
+	case BT_HCI_OP_LE_READ_BUFFER_SIZE:
+		((struct bt_hci_rp_le_read_buffer_size *)rp)->le_max_len = sys_cpu_to_le16(27U);
+		((struct bt_hci_rp_le_read_buffer_size *)rp)->le_max_num = 3U;
+		break;
+	case BT_HCI_OP_LE_READ_SUPP_STATES:
+		(void)memset(((struct bt_hci_rp_le_read_supp_states *)rp)->le_states, 0xff, 8U);
+		break;
+	default:
+		break;
+	}
+
+	bt_hci_recv(hci_dev, buf);
+}
+
+static int driver_open(const struct device *dev)
+{
+	ARG_UNUSED(dev);
+
+	return 0;
+}
+
+static int driver_close(const struct device *dev)
+{
+	ARG_UNUSED(dev);
+
+	return 0;
+}
+
+static int driver_send(const struct device *dev, struct net_buf *buf)
+{
+	ARG_UNUSED(dev);
+
+	if (net_buf_pull_u8(buf) == BT_HCI_H4_CMD) {
+		cmd_handle(buf);
+	}
+
+	net_buf_unref(buf);
+
+	return 0;
+}
+
+static DEVICE_API(bt_hci, driver_api) = {
+	.open = driver_open,
+	.close = driver_close,
+	.send = driver_send,
+};
+
+static struct bt_hci_driver_data driver_data;
+static const struct bt_hci_driver_config driver_config = BT_DT_HCI_DRIVER_CONFIG_INST_GET(0);
+
+DEVICE_DT_INST_DEFINE(0, NULL, NULL, &driver_data, &driver_config, POST_KERNEL,
+		      CONFIG_KERNEL_INIT_PRIORITY_DEVICE, &driver_api);
+
+static void conn_complete_send(uint8_t status)
+{
+	struct le_conn_complete {
+		struct bt_hci_evt_le_meta_event meta;
+		struct bt_hci_evt_le_conn_complete cc;
+	} __packed;
+	struct le_conn_complete *evt;
+	struct net_buf *buf;
+
+	evt = evt_create(&buf, BT_HCI_EVT_LE_META_EVENT, sizeof(*evt));
+	evt->meta.subevent = BT_HCI_EVT_LE_CONN_COMPLETE;
+	evt->cc.status = status;
+	evt->cc.handle = sys_cpu_to_le16(TEST_CONN_HANDLE);
+	evt->cc.role = BT_HCI_ROLE_CENTRAL;
+	bt_addr_le_copy(&evt->cc.peer_addr, &peer);
+	evt->cc.interval = sys_cpu_to_le16(BT_GAP_INIT_CONN_INT_MIN);
+	evt->cc.supv_timeout = sys_cpu_to_le16(BT_GAP_MS_TO_CONN_TIMEOUT(4000U));
+	bt_hci_recv(hci_dev, buf);
+}
+
+static K_SEM_DEFINE(connected_sem, 0, 1);
+static uint8_t connected_err;
+static struct bt_conn *conn;
+
+static void connected(struct bt_conn *c, uint8_t err)
+{
+	ARG_UNUSED(c);
+
+	connected_err = err;
+	k_sem_give(&connected_sem);
+}
+
+BT_CONN_CB_DEFINE(conn_callbacks) = {
+	.connected = connected,
+};
+
+static void before(void *fixture)
+{
+	ARG_UNUSED(fixture);
+
+	create_cmd = (struct test_cmd){
+		.opcode = IS_ENABLED(CONFIG_BT_EXT_ADV) ? BT_HCI_OP_LE_EXT_CREATE_CONN
+							: BT_HCI_OP_LE_CREATE_CONN,
+	};
+	cancel_cmd = (struct test_cmd){ .opcode = BT_HCI_OP_LE_CREATE_CONN_CANCEL };
+	k_sem_reset(&connected_sem);
+
+	zassert_ok(bt_enable(NULL));
+	zassert_ok(bt_le_set_rpa_timeout(RPA_TIMEOUT_S));
+}
+
+static void conn_put(void)
+{
+	if (conn != NULL) {
+		bt_conn_drop(&conn);
+	}
+}
+
+static void after(void *fixture)
+{
+	ARG_UNUSED(fixture);
+
+	zassert_ok(bt_disable());
+	conn_put();
+}
+
+ZTEST_SUITE(host_central, NULL, NULL, before, after, NULL);
+
+static int create(uint16_t timeout)
+{
+	struct bt_conn_le_create_param param = *BT_CONN_LE_CREATE_CONN;
+
+	/* In units of 10 ms, 0 for the default */
+	param.timeout = timeout;
+
+	return bt_conn_le_create(&peer, &param, BT_LE_CONN_PARAM_DEFAULT, &conn);
+}
+
+static int create_auto(void)
+{
+	return bt_conn_le_create_auto(BT_CONN_LE_CREATE_CONN_AUTO, BT_LE_CONN_PARAM_DEFAULT);
+}
+
+/* The application is told that the creation has ended, and can start the next one */
+static void creation_end_expect(uint8_t err)
+{
+	zassert_ok(k_sem_take(&connected_sem, TEST_TIMEOUT), "The application was not told");
+	zassert_equal(connected_err, err, "Told error 0x%02x", connected_err);
+	conn_put();
+	zassert_ok(create(0U), "The next creation was refused");
+}
+
+/* The controller can end the creation of a connection with any error */
+static ZTEST(host_central, test_creation_fails)
+{
+	zassert_ok(create(0U));
+	conn_complete_send(BT_HCI_ERR_CONN_LIMIT_EXCEEDED);
+	creation_end_expect(BT_HCI_ERR_CONN_LIMIT_EXCEEDED);
+	conn_complete_send(BT_HCI_ERR_CONN_FAIL_TO_ESTAB);
+	creation_end_expect(BT_HCI_ERR_CONN_FAIL_TO_ESTAB);
+}
+
+static ZTEST(host_central, test_auto_creation_fails)
+{
+	zassert_ok(create_auto());
+	conn_complete_send(BT_HCI_ERR_CONN_FAIL_TO_ESTAB);
+	creation_end_expect(BT_HCI_ERR_CONN_FAIL_TO_ESTAB);
+}
+
+/* For a new private address, the Host cancels the creation and starts it again, which the
+ * controller refuses
+ */
+static void restart_refused(void)
+{
+	create_cmd.status = BT_HCI_ERR_CMD_DISALLOWED;
+	k_sleep(K_MSEC(RPA_TIMEOUT_S * MSEC_PER_SEC + 100U));
+	zassert_equal(cancel_cmd.count, 1U, "Cancelled %u times", cancel_cmd.count);
+	conn_complete_send(BT_HCI_ERR_UNKNOWN_CONN_ID);
+	zassert_ok(k_sem_take(&connected_sem, TEST_TIMEOUT), "The application was not told");
+	zassert_equal(create_cmd.count, 2U, "Created %u times", create_cmd.count);
+
+	create_cmd.status = BT_HCI_ERR_SUCCESS;
+	k_sem_give(&connected_sem);
+	creation_end_expect(BT_HCI_ERR_UNSPECIFIED);
+}
+
+static ZTEST(host_central, test_creation_not_restarted)
+{
+	zassert_ok(create(UINT16_MAX));
+	restart_refused();
+}
+
+static ZTEST(host_central, test_auto_creation_not_restarted)
+{
+	zassert_ok(create_auto());
+	restart_refused();
+}
