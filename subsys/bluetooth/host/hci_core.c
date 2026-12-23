@@ -2751,6 +2751,12 @@ static void hci_disconn_complete(struct net_buf *buf)
 		evt->status, bt_hci_err_to_str(evt->status), handle, evt->reason);
 
 	if (evt->status != BT_HCI_ERR_SUCCESS) {
+		conn = bt_conn_lookup_handle(handle, BT_CONN_TYPE_LE | BT_CONN_TYPE_BR);
+		if (conn != NULL) {
+			bt_conn_disconnect_failed(conn, evt->status);
+			bt_conn_unref(conn);
+		}
+
 		return;
 	}
 

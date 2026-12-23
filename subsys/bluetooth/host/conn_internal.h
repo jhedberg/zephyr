@@ -549,6 +549,11 @@ void bt_conn_set_state(struct bt_conn *conn, bt_conn_state_t state);
 
 void bt_conn_connected(struct bt_conn *conn);
 
+/* The controller does not take the connection down, although it was asked to: goes back to the
+ * connected state. err is the status of the controller or a negative error number.
+ */
+void bt_conn_disconnect_failed(struct bt_conn *conn, int err);
+
 /* Disconnect a new BR/EDR link that the Host does not accept, and tell the
  * application. The connection is in BT_CONN_INITIATING with its handle set, the
  * caller runs on the Bluetooth workqueue (bt_workq) and keeps its reference.

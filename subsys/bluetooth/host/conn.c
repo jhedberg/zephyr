@@ -2542,6 +2542,32 @@ static int disconnect_encode(struct net_buf *buf, struct bt_hci_cmd_op *op)
 	return 0;
 }
 
+void bt_conn_disconnect_failed(struct bt_conn *conn, int err)
+{
+	/* The link is still up, unless a disconnection has happened in the
+	 * meantime. Only the state is restored, without the entry actions of
+	 * BT_CONN_CONNECTED, which would set the connection up again. No
+	 * callback is called, as nothing has changed for the application.
+	 *
+	 * conn->err is set for a BR/EDR connection that the Host has refused:
+	 * the application was told that it has failed, so it stays as it is.
+	 */
+	if (conn->err == 0U) {
+		if (!conn_state_swap(conn, BT_CONN_DISCONNECTING, BT_CONN_CONNECTED)) {
+			return;
+		}
+
+		/* Let the connection resume sending, even if the disconnect was
+		 * due to a failure to send. The TX processor removed it from its
+		 * ready list while it was not connected, so add it back.
+		 */
+		atomic_clear_bit(conn->flags, BT_CONN_TX_FAILED);
+		bt_conn_data_ready(conn);
+	}
+
+	LOG_WRN("Unable to disconnect %p (%d)", conn, err);
+}
+
 /* Handle the result of the HCI Disconnect command. On success there is
  * nothing to do, as the Disconnection Complete event follows.
  */
@@ -2573,24 +2599,8 @@ static void disconnect_done(struct bt_hci_cmd_op *op, int result)
 			bt_hci_conn_lost(conn);
 		}
 	} else if (result > 0 || result == -EIO || result == -ENOBUFS) {
-		/* Rejected by the controller, or never sent to it: the link
-		 * is still up, unless a disconnection has happened in the
-		 * meantime. Only the state is restored, without the entry
-		 * actions of BT_CONN_CONNECTED, which would set the
-		 * connection up again. No callback is called, as nothing
-		 * has changed for the application.
-		 */
-		if (conn_state_swap(conn, BT_CONN_DISCONNECTING, BT_CONN_CONNECTED)) {
-			LOG_WRN("Unable to disconnect %p (%d)", conn, result);
-
-			/* Let the connection resume sending, even if the
-			 * disconnect was due to a failure to send. The TX
-			 * processor removed it from its ready list while it was
-			 * not connected, so add it back.
-			 */
-			atomic_clear_bit(conn->flags, BT_CONN_TX_FAILED);
-			bt_conn_data_ready(conn);
-		}
+		/* Rejected by the controller, or never sent to it */
+		bt_conn_disconnect_failed(conn, result);
 	} else {
 		/* Accepted by the controller: the Disconnection Complete
 		 * event finishes the disconnection. Otherwise the Host is
