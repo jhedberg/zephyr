@@ -1127,6 +1127,38 @@ static int held_skip_encode(struct net_buf *buf, struct bt_hci_cmd_op *op)
 	return BT_HCI_CMD_SKIP;
 }
 
+#if defined(CONFIG_BT_ASYNC_API)
+static int unnumbered_plan(struct bt_hci_cmd_op *op, const struct bt_hci_cmd_step *step)
+{
+	ARG_UNUSED(op);
+
+	return (step->plan == 0U) ? 0 : BT_HCI_CMD_SKIP;
+}
+
+/* The encoder of a step that the plan leaves out is not called */
+static ZTEST(cmd_seq, test_plan)
+{
+	static const struct bt_hci_cmd_step steps[] = {
+		{
+			.opcode = BT_HCI_OP_LE_SET_SCAN_ENABLE,
+			.encode = held_skip_encode,
+			.plan = 1U,
+		},
+		{
+			.opcode = BT_HCI_OP_READ_BD_ADDR,
+		},
+	};
+	static struct bt_hci_cmd_seq seq = BT_HCI_CMD_SEQ_INIT(steps, NULL);
+
+	seq.plan = unnumbered_plan;
+	zassert_ok(bt_hci_cmd_send_seq_future(&request.cmd, &seq), "Sending failed");
+	zassert_ok(test_future_wait(&request.cmd, TEST_TIMEOUT), "The sequence did not complete");
+	zassert_equal(request.cmd.result, 0, "The result is %d", request.cmd.result);
+	EXPECT_SENT(BT_HCI_OP_READ_BD_ADDR);
+	zassert_equal(k_sem_count_get(&disable_encode_sem), 0U, "The encoder was called");
+}
+#endif /* CONFIG_BT_ASYNC_API */
+
 /* A cancel while the last encoder runs comes too late when that encoder has
  * nothing to send: the sequence has got through all of its steps, which its
  * completion tells.

@@ -22,3 +22,7 @@ tests:
   bluetooth.host_cmd.vs:
     extra_configs:
       - CONFIG_BT_HCI_VS=y
+  # The sequences of the asynchronous API have a plan, which makes each step larger
+  bluetooth.host_cmd.async_api:
+    extra_configs:
+      - CONFIG_BT_ASYNC_API=y
