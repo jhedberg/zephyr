@@ -104,8 +104,8 @@ config BT_ASYNC_API
 	  Provide the functions whose names end in _async, which start an
 	  operation of the Host and return without waiting for it. The
 	  operation is kept in memory of the application, which is told of its
-	  completion through a callback. They are alternatives to the
-	  synchronous functions.
+	  completion through a callback, or waits for it in a thread. They are
+	  alternatives to the synchronous functions.
 
 	  If the Controller stops responding, a synchronous function can
 	  return -ETIMEDOUT instead of raising an assertion.

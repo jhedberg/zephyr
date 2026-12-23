@@ -623,12 +623,15 @@ struct bt_dev {
 #if defined(CONFIG_BT_ASYNC_API)
 	/* The asynchronous operations of the application, see async_internal.h */
 	struct {
-		/* Protects the members below except the work item, and the private members of the
-		 * operations
+		/* Protects the members below except the work item and what threads wait on, and the
+		 * private members of the operations
 		 */
 		struct k_spinlock	lock;
 		/* The operations that have been accepted and not handed back, in that order */
 		sys_slist_t		ops;
+		/* For the threads in bt_async_wait() */
+		struct k_mutex		wait_lock;
+		struct k_condvar	wait_cond;
 		/* Whether operations are accepted, see async.c */
 		uint8_t			state;
 		/* A completion callback is being invoked */

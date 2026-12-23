@@ -188,6 +188,8 @@ struct bt_dev bt_dev = {
 	.lock = Z_MUTEX_INITIALIZER(bt_dev.lock),
 #if defined(CONFIG_BT_ASYNC_API)
 	.async.work = Z_WORK_INITIALIZER(bt_async_work_handler),
+	.async.wait_lock = Z_MUTEX_INITIALIZER(bt_dev.async.wait_lock),
+	.async.wait_cond = Z_CONDVAR_INITIALIZER(bt_dev.async.wait_cond),
 #endif /* CONFIG_BT_ASYNC_API */
 };
 

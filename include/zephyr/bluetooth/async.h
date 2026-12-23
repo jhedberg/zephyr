@@ -70,19 +70,22 @@
  * <b>Being told.</b> The completion callback of an operation, bt_async_op.done, is invoked as other
  * callbacks of the Host are, see
  * @rstref{Callback execution contexts <bluetooth_callback_contexts>}. What a completion callback
- * can depend on, and what not, is described with @ref bt_async_done_t.
+ * can depend on, and what not, is described with @ref bt_async_done_t. For an operation with
+ * @ref BT_ASYNC_WAITABLE, a thread of the application waits with bt_async_wait().
  *
  * <b>Lifetime.</b> From a call that returned 0 until the completion, the operation belongs to the
  * Host: it must stay where it is and must not be changed. Nothing else ends this, neither a cancel
  * nor a timeout of the caller. The operation belongs to the caller again when the completion
- * callback is invoked, and the callback can submit it again or free it.
+ * callback is invoked, and the callback can submit it again or free it. With
+ * @ref BT_ASYNC_WAITABLE, this is so when bt_async_wait() has returned 0.
  *
  * <b>bt_disable().</b> No operation is accepted from the time that bt_disable() has started to
  * tear down the Host. When it has returned with success, every operation has its result. Called
  * from a thread of the application, it has also waited for the completion callbacks to return, so
  * all operations belong to their owners, and the caller must not hold what the callbacks wait for.
  * Called from a callback of the Host or from a work item, it may not be able to wait for them: an
- * operation whose callback has not been invoked yet still belongs to the Host then.
+ * operation whose callback has not been invoked yet still belongs to the Host then. An operation
+ * with @ref BT_ASYNC_WAITABLE has its result in either case.
  *
  * If bt_disable() fails before the Host has been torn down, for example because the Controller
  * refuses to be reset, the operations stay in progress. It has discarded what the Host had received
@@ -93,6 +96,7 @@
  * @{
  */
 
+#include <stdbool.h>
 #include <stdint.h>
 
 #include <zephyr/kernel.h>
@@ -114,7 +118,8 @@ struct bt_async_op;
  *
  *  It is a callback of the Host like the others, and may block under the conditions that
  *  @rstref{Callback execution contexts <bluetooth_callback_contexts>} describes. It must not wait
- *  for anything that takes another callback or completion of the Host.
+ *  for anything that takes another callback or completion of the Host, and so not wait with
+ *  bt_async_wait().
  *
  *  Which thread invokes it is not part of the API and may change, and so its priority and its
  *  stack. Nor does an application depend on the Host doing nothing else until the callback has
@@ -136,15 +141,59 @@ typedef void (*bt_async_done_t)(struct bt_async_op *op, int result);
 #define BT_PRIV_ASYNC_ARG_WORDS DIV_ROUND_UP(4, sizeof(uintptr_t))
 /** @endcond */
 
+/** @cond INTERNAL_HIDDEN */
+void bt_priv_async_wait(struct bt_async_op *op, int result);
+/** @endcond */
+
+/** @brief Make an operation waitable.
+ *
+ *  Passed in place of a completion callback. A thread gets the result with bt_async_wait().
+ *  Starting the operation never blocks.
+ */
+#define BT_ASYNC_WAITABLE bt_priv_async_wait
+
 /** @brief Asynchronous operation.
  *
  *  Its owner initializes it once, before the first use, with BT_ASYNC_OP_DEFINE(),
  *  BT_ASYNC_OP_INIT() or bt_async_op_init(). The same operation can then be used again and again,
  *  for different functions and objects, but only for one at a time. It must not be moved or copied
  *  while it is in progress.
+ *
+ *  The completion callback is told the result. With @ref BT_ASYNC_WAITABLE in its place, a
+ *  thread gets the result with bt_async_wait():
+ *
+ *  @code{.c}
+ *  BT_ASYNC_OP_DEFINE(op, BT_ASYNC_WAITABLE);
+ *  int result;
+ *  int err;
+ *
+ *  err = bt_foo_async(foo, &op);
+ *  if (err == 0) {
+ *          (void)bt_async_wait(&op, K_FOREVER, &result);
+ *  }
+ *  @endcode
+ *
+ *  A function that has the operation on its stack must not return before bt_async_wait() has
+ *  returned 0. To give up after some time, it cancels the operation, and then waits without a
+ *  timeout. How long that can take is up to the function that the operation was submitted with. The
+ *  result can be what it would have been without the cancel:
+ *
+ *  @code{.c}
+ *  if (bt_async_wait(&op, K_SECONDS(1), &result) == -EAGAIN) {
+ *          bt_async_cancel(&op);
+ *          (void)bt_async_wait(&op, K_FOREVER, &result);
+ *  }
+ *  @endcode
+ *
+ *  The operation has its result before the callbacks that come after the completion are invoked,
+ *  but the thread may only run after them: the @c disconnected callback of a connection, for
+ *  example, can come before the thread learns that the disconnect has completed. So that callback
+ *  must not release an operation that a thread waits for.
  */
 struct bt_async_op {
-	/** Completion callback. Not to be changed while the operation is in progress. */
+	/** Completion callback, or @ref BT_ASYNC_WAITABLE. Not to be changed while the operation
+	 *  is in progress.
+	 */
 	bt_async_done_t done;
 
 	/** @cond INTERNAL_HIDDEN */
@@ -165,7 +214,7 @@ struct bt_async_op {
  *
  *  For one that is a part of a static object, for example.
  *
- *  @param _done Completion callback, a @ref bt_async_done_t.
+ *  @param _done Completion callback, a @ref bt_async_done_t, or @ref BT_ASYNC_WAITABLE.
  */
 #define BT_ASYNC_OP_INIT(_done) { .done = (_done) }
 
@@ -176,7 +225,7 @@ struct bt_async_op {
  *  @endcode
  *
  *  @param _name Name of the struct bt_async_op.
- *  @param _done Completion callback, a @ref bt_async_done_t.
+ *  @param _done Completion callback, a @ref bt_async_done_t, or @ref BT_ASYNC_WAITABLE.
  */
 #define BT_ASYNC_OP_DEFINE(_name, _done) struct bt_async_op _name = BT_ASYNC_OP_INIT(_done)
 
@@ -186,9 +235,34 @@ struct bt_async_op {
  *  called while the operation is in progress.
  *
  *  @param op   Operation.
- *  @param done Completion callback.
+ *  @param done Completion callback, or @ref BT_ASYNC_WAITABLE.
  */
 void bt_async_op_init(struct bt_async_op *op, bt_async_done_t done);
+
+/** @brief Wait for an operation, or check whether it has completed.
+ *
+ *  Each result is returned once. One thread at a time does that, before it submits the operation
+ *  again and before it releases it.
+ *
+ *  The thread must not be aborted while it is in this function.
+ *
+ *  A callback of the Host, or a work item on the system workqueue, may hold up what the operation
+ *  needs to complete, and must not wait: it can only check, with K_NO_WAIT. In a build with
+ *  assertions, a wait on the Bluetooth workqueue or the system workqueue is found, but not one in a
+ *  callback that is invoked in another thread.
+ *
+ *  @param[in]  op      Operation with @ref BT_ASYNC_WAITABLE, which a function has accepted.
+ *  @param[in]  timeout How long to wait.
+ *  @param[out] result  Result of the operation, if 0 is returned.
+ *
+ *  @retval 0       The operation has completed, and belongs to the caller again.
+ *  @retval -EAGAIN The operation has not completed within @p timeout. It goes on.
+ *  @retval -EINVAL There is nothing to wait for: the operation has a completion callback, was not
+ *                  accepted, or its result has been returned already. A result that has not been
+ *                  returned stays there until the operation is accepted again, also if that is
+ *                  refused in between.
+ */
+int bt_async_wait(struct bt_async_op *op, k_timeout_t timeout, int *result);
 
 /** @brief Cancel an asynchronous operation.
  *

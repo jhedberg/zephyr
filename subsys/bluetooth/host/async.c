@@ -38,6 +38,8 @@ enum {
 /* bt_async_op._priv.flags */
 /* The abort function has to be called */
 #define OP_FLAG_ABORT BIT(0)
+/* Completed, and bt_async_wait() has not returned the result yet */
+#define OP_FLAG_RESULT BIT(1)
 
 /* bt_dev.async.state */
 enum {
@@ -51,6 +53,19 @@ enum {
 static struct bt_async_op *op_of(sys_snode_t *node)
 {
 	return CONTAINER_OF(node, struct bt_async_op, _priv.node);
+}
+
+static bool op_has_waiter(const struct bt_async_op *op)
+{
+	return op->done == BT_ASYNC_WAITABLE;
+}
+
+/* Only its address is used */
+void bt_priv_async_wait(struct bt_async_op *op, int result)
+{
+	ARG_UNUSED(result);
+
+	__ASSERT(false, "Operation %p has no completion callback", op);
 }
 
 static void work_submit(void)
@@ -71,6 +86,24 @@ static struct bt_async_op *op_find(uint8_t state, uint8_t flag)
 		struct bt_async_op *op = op_of(node);
 
 		if (op->_priv.state == state && (op->_priv.flags & flag) == flag) {
+			return op;
+		}
+	}
+
+	return NULL;
+}
+
+/* The first operation that has completed, or the first of those that a thread waits for, or NULL.
+ * Called with the lock held.
+ */
+static struct bt_async_op *op_find_done(bool only_waiters)
+{
+	sys_snode_t *node;
+
+	SYS_SLIST_FOR_EACH_NODE(&bt_dev.async.ops, node) {
+		struct bt_async_op *op = op_of(node);
+
+		if (op->_priv.state == OP_DONE && (!only_waiters || op_has_waiter(op))) {
 			return op;
 		}
 	}
@@ -115,6 +148,7 @@ static int op_submit(struct bt_conn *conn, struct bt_async_op *op, const struct 
 	} else {
 		op->_priv.proc = proc;
 		op->_priv.conn = conn;
+		/* A result that nobody has asked for is gone */
 		op->_priv.flags = 0U;
 		op->_priv.state = OP_QUEUED;
 		if (args_len > 0U) {
@@ -280,7 +314,18 @@ void bt_async_conn_end_all(struct bt_conn *conn)
 	} while (conn_ops_end(conn));
 }
 
-void bt_async_deliver(void)
+/* Wakes the threads in bt_async_wait(), each of which looks at its own operation */
+static void waiters_wake(void)
+{
+	/* The mutex keeps this from coming between a thread's look at its operation and its wait.
+	 * None of these can fail.
+	 */
+	(void)k_mutex_lock(&bt_dev.async.wait_lock, K_FOREVER);
+	(void)k_condvar_broadcast(&bt_dev.async.wait_cond);
+	(void)k_mutex_unlock(&bt_dev.async.wait_lock);
+}
+
+static void ops_deliver(bool only_waiters)
 {
 	struct bt_async_op *op;
 	k_spinlock_key_t key;
@@ -293,14 +338,13 @@ void bt_async_deliver(void)
 	/* Another one is under way if a completion callback has called bt_disable() */
 	is_nested = bt_dev.async.is_delivering;
 
-	while ((op = op_find(OP_DONE, 0U)) != NULL) {
+	while ((op = op_find_done(only_waiters)) != NULL) {
 		const bt_async_done_t done = op->done;
 		struct bt_conn *conn = op->_priv.conn;
 		const int result = op->_priv.result;
+		const bool has_waiter = op_has_waiter(op);
 
 		(void)sys_slist_find_and_remove(&bt_dev.async.ops, &op->_priv.node);
-		/* The operation is the caller's from here on */
-		op->_priv.state = OP_IDLE;
 		bt_dev.async.is_delivering = true;
 
 		k_spin_unlock(&bt_dev.async.lock, key);
@@ -309,7 +353,19 @@ void bt_async_deliver(void)
 			bt_conn_unref(conn);
 		}
 
-		done(op, result);
+		key = k_spin_lock(&bt_dev.async.lock);
+
+		/* The operation is the caller's from here on */
+		op->_priv.state = OP_IDLE;
+		op->_priv.flags = has_waiter ? OP_FLAG_RESULT : 0U;
+
+		k_spin_unlock(&bt_dev.async.lock, key);
+
+		if (has_waiter) {
+			waiters_wake();
+		} else {
+			done(op, result);
+		}
 
 		key = k_spin_lock(&bt_dev.async.lock);
 	}
@@ -317,6 +373,11 @@ void bt_async_deliver(void)
 	bt_dev.async.is_delivering = is_nested;
 
 	k_spin_unlock(&bt_dev.async.lock, key);
+}
+
+void bt_async_deliver(void)
+{
+	ops_deliver(false);
 }
 
 /* Calls the abort function of the active operations: of those that were cancelled, or of all */
@@ -526,11 +587,77 @@ void bt_async_abort_all(void)
 	state_set(ASYNC_DOWN);
 
 	if (bt_is_work_thread()) {
-		/* The completion callbacks come after the callback that has called this */
 		ops_abort_all();
+
+		/* The completion callbacks come after the callback that has called this */
+		ops_deliver(true);
 	} else {
 		work_flush();
 	}
+}
+
+#if defined(CONFIG_ASSERT)
+/* The calling thread is one of the application, and not one that the operations or their callbacks
+ * run in, or that runs other work of the Host
+ */
+static bool thread_can_wait(void)
+{
+	return !bt_is_work_thread() && k_current_get() != k_work_queue_thread_get(&k_sys_work_q);
+}
+#endif /* CONFIG_ASSERT */
+
+/* Gets the result of an operation once */
+static int result_take(struct bt_async_op *op, int *result)
+{
+	k_spinlock_key_t key;
+	int err = 0;
+
+	key = k_spin_lock(&bt_dev.async.lock);
+
+	if (op->_priv.state != OP_IDLE) {
+		err = -EAGAIN;
+	} else if ((op->_priv.flags & OP_FLAG_RESULT) == 0U) {
+		err = -EINVAL;
+	} else {
+		op->_priv.flags = 0U;
+		*result = op->_priv.result;
+	}
+
+	k_spin_unlock(&bt_dev.async.lock, key);
+
+	return err;
+}
+
+int bt_async_wait(struct bt_async_op *op, k_timeout_t timeout, int *result)
+{
+	const k_timepoint_t end = sys_timepoint_calc(timeout);
+	bool is_over = false;
+	int err;
+
+	__ASSERT(K_TIMEOUT_EQ(timeout, K_NO_WAIT) || thread_can_wait(),
+		 "Operation %p is waited for in a callback or work item of the Host", op);
+
+	if (!op_has_waiter(op)) {
+		return -EINVAL;
+	}
+
+	if (K_TIMEOUT_EQ(timeout, K_NO_WAIT)) {
+		return result_take(op, result);
+	}
+
+	(void)k_mutex_lock(&bt_dev.async.wait_lock, K_FOREVER);
+
+	err = result_take(op, result);
+	while (err == -EAGAIN && !is_over) {
+		/* Woken for each operation that a thread waits for */
+		is_over = k_condvar_wait(&bt_dev.async.wait_cond, &bt_dev.async.wait_lock,
+					 sys_timepoint_timeout(end)) != 0;
+		err = result_take(op, result);
+	}
+
+	(void)k_mutex_unlock(&bt_dev.async.wait_lock);
+
+	return err;
 }
 
 void bt_async_op_init(struct bt_async_op *op, bt_async_done_t done)
