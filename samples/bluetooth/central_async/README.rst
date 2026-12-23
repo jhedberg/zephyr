@@ -3,24 +3,30 @@
 
 .. zephyr:code-sample:: ble_central_async
    :name: Central with asynchronous operations
-   :relevant-api: bt_async bt_conn bluetooth
+   :relevant-api: bt_async bt_conn bt_gatt_client_async bluetooth
 
-   Scan, connect and disconnect from callbacks that never wait.
+   Collect measurements of a heart rate sensor from callbacks that never wait.
 
 Overview
 ********
 
-This application is a central without a thread of its own. It scans for connectable
-devices, connects to one that is close, disconnects it right away, and scans again, as
-the :zephyr:code-sample:`ble_central` sample does. After a minute it disables Bluetooth.
+This application is a central without a thread of its own. It scans for a heart rate
+sensor, connects to it, encrypts the connection, discovers the Heart Rate Service,
+subscribes to the measurements and resets the "Energy Expended" value. When the
+connection is lost, it scans again. After a minute it disables Bluetooth.
 
-Each step is an operation that starts the next one in its completion callback, see
-:ref:`bluetooth_async`.
+Each step starts the next one in its completion callback, with the same operation. The
+steps that can last for longer than the application wants have a limit: a timeout for
+connecting, and a work item for what comes after that. :ref:`bluetooth_async` goes
+through the code.
 
 Requirements
 ************
 
 * A board with Bluetooth LE support
+* A heart rate sensor, such as a board with the :zephyr:code-sample:`ble_peripheral_hr`
+  sample. That does not support the reset of the "Energy Expended" value: it responds with
+  an error, which the application prints.
 
 Building and Running
 ********************
