@@ -17,3 +17,4 @@ target_sources(app PRIVATE
   src/l2cap.c
   src/peer.c
 )
+target_sources_ifdef(CONFIG_CPP app PRIVATE src/cxx.cpp)

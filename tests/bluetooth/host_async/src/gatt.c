@@ -315,6 +315,21 @@ static ZTEST(async_gatt, test_discover)
 	zexpect_equal(test_op_wait(&op), -EINVAL);
 }
 
+static ZTEST(async_gatt, test_exchange_mtu)
+{
+	struct test_op op;
+
+	test_op_init(&op);
+	peer.mtu = 65U;
+
+	zassert_ok(bt_gatt_exchange_mtu_async(conn, &op.op));
+	zexpect_equal(test_op_wait(&op), 0);
+	zexpect_equal(bt_gatt_get_mtu(conn), MIN(65U, BT_LOCAL_ATT_MTU_UATT));
+
+	zassert_ok(bt_gatt_exchange_mtu_async(conn, &op.op));
+	zexpect_equal(test_op_wait(&op), -EALREADY);
+}
+
 /* More requests than the pools of the Host have room for */
 #define MANY (CONFIG_BT_ATT_TX_COUNT * 3)
 
@@ -507,6 +522,28 @@ static ZTEST(async_gatt, test_cancel_in_data_callback)
 	zexpect_equal(atomic_get(&peer.req_count), 1);
 }
 
+static ZTEST(async_gatt, test_cancel_exchange_mtu)
+{
+	struct bt_gatt_read_params params = read_params();
+	struct test_op op, other;
+
+	test_op_init(&op);
+	test_op_init(&other);
+	peer.is_held = true;
+
+	zassert_ok(bt_gatt_read_async(conn, &params, &other.op));
+	zassert_ok(bt_gatt_exchange_mtu_async(conn, &op.op));
+	test_settle();
+	bt_async_cancel(&op.op);
+	zexpect_equal(test_op_wait(&op), -ECANCELED);
+	peer.is_held = false;
+	zexpect_true(peer_respond(CTLR_HANDLE(0)));
+
+	/* It has had no effect: the exchange is still to be done */
+	zassert_ok(bt_gatt_exchange_mtu_async(conn, &op.op));
+	zexpect_equal(test_op_wait(&op), 0);
+}
+
 static ZTEST(async_gatt, test_disconnected)
 {
 	struct bt_gatt_read_params params[3] = {read_params(), read_params(), read_params()};
@@ -686,6 +723,78 @@ static ZTEST(async_gatt, test_sync_function_in_data_callback)
 	zexpect_equal(atomic_get(&peer.req_count), 1);
 }
 
+static unsigned int exchanged_cnt;
+
+static void exchanged_func(struct bt_conn *c, uint8_t err, struct bt_gatt_exchange_params *params)
+{
+	exchanged_cnt++;
+}
+
+/* The MTU is being exchanged already: the operation completes when that has ended, and the MTU is
+ * the new one then
+ */
+static ZTEST(async_gatt, test_exchange_mtu_joins)
+{
+	struct bt_gatt_exchange_params params = { .func = exchanged_func };
+	struct test_op a, b;
+
+	test_op_init(&a);
+	test_op_init(&b);
+	exchanged_cnt = 0U;
+	peer.mtu = 65U;
+	peer.is_held = true;
+
+	zassert_ok(bt_gatt_exchange_mtu(conn, &params));
+	zassert_ok(bt_gatt_exchange_mtu_async(conn, &a.op));
+	zassert_ok(bt_gatt_exchange_mtu_async(conn, &b.op));
+	test_settle();
+	zexpect_equal(a.count + b.count, 0U, "Completed before the exchange has ended");
+
+	/* The exchange goes on without the operation */
+	bt_async_cancel(&b.op);
+	zexpect_equal(test_op_wait(&b), -EINPROGRESS);
+
+	zexpect_true(peer_respond(CTLR_HANDLE(0)));
+	zexpect_equal(test_op_wait(&a), 0);
+	zexpect_equal(exchanged_cnt, 1U);
+	zexpect_equal(bt_gatt_get_mtu(conn), MIN(65U, BT_LOCAL_ATT_MTU_UATT));
+
+	zassert_ok(bt_gatt_exchange_mtu_async(conn, &b.op));
+	zexpect_equal(test_op_wait(&b), -EALREADY);
+}
+
+/* The exchange that an operation waits for is given up by somebody else: the peer has not responded
+ * with an error, and the operation has not been cancelled
+ */
+static ZTEST(async_gatt, test_exchange_mtu_joins_cancelled)
+{
+	struct bt_gatt_exchange_params params = { .func = exchanged_func };
+	struct bt_gatt_read_params read = read_params();
+	struct test_op a, b, other;
+
+	test_op_init(&a);
+	test_op_init(&b);
+	test_op_init(&other);
+	peer.is_held = true;
+
+	/* The request of the first one is not sent before the peer has responded to the read */
+	zassert_ok(bt_gatt_read_async(conn, &read, &other.op));
+	zassert_ok(bt_gatt_exchange_mtu_async(conn, &a.op));
+	zassert_ok(bt_gatt_exchange_mtu_async(conn, &b.op));
+	test_settle();
+	bt_async_cancel(&a.op);
+	zexpect_equal(test_op_wait(&a), -ECANCELED);
+	zexpect_equal(test_op_wait(&b), -EINPROGRESS);
+	zexpect_true(peer_respond(CTLR_HANDLE(0)));
+	zexpect_equal(test_op_wait(&other), 0);
+
+	zassert_ok(bt_gatt_exchange_mtu(conn, &params));
+	zassert_ok(bt_gatt_exchange_mtu_async(conn, &b.op));
+	test_settle();
+	bt_gatt_cancel(conn, &params);
+	zexpect_equal(test_op_wait(&b), -EINPROGRESS);
+}
+
 static ZTEST(async_gatt, test_no_connection_object)
 {
 	struct bt_gatt_read_params params = read_params();
@@ -693,6 +802,7 @@ static ZTEST(async_gatt, test_no_connection_object)
 
 	test_op_init(&op);
 	zexpect_equal(bt_gatt_read_async(NULL, &params, &op.op), -EINVAL);
+	zexpect_equal(bt_gatt_exchange_mtu_async(NULL, &op.op), -EINVAL);
 	zexpect_equal(bt_conn_disconnect_async(NULL, BT_HCI_ERR_REMOTE_USER_TERM_CONN, &op.op),
 		      -EINVAL);
 }

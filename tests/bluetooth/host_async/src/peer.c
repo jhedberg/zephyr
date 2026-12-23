@@ -85,6 +85,10 @@ static uint8_t build_rsp(const uint8_t *req, size_t len)
 	net_buf_simple_reset(&rsp);
 
 	switch (req[0]) {
+	case BT_ATT_OP_MTU_REQ:
+		(void)net_buf_simple_add_u8(&rsp, BT_ATT_OP_MTU_RSP);
+		net_buf_simple_add_le16(&rsp, peer.mtu);
+		return 0U;
 	case BT_ATT_OP_READ_GROUP_REQ:
 		(void)net_buf_simple_add_u8(&rsp, BT_ATT_OP_READ_GROUP_RSP);
 		(void)net_buf_simple_add_u8(&rsp, 6U);

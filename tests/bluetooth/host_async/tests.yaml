@@ -23,6 +23,10 @@ tests:
   bluetooth.host_async.connections:
     extra_configs:
       - CONFIG_BT_MAX_CONN=20
+  bluetooth.host_async.cpp:
+    extra_configs:
+      - CONFIG_CPP=y
+      - CONFIG_STD_CPP20=y
   # Mesh does not compile for 64 bits
   bluetooth.host_async.mesh:
     platform_exclude: native_sim/native/64
