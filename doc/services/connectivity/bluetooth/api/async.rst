@@ -103,10 +103,11 @@ before the callbacks for what it leads to that the function names, such as the
 ``connected`` callback. All operations of a connection complete before its
 ``disconnected`` callback, unless another thread submits them when it has just gone.
 
-The operations that scan and create connections depend on each other: a Controller
-may not be able to initiate while it scans, and the two share an address. They are
-carried out one at a time for each Controller. A central can therefore submit two
-operations in the callback for a report, without waiting for the first one:
+The operations that scan, advertise and create connections depend on each other: a
+Controller may not be able to initiate while it scans, and an advertiser and a
+scanner can share an address. They are carried out one at a time for each
+Controller. A central can therefore submit two operations in the callback for a
+report, without waiting for the first one:
 
 .. code-block:: c
 
@@ -139,8 +140,8 @@ A synchronous function does not wait for operations that were submitted before i
 get ahead of those that have not started. It is refused with ``-EBUSY`` if it would get into
 the middle of one that is being carried out. That also holds in the callbacks of the Host, as
 it goes on to invoke them while the Controller handles the commands of an operation. It is
-simplest to use either the synchronous or the asynchronous functions for scanning and
-connecting.
+simplest to use either the synchronous or the asynchronous functions for scanning,
+advertising and connecting.
 
 An attempt to connect that was given up ends with an event of the Controller. With
 :kconfig:option:`CONFIG_BT_ASYNC_API`, :c:func:`bt_conn_le_create` and
@@ -152,5 +153,5 @@ API Reference
 
 .. doxygengroup:: bt_async
 
-The functions that scan and create connections are described with the
+The functions that scan, advertise and create connections are described with the
 synchronous ones, in :ref:`bt_gap` and :ref:`bluetooth_connection_mgmt`.
