@@ -55,6 +55,9 @@ void bt_le_decision_data_clear(struct bt_le_ext_adv *adv);
  */
 bool bt_le_decision_tag_in_use(struct bt_le_ext_adv *adv);
 
+/* Whether the set advertises a Resolvable Tag that belongs to another address than it has */
+bool bt_le_decision_tag_is_old(struct bt_le_ext_adv *adv);
+
 /* Generate a Resolvable Tag: the hash of the random value followed by the random value. */
 int bt_le_decision_tag_generate(const uint8_t key[BT_LE_DECISION_KEY_SIZE], const uint8_t prand[3],
 				uint8_t tag[BT_HCI_LE_DECISION_RESOLVABLE_TAG_LEN]);

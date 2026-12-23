@@ -262,6 +262,19 @@ bool bt_le_decision_tag_in_use(struct bt_le_ext_adv *adv)
 
 	return in_use;
 }
+
+#if defined(CONFIG_BT_ASYNC_API)
+bool bt_le_decision_tag_is_old(struct bt_le_ext_adv *adv)
+{
+	bool is_old;
+
+	k_mutex_lock(&decision_lock, K_FOREVER);
+	is_old = tag_in_use(adv) && !bt_addr_le_eq(&adv->decision.tag_addr, &adv->adv_addr);
+	k_mutex_unlock(&decision_lock);
+
+	return is_old;
+}
+#endif /* CONFIG_BT_ASYNC_API */
 #endif /* CONFIG_BT_BROADCASTER */
 
 #if defined(CONFIG_BT_OBSERVER)

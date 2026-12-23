@@ -703,6 +703,8 @@ struct bt_dev {
 		const struct adv_async_data *adv_data;
 		/* The next part of data that takes several commands */
 		uint8_t			fragment;
+		/* The limits of the set that is started */
+		struct bt_le_ext_adv_start_param adv_start;
 #endif /* CONFIG_BT_EXT_ADV */
 	} gap_async;
 #endif /* CONFIG_BT_ASYNC_API */

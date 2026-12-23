@@ -2940,6 +2940,33 @@ static uint32_t adv_param_step(void)
 		       : BT_GAP_ASYNC_ADV_PARAM;
 }
 
+static void adv_async_conn_free(const struct bt_le_ext_adv *adv)
+{
+	if (IS_ENABLED(CONFIG_BT_PERIPHERAL) && atomic_test_bit(adv->flags, BT_ADV_CONNECTABLE)) {
+		le_adv_stop_free_conn(adv, 0U);
+	}
+}
+
+/* The connection that a connectable advertiser can lead to. It stays until adv_async_conn_free(),
+ * or until the connection is up.
+ */
+static int adv_async_conn_add(const struct bt_le_ext_adv *adv)
+{
+	struct bt_conn *conn;
+	int err;
+
+	if (!IS_ENABLED(CONFIG_BT_PERIPHERAL) || !atomic_test_bit(adv->flags, BT_ADV_CONNECTABLE)) {
+		return 0;
+	}
+
+	err = le_adv_start_add_conn(adv, &conn);
+	if (err == 0) {
+		bt_conn_unref(conn);
+	}
+
+	return err;
+}
+
 /* Whether legacy advertising can have the data: all of it, or with the name shortened */
 static int adv_data_check(const struct bt_ad *ad)
 {
@@ -2947,6 +2974,16 @@ static int adv_data_check(const struct bt_ad *ad)
 	uint8_t len;
 
 	return set_data_add_complete(data, sizeof(data), ad, 1U, &len);
+}
+
+static int adv_enable_rsp(struct bt_hci_cmd_op *cmd, struct net_buf *buf)
+{
+	ARGS_UNUSED(cmd, buf);
+
+	atomic_set_bit_to(bt_dev.gap_async.adv->flags, BT_ADV_ENABLED,
+			  (bt_dev.gap_async.steps & BT_GAP_ASYNC_ADV_START) != 0U);
+
+	return 0;
 }
 
 /* The data that the step which is encoded has */
@@ -3035,7 +3072,20 @@ static int ext_adv_remove_encode(struct net_buf *buf, struct bt_hci_cmd_op *cmd)
 	return 0;
 }
 
-/* In the order of the synchronous functions */
+static int ext_adv_enable_encode(struct net_buf *buf, struct bt_hci_cmd_op *cmd)
+{
+	const bool enable = (bt_dev.gap_async.steps & BT_GAP_ASYNC_ADV_START) != 0U;
+
+	ARG_UNUSED(cmd);
+	ext_adv_enable_add(buf, bt_dev.gap_async.adv, enable,
+			   enable ? &bt_dev.gap_async.adv_start : NULL);
+
+	return 0;
+}
+
+/* In the order of the synchronous functions. What enables a set is the last one, so that the
+ * operation completes with the response to it, before the events of the set.
+ */
 static const struct bt_hci_cmd_step ext_adv_steps[] = {
 	BT_ID_ASYNC_ADDR_STEPS
 	{
@@ -3081,6 +3131,12 @@ static const struct bt_hci_cmd_step ext_adv_steps[] = {
 		.opcode = BT_HCI_OP_LE_REMOVE_ADV_SET,
 		.plan = BT_GAP_ASYNC_SET_REMOVE,
 		.encode = ext_adv_remove_encode,
+	},
+	{
+		.opcode = BT_HCI_OP_LE_SET_EXT_ADV_ENABLE,
+		.plan = BT_GAP_ASYNC_ADV_START | BT_GAP_ASYNC_ADV_STOP,
+		.encode = ext_adv_enable_encode,
+		.rsp = adv_enable_rsp,
 	},
 };
 
@@ -3379,6 +3435,142 @@ int bt_le_ext_adv_set_data_async(struct bt_le_ext_adv *adv, const struct bt_data
 	}
 
 	return ext_adv_submit(adv, op, &proc, &args, sizeof(args));
+}
+
+static int ext_adv_start_next(struct bt_async_op *op, int err)
+{
+	struct bt_le_ext_adv *adv = bt_dev.gap_async.adv;
+
+	ARG_UNUSED(op);
+
+	err = ext_adv_result(err);
+	if (err != 0) {
+		LOG_DBG("Set %u is not started (%d)", adv->handle, err);
+		atomic_clear_bit(adv->flags, BT_ADV_LIMITED);
+		adv_async_conn_free(adv);
+	}
+
+	return err;
+}
+
+struct ext_adv_start_args {
+	struct bt_le_ext_adv *adv;
+	struct bt_le_ext_adv_start_param param;
+};
+
+BT_ASYNC_ARGS_CHECK(struct ext_adv_start_args);
+BUILD_ASSERT(offsetof(struct ext_adv_start_args, adv) == 0U);
+
+static int ext_adv_start_async(struct bt_async_op *op)
+{
+	const struct ext_adv_start_args *args = BT_ASYNC_ARGS(op, const struct ext_adv_start_args);
+	struct bt_le_ext_adv *adv = args->adv;
+	int err;
+
+	if (ext_adv_is_gone(adv)) {
+		return -EINVAL;
+	}
+
+	if (adv_is_started(adv)) {
+		return -EALREADY;
+	}
+
+	if (IS_ENABLED(CONFIG_BT_SMP)) {
+		/* Before anything is sent, as it is put off after that */
+		bt_id_pending_keys_update();
+	}
+
+	err = adv_async_conn_add(adv);
+	if (err != 0) {
+		return err;
+	}
+
+	/* Before the address, which stays for as long as a limited set runs */
+	atomic_set_bit_to(adv->flags, BT_ADV_LIMITED,
+			  args->param.timeout > 0U || args->param.num_events > 0U);
+
+	adv_plan(adv, BT_GAP_ASYNC_CAN_CANCEL | BT_GAP_ASYNC_ADV_START);
+	bt_dev.gap_async.adv_start = args->param;
+	if (ext_adv_start_has_private_addr(adv)) {
+		err = bt_id_async_set_private_addr(adv, adv->options);
+	}
+
+	/* The next start takes another one */
+	atomic_clear_bit(adv->flags, BT_ADV_RANDOM_ADDR_UPDATED);
+
+	if (IS_ENABLED(CONFIG_BT_DECISION_BASED_ADV_FILTERING) && err == 0 &&
+	    (bt_le_decision_tag_is_old(adv) ||
+	     (bt_le_decision_tag_in_use(adv) &&
+	      (bt_dev.gap_async.steps &
+	       (BT_GAP_ASYNC_SET_ADDR | BT_GAP_ASYNC_NEW_SET_ADDR)) != 0U))) {
+		/* A new address takes a new tag, for which there is no step. It can be new since
+		 * bt_le_ext_adv_update_param_async().
+		 */
+		err = -ENOTSUP;
+	}
+
+	return (err != 0) ? ext_adv_start_next(op, err)
+			  : bt_gap_async_send(op, &ext_adv_seq, ext_adv_start_next);
+}
+
+int bt_le_ext_adv_start_async(struct bt_le_ext_adv *adv,
+			      const struct bt_le_ext_adv_start_param *param, struct bt_async_op *op)
+{
+	static const struct bt_async_proc proc = {
+		.start = ext_adv_start_async,
+		.abort = bt_gap_async_abort,
+		.object = ext_adv_async_object,
+	};
+	struct ext_adv_start_args args = {
+		.adv = adv,
+	};
+
+	if (param != NULL) {
+		args.param = *param;
+	}
+
+	return ext_adv_submit(adv, op, &proc, &args, sizeof(args));
+}
+
+static int ext_adv_stop_async(struct bt_async_op *op)
+{
+	struct bt_le_ext_adv *adv = ext_adv_async_get(op);
+	int err;
+
+	if (ext_adv_is_gone(adv)) {
+		return -EINVAL;
+	}
+
+	if (!adv_begin_stop(adv)) {
+		/* What it was ended by may still have to be handled */
+		return bt_gap_async_wait(op, NULL);
+	}
+
+	if (atomic_test_and_clear_bit(adv->flags, BT_ADV_LIMITED)) {
+		bt_id_adv_limited_stopped(adv);
+	}
+
+	adv_async_conn_free(adv);
+	adv_plan(adv, BT_GAP_ASYNC_ADV_STOP);
+	err = bt_gap_async_send(op, &ext_adv_seq, NULL);
+
+	if (IS_ENABLED(CONFIG_BT_SMP)) {
+		/* What a limited set has kept from being done: when it has stopped */
+		bt_id_pending_keys_update();
+	}
+
+	return err;
+}
+
+int bt_le_ext_adv_stop_async(struct bt_le_ext_adv *adv, struct bt_async_op *op)
+{
+	static const struct bt_async_proc proc = {
+		.start = ext_adv_stop_async,
+		.abort = bt_gap_async_abort,
+		.object = ext_adv_async_object,
+	};
+
+	return ext_adv_submit(adv, op, &proc, &adv, sizeof(adv));
 }
 
 static int ext_adv_delete_next(struct bt_async_op *op, int err)

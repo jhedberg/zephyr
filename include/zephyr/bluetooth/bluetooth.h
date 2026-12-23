@@ -62,7 +62,7 @@ extern "C" {
  *
  * @defgroup bt_gap Generic Access Profile (GAP)
  * @since 1.0
- * @version 1.4.0
+ * @version 1.5.0
  * @ingroup bluetooth
  * @{
  */
@@ -1619,6 +1619,42 @@ int bt_le_ext_adv_start(struct bt_le_ext_adv *adv,
 			const struct bt_le_ext_adv_start_param *param);
 
 /**
+ * @brief Start advertising with the given advertising set, without waiting for the controller.
+ *
+ * An asynchronous operation, see @ref bt_async for what all of them have in common, and
+ * bt_le_scan_start_async() for the order. Needs @kconfig{CONFIG_BT_ASYNC_API}.
+ * It does what bt_le_ext_adv_start() does.
+ *
+ * The operation completes when the controller advertises, before @ref bt_le_ext_adv_cb.connected,
+ * @ref bt_conn_cb.connected and @ref bt_le_ext_adv_cb.sent are invoked for what this leads to. The
+ * result is one of these, or another one that is common to all operations. A cancel keeps the set
+ * from being started until the controller has been told to.
+ *
+ * - 0: The controller advertises with the set.
+ * - -EALREADY: It does already.
+ * - -ENOTSUP: The set has decision data with a key, see bt_le_ext_adv_set_decision_data(), and gets
+ *   a new private address. Only bt_le_ext_adv_start() can start it then.
+ * - -EINVAL: The set has been deleted by an operation before this one, or there is a connection to
+ *   the peer already.
+ * - -ENOMEM: No connection object is free for connectable advertising.
+ * - -EIO, -EACCES, -ENOBUFS or another error: The controller refused a command, or did not get it.
+ *
+ * @param adv   Advertising set object.
+ * @param param Advertise start parameters, which are copied, or NULL for no limits.
+ * @param op    Operation to use.
+ *
+ * @retval 0          The operation is accepted, and completes once.
+ * @retval -EINVAL    No @p adv, or @p op->done is NULL.
+ * @retval -ENOTSUP   The build has @kconfig{CONFIG_BT_MESH}.
+ * @retval -EBUSY     @p op is in progress.
+ * @retval -EHOSTDOWN Bluetooth is not enabled, is being disabled, or the controller has stopped
+ *                    responding.
+ */
+int bt_le_ext_adv_start_async(struct bt_le_ext_adv *adv,
+			      const struct bt_le_ext_adv_start_param *param,
+			      struct bt_async_op *op);
+
+/**
  * @brief Stop advertising with the given advertising set
  *
  * Stop advertising with a specific advertising set. When using this function
@@ -1631,6 +1667,28 @@ int bt_le_ext_adv_start(struct bt_le_ext_adv *adv,
  *                @ref bt_async.
  */
 int bt_le_ext_adv_stop(struct bt_le_ext_adv *adv);
+
+/**
+ * @brief Stop advertising with the given advertising set, without waiting for the controller.
+ *
+ * An asynchronous operation, see @ref bt_async for what all of them have in common, and
+ * bt_le_scan_start_async() for the order. Needs @kconfig{CONFIG_BT_ASYNC_API}.
+ *
+ * The result is 0 also if the set was not advertising, -EINVAL if it has been deleted by an
+ * operation before this one, or an error if the controller refused the command or did not get it.
+ * A cancel has no effect once the operation has started.
+ *
+ * @param adv Advertising set object.
+ * @param op  Operation to use.
+ *
+ * @retval 0          The operation is accepted, and completes once.
+ * @retval -EINVAL    No @p adv, or @p op->done is NULL.
+ * @retval -ENOTSUP   The build has @kconfig{CONFIG_BT_MESH}.
+ * @retval -EBUSY     @p op is in progress.
+ * @retval -EHOSTDOWN Bluetooth is not enabled, is being disabled, or the controller has stopped
+ *                    responding.
+ */
+int bt_le_ext_adv_stop_async(struct bt_le_ext_adv *adv, struct bt_async_op *op);
 
 /**
  * @brief Set an advertising set's advertising or scan response data.

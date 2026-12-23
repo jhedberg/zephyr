@@ -53,6 +53,8 @@
 #define BT_GAP_ASYNC_ADV_DATA     BIT(9)
 #define BT_GAP_ASYNC_SCAN_RSP     BIT(10)
 #define BT_GAP_ASYNC_SET_REMOVE   BIT(11)
+#define BT_GAP_ASYNC_ADV_START    BIT(12)
+#define BT_GAP_ASYNC_ADV_STOP     BIT(13)
 
 /* The address is an RPA */
 #define BT_GAP_ASYNC_ADDR_IS_RPA   BIT(29)
