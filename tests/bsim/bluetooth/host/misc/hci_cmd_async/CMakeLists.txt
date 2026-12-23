@@ -6,7 +6,10 @@ cmake_minimum_required(VERSION 3.28.0)
 find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
 project(bsim_test_hci_cmd_async)
 
-target_sources(app PRIVATE src/main.c)
+target_sources(app PRIVATE
+  src/async_api.c
+  src/main.c
+)
 
 # The asynchronous command API is internal to the Host
 target_include_directories(app PRIVATE ${ZEPHYR_BASE}/subsys/bluetooth/host)

@@ -24,6 +24,8 @@
 #include "babblekit/testcase.h"
 #include "bstests.h"
 
+#include "async_api.h"
+
 /* How long a test waits for a command that the controller responds to at
  * once: the bound only turns a hang into a failure.
  */
@@ -247,6 +249,7 @@ static struct bst_test_list *test_hci_cmd_async_install(struct bst_test_list *te
 }
 
 bst_test_install_t test_installers[] = {
+	test_async_api_install,
 	test_hci_cmd_async_install,
 	NULL
 };
