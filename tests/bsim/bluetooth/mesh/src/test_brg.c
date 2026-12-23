@@ -202,6 +202,22 @@ static void tester_setup(void)
 	tester_ready = true;
 }
 
+/* Sends a request to the bridge again if there is no status message for it. The tester sends most
+ * requests while the bridge is still transmitting its last status message and receives little, and
+ * no lower layer repeats a message that is not segmented.
+ */
+#define BRIDGE_REQUEST(_request)                                                                   \
+	({                                                                                         \
+		int _err = (_request);                                                             \
+                                                                                                   \
+		if (_err == -ETIMEDOUT) {                                                          \
+			LOG_WRN("No status from the bridge, sending the request again");           \
+			_err = (_request);                                                         \
+		}                                                                                  \
+                                                                                                   \
+		_err;                                                                              \
+	})
+
 static void bridge_entry_add(uint16_t src, uint16_t dst, uint16_t net_idx1, uint16_t net_idx2,
 			     uint8_t dir)
 {
@@ -215,7 +231,7 @@ static void bridge_entry_add(uint16_t src, uint16_t dst, uint16_t net_idx1, uint
 	entry.addr1 = src;
 	entry.addr2 = dst;
 
-	err = bt_mesh_brg_cfg_cli_table_add(0, BRIDGE_ADDR, &entry, &rsp);
+	err = BRIDGE_REQUEST(bt_mesh_brg_cfg_cli_table_add(0, BRIDGE_ADDR, &entry, &rsp));
 	if (err || rsp.status || rsp.entry.directions != dir || rsp.entry.net_idx1 != net_idx1 ||
 	    rsp.entry.net_idx2 != net_idx2 || rsp.entry.addr1 != src || rsp.entry.addr2 != dst) {
 		FAIL("Bridging table add failed (err %d) (status %u)", err, rsp.status);
@@ -241,21 +257,22 @@ static void tester_bridge_configure(void)
 
 	LOG_INF("Configuring bridge...");
 
-	ASSERT_OK(
-		bt_mesh_cfg_cli_net_transmit_set(0, BRIDGE_ADDR, BT_MESH_TRANSMIT(2, 20), &status));
+	ASSERT_OK(BRIDGE_REQUEST(bt_mesh_cfg_cli_net_transmit_set(
+		0, BRIDGE_ADDR, BT_MESH_TRANSMIT(2, 20), &status)));
 	if (status != BT_MESH_TRANSMIT(2, 20)) {
 		FAIL("Net transmit set failed (status %u)", status);
 	}
 
 	for (int i = 0; i < remote_nodes; i++) {
-		ASSERT_OK(bt_mesh_cfg_cli_net_key_add(0, BRIDGE_ADDR, i + 1, subnet_keys[i],
-						      &status));
+		ASSERT_OK(BRIDGE_REQUEST(bt_mesh_cfg_cli_net_key_add(0, BRIDGE_ADDR, i + 1,
+								     subnet_keys[i], &status)));
 		if (status) {
 			FAIL("NetKey add failed (status %u)", status);
 		}
 	}
 
-	ASSERT_OK(bt_mesh_brg_cfg_cli_set(0, BRIDGE_ADDR, BT_MESH_BRG_CFG_ENABLED, &status));
+	ASSERT_OK(BRIDGE_REQUEST(
+		bt_mesh_brg_cfg_cli_set(0, BRIDGE_ADDR, BT_MESH_BRG_CFG_ENABLED, &status)));
 	if (status != BT_MESH_BRG_CFG_ENABLED) {
 		FAIL("Subnet bridge set failed (status %u)", status);
 	}
@@ -263,8 +280,9 @@ static void tester_bridge_configure(void)
 	/* Disable Relay feature to avoid interference in the test. */
 	uint8_t transmit;
 
-	ASSERT_OK(bt_mesh_cfg_cli_relay_set(0, BRIDGE_ADDR, BT_MESH_RELAY_DISABLED,
-					    BT_MESH_TRANSMIT(2, 20), &status, &transmit));
+	ASSERT_OK(BRIDGE_REQUEST(bt_mesh_cfg_cli_relay_set(0, BRIDGE_ADDR, BT_MESH_RELAY_DISABLED,
+							   BT_MESH_TRANSMIT(2, 20), &status,
+							   &transmit)));
 	if (status) {
 		FAIL("Relay set failed (status %u)", status);
 	}
@@ -344,8 +362,8 @@ static void bridge_table_verify(uint16_t net_idx1, uint16_t net_idx2, uint16_t s
 
 	net_buf_simple_init(rsp.list, 0);
 
-	ASSERT_OK(
-		bt_mesh_brg_cfg_cli_table_get(0, BRIDGE_ADDR, net_idx1, net_idx2, start_idx, &rsp));
+	ASSERT_OK(BRIDGE_REQUEST(bt_mesh_brg_cfg_cli_table_get(0, BRIDGE_ADDR, net_idx1, net_idx2,
+							       start_idx, &rsp)));
 	ASSERT_EQUAL(rsp.status, 0);
 	ASSERT_EQUAL(rsp.net_idx1, net_idx1);
 	ASSERT_EQUAL(rsp.net_idx2, net_idx2);
@@ -901,7 +919,7 @@ static void test_tester_persistence(void)
 
 		LOG_INF("Already provisioned, skipping provisioning");
 
-		ASSERT_OK(bt_mesh_brg_cfg_cli_get(0, BRIDGE_ADDR, &status));
+		ASSERT_OK(BRIDGE_REQUEST(bt_mesh_brg_cfg_cli_get(0, BRIDGE_ADDR, &status)));
 		if (status != BT_MESH_BRG_CFG_ENABLED) {
 			FAIL("Subnet bridge set failed (status %u)", status);
 			return;
