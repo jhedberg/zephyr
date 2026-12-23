@@ -2157,89 +2157,110 @@ static bool is_legacy_adv_using_public_addr(void)
 	       adv->adv_addr.type == BT_ADDR_LE_PUBLIC;
 }
 
-int bt_id_set_scan_own_addr(bool active_scan, uint8_t *own_addr_type)
-{
-	int err;
+/* The random address that a role needs */
+enum role_addr {
+	/* The one that the Controller has, or none */
+	ROLE_ADDR_KEEP,
+	/* An RPA, or an NRPA without privacy */
+	ROLE_ADDR_PRIVATE,
+	/* The identity address */
+	ROLE_ADDR_IDENTITY,
+};
 
-	if (own_addr_type == NULL) {
-		return -EINVAL;
-	}
+/* The address that the scanner is to have. Returns the own address type for its parameters. */
+static uint8_t scan_own_addr(enum role_addr *addr)
+{
+	*addr = ROLE_ADDR_KEEP;
 
 	if (IS_ENABLED(CONFIG_BT_PRIVACY)) {
 		if (is_legacy_adv_using_nrpa()) {
 			/* Scan with the advertiser's NRPA, the random address
 			 * cannot change while the advertiser is enabled.
 			 */
-			*own_addr_type = BT_HCI_OWN_ADDR_RANDOM;
-
-			return 0;
+			return BT_HCI_OWN_ADDR_RANDOM;
 		}
 
-		if (BT_FEAT_LE_PRIVACY(bt_dev.le.features)) {
-			*own_addr_type = BT_HCI_OWN_ADDR_RPA_OR_RANDOM;
-		} else {
-			*own_addr_type = BT_HCI_OWN_ADDR_RANDOM;
-		}
+		*addr = ROLE_ADDR_PRIVATE;
 
-		err = bt_id_set_private_addr(BT_ID_DEFAULT);
-		if (err == -EACCES && (atomic_test_bit(bt_dev.flags, BT_DEV_SCANNING) ||
-				       atomic_test_bit(bt_dev.flags, BT_DEV_INITIATING))) {
-			LOG_WRN("Set random addr failure ignored in scan/init state");
-
-			return 0;
-		} else if (err) {
-			return err;
-		}
-	} else {
-		/* Use NRPA unless identity has been explicitly requested
-		 * (through Kconfig).
-		 * Use same RPA as legacy advertiser if advertising.
-		 */
-		if (!IS_ENABLED(CONFIG_BT_SCAN_WITH_IDENTITY)) {
-			/* When using legacy advertising commands, the scanner and advertiser
-			 * share the same address, so we cannot change it.
-			 * When using extended advertising commands, however, the advertising
-			 * sets have their own addresses, so we can always change the scanner
-			 * address here.
-			 */
-			if (is_legacy_adv_using_id_addr()) {
-				if (bt_dev.id_addr[BT_ID_DEFAULT].type == BT_ADDR_LE_RANDOM) {
-					*own_addr_type = BT_HCI_OWN_ADDR_RANDOM;
-				} else {
-					*own_addr_type = BT_HCI_OWN_ADDR_PUBLIC;
-				}
-			} else if (is_legacy_adv_using_public_addr()) {
-				*own_addr_type = BT_HCI_OWN_ADDR_PUBLIC;
-			} else if (is_legacy_adv_enabled()) {
-				*own_addr_type = BT_HCI_OWN_ADDR_RANDOM;
-			} else {
-				err = bt_id_set_private_addr(BT_ID_DEFAULT);
-				if (err) {
-					return err;
-				}
-
-				*own_addr_type = BT_HCI_OWN_ADDR_RANDOM;
-			}
-		} else {
-			if (bt_dev.id_addr[BT_ID_DEFAULT].type == BT_ADDR_LE_RANDOM) {
-				/* If scanning with Identity Address we must set the
-				 * random identity address for both active and passive
-				 * scanner in order to receive adv reports that are
-				 * directed towards this identity.
-				 */
-				err = set_random_address(&bt_dev.id_addr[BT_ID_DEFAULT].a);
-				if (err) {
-					return err;
-				}
-
-				*own_addr_type = BT_HCI_OWN_ADDR_RANDOM;
-			} else if (bt_dev.id_addr[BT_ID_DEFAULT].type == BT_ADDR_LE_PUBLIC) {
-				*own_addr_type = BT_HCI_OWN_ADDR_PUBLIC;
-			}
-		}
+		return BT_FEAT_LE_PRIVACY(bt_dev.le.features) ? BT_HCI_OWN_ADDR_RPA_OR_RANDOM
+							      : BT_HCI_OWN_ADDR_RANDOM;
 	}
 
-	return 0;
+	/* Use NRPA unless identity has been explicitly requested
+	 * (through Kconfig).
+	 * Use same RPA as legacy advertiser if advertising.
+	 */
+	if (!IS_ENABLED(CONFIG_BT_SCAN_WITH_IDENTITY)) {
+		/* When using legacy advertising commands, the scanner and advertiser
+		 * share the same address, so we cannot change it.
+		 * When using extended advertising commands, however, the advertising
+		 * sets have their own addresses, so we can always change the scanner
+		 * address here.
+		 */
+		if (is_legacy_adv_using_id_addr()) {
+			return (bt_dev.id_addr[BT_ID_DEFAULT].type == BT_ADDR_LE_RANDOM)
+				       ? BT_HCI_OWN_ADDR_RANDOM
+				       : BT_HCI_OWN_ADDR_PUBLIC;
+		}
+
+		if (is_legacy_adv_using_public_addr()) {
+			return BT_HCI_OWN_ADDR_PUBLIC;
+		}
+
+		if (!is_legacy_adv_enabled()) {
+			*addr = ROLE_ADDR_PRIVATE;
+		}
+
+		return BT_HCI_OWN_ADDR_RANDOM;
+	}
+
+	if (bt_dev.id_addr[BT_ID_DEFAULT].type == BT_ADDR_LE_RANDOM) {
+		/* If scanning with Identity Address we must set the
+		 * random identity address for both active and passive
+		 * scanner in order to receive adv reports that are
+		 * directed towards this identity.
+		 */
+		*addr = ROLE_ADDR_IDENTITY;
+
+		return BT_HCI_OWN_ADDR_RANDOM;
+	}
+
+	return BT_HCI_OWN_ADDR_PUBLIC;
+}
+
+/* Whether the scanner can do with the address that the Controller keeps because a role has it */
+static bool scan_addr_refusal_is_ignored(void)
+{
+	if (!IS_ENABLED(CONFIG_BT_PRIVACY) || (!atomic_test_bit(bt_dev.flags, BT_DEV_SCANNING) &&
+					       !atomic_test_bit(bt_dev.flags, BT_DEV_INITIATING))) {
+		return false;
+	}
+
+	LOG_WRN("Set random addr failure ignored in scan/init state");
+
+	return true;
+}
+
+int bt_id_set_scan_own_addr(uint8_t *own_addr_type)
+{
+	enum role_addr addr;
+	int err;
+
+	*own_addr_type = scan_own_addr(&addr);
+
+	switch (addr) {
+	case ROLE_ADDR_PRIVATE:
+		err = bt_id_set_private_addr(BT_ID_DEFAULT);
+		if (err == -EACCES && scan_addr_refusal_is_ignored()) {
+			return 0;
+		}
+
+		return err;
+	case ROLE_ADDR_IDENTITY:
+		return set_random_address(&bt_dev.id_addr[BT_ID_DEFAULT].a);
+	default:
+		return 0;
+	}
 }
 #endif /* defined(CONFIG_BT_OBSERVER) */
 

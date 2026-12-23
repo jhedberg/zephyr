@@ -170,9 +170,28 @@ void bt_scan_reset(void)
 	bt_scan_softreset();
 }
 
+/* The parameters of the commands for the scanner */
+static void ext_scan_enable_add(struct net_buf *buf, bool enable, bool filter_duplicates,
+				uint16_t duration)
+{
+	struct bt_hci_cp_le_set_ext_scan_enable *cp = net_buf_add(buf, sizeof(*cp));
+
+	cp->filter_dup = filter_duplicates;
+	cp->enable = enable;
+	cp->duration = sys_cpu_to_le16(duration);
+	cp->period = 0;
+}
+
+static void scan_enable_add(struct net_buf *buf, bool enable, bool filter_duplicates)
+{
+	struct bt_hci_cp_le_set_scan_enable *cp = net_buf_add(buf, sizeof(*cp));
+
+	cp->filter_dup = filter_duplicates;
+	cp->enable = enable;
+}
+
 static int cmd_le_set_ext_scan_enable(bool enable, bool filter_duplicates, uint16_t duration)
 {
-	struct bt_hci_cp_le_set_ext_scan_enable *cp;
 	struct bt_hci_cmd_state_set state;
 	struct net_buf *buf;
 	int err;
@@ -182,12 +201,7 @@ static int cmd_le_set_ext_scan_enable(bool enable, bool filter_duplicates, uint1
 		return -ENOBUFS;
 	}
 
-	cp = net_buf_add(buf, sizeof(*cp));
-
-	cp->filter_dup = filter_duplicates;
-	cp->enable = enable;
-	cp->duration = sys_cpu_to_le16(duration);
-	cp->period = 0;
+	ext_scan_enable_add(buf, enable, filter_duplicates, duration);
 
 	bt_hci_cmd_state_set_init(buf, &state, bt_dev.flags, BT_DEV_SCANNING,
 				  enable == BT_HCI_LE_SCAN_ENABLE);
@@ -203,7 +217,6 @@ static int cmd_le_set_ext_scan_enable(bool enable, bool filter_duplicates, uint1
 
 static int cmd_le_set_scan_enable_legacy(bool enable, bool filter_duplicates)
 {
-	struct bt_hci_cp_le_set_scan_enable *cp;
 	struct bt_hci_cmd_state_set state;
 	struct net_buf *buf;
 	int err;
@@ -213,10 +226,7 @@ static int cmd_le_set_scan_enable_legacy(bool enable, bool filter_duplicates)
 		return -ENOBUFS;
 	}
 
-	cp = net_buf_add(buf, sizeof(*cp));
-
-	cp->filter_dup = filter_duplicates;
-	cp->enable = enable;
+	scan_enable_add(buf, enable, filter_duplicates);
 
 	bt_hci_cmd_state_set_init(buf, &state, bt_dev.flags, BT_DEV_SCANNING,
 				  enable == BT_HCI_LE_SCAN_ENABLE);
@@ -273,56 +283,75 @@ static uint8_t get_scan_filter_policy(uint8_t options)
 	return policy;
 }
 
+static void ext_scan_phy_add(struct net_buf *buf, uint8_t type, uint16_t interval, uint16_t window)
+{
+	struct bt_hci_ext_scan_phy *phy = net_buf_add(buf, sizeof(*phy));
+
+	phy->type = type;
+	phy->interval = sys_cpu_to_le16(interval);
+	phy->window = sys_cpu_to_le16(window);
+}
+
+static void ext_scan_param_add(struct net_buf *buf, const struct bt_le_scan_param *param,
+			       uint8_t own_addr_type)
+{
+	struct bt_hci_cp_le_set_ext_scan_param *cp = net_buf_add(buf, sizeof(*cp));
+
+	cp->own_addr_type = own_addr_type;
+	cp->phys = 0;
+	cp->filter_policy = get_scan_filter_policy(param->options);
+
+	if ((param->options & BT_LE_SCAN_OPT_NO_1M) == 0U) {
+		cp->phys |= BT_HCI_LE_EXT_SCAN_PHY_1M;
+		ext_scan_phy_add(buf, param->type, param->interval, param->window);
+	}
+
+	if ((param->options & BT_LE_SCAN_OPT_CODED) != 0U) {
+		cp->phys |= BT_HCI_LE_EXT_SCAN_PHY_CODED;
+		ext_scan_phy_add(buf, param->type,
+				 (param->interval_coded != 0U) ? param->interval_coded
+							       : param->interval,
+				 (param->window_coded != 0U) ? param->window_coded : param->window);
+	}
+}
+
+static void scan_param_add(struct net_buf *buf, const struct bt_le_scan_param *param,
+			   uint8_t own_addr_type)
+{
+	struct bt_hci_cp_le_set_scan_param *cp = net_buf_add(buf, sizeof(*cp));
+
+	cp->scan_type = param->type;
+	cp->interval = sys_cpu_to_le16(param->interval);
+	cp->window = sys_cpu_to_le16(param->window);
+	cp->addr_type = own_addr_type;
+	cp->filter_policy = get_scan_filter_policy(param->options);
+}
+
+/* A scan that is limited by a timeout is about to start */
+static void scan_limited_set(void)
+{
+	atomic_set_bit(bt_dev.flags, BT_DEV_SCAN_LIMITED);
+	scan_state.limited_start = k_uptime_get_32();
+
+	/* Allow bt_le_oob_get_local to be called directly before
+	 * starting a scan limited by timeout.
+	 */
+	if (IS_ENABLED(CONFIG_BT_PRIVACY) && !bt_id_rpa_is_new()) {
+		atomic_clear_bit(bt_dev.flags, BT_DEV_RPA_VALID);
+	}
+}
+
 static int start_le_scan_ext(struct bt_le_scan_param *scan_param)
 {
-	struct bt_hci_ext_scan_phy param_1m;
-	struct bt_hci_ext_scan_phy param_coded;
-
-	struct bt_hci_ext_scan_phy *phy_1m = NULL;
-	struct bt_hci_ext_scan_phy *phy_coded = NULL;
-
-	if (!(scan_param->options & BT_LE_SCAN_OPT_NO_1M)) {
-		param_1m.type = scan_param->type;
-		param_1m.interval = sys_cpu_to_le16(scan_param->interval);
-		param_1m.window = sys_cpu_to_le16(scan_param->window);
-
-		phy_1m = &param_1m;
-	}
-
-	if (scan_param->options & BT_LE_SCAN_OPT_CODED) {
-		uint16_t interval = scan_param->interval_coded ? scan_param->interval_coded
-							       : scan_param->interval;
-		uint16_t window =
-			scan_param->window_coded ? scan_param->window_coded : scan_param->window;
-
-		param_coded.type = scan_param->type;
-		param_coded.interval = sys_cpu_to_le16(interval);
-		param_coded.window = sys_cpu_to_le16(window);
-		phy_coded = &param_coded;
-	}
-
-	struct bt_hci_cp_le_set_ext_scan_param *set_param;
 	struct net_buf *buf;
 	uint8_t own_addr_type;
-	bool active_scan;
 	int err;
 
-	active_scan = (phy_1m && phy_1m->type == BT_HCI_LE_SCAN_ACTIVE) ||
-		      (phy_coded && phy_coded->type == BT_HCI_LE_SCAN_ACTIVE);
-
 	if (scan_param->timeout > 0) {
-		atomic_set_bit(bt_dev.flags, BT_DEV_SCAN_LIMITED);
-		scan_state.limited_start = k_uptime_get_32();
-
-		/* Allow bt_le_oob_get_local to be called directly before
-		 * starting a scan limited by timeout.
-		 */
-		if (IS_ENABLED(CONFIG_BT_PRIVACY) && !bt_id_rpa_is_new()) {
-			atomic_clear_bit(bt_dev.flags, BT_DEV_RPA_VALID);
-		}
+		scan_limited_set();
 	}
 
-	err = bt_id_set_scan_own_addr(active_scan, &own_addr_type);
+	err = bt_id_set_scan_own_addr(&own_addr_type);
 	if (err) {
 		return err;
 	}
@@ -332,20 +361,7 @@ static int start_le_scan_ext(struct bt_le_scan_param *scan_param)
 		return -ENOBUFS;
 	}
 
-	set_param = net_buf_add(buf, sizeof(*set_param));
-	set_param->own_addr_type = own_addr_type;
-	set_param->phys = 0;
-	set_param->filter_policy = get_scan_filter_policy(scan_param->options);
-
-	if (phy_1m) {
-		set_param->phys |= BT_HCI_LE_EXT_SCAN_PHY_1M;
-		net_buf_add_mem(buf, phy_1m, sizeof(*phy_1m));
-	}
-
-	if (phy_coded) {
-		set_param->phys |= BT_HCI_LE_EXT_SCAN_PHY_CODED;
-		net_buf_add_mem(buf, phy_coded, sizeof(*phy_coded));
-	}
+	ext_scan_param_add(buf, scan_param, own_addr_type);
 
 	err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_SET_EXT_SCAN_PARAM, net_buf_take_plain(&buf), NULL);
 	if (err) {
@@ -364,25 +380,11 @@ static int start_le_scan_ext(struct bt_le_scan_param *scan_param)
 
 static int start_le_scan_legacy(struct bt_le_scan_param *param)
 {
-	struct bt_hci_cp_le_set_scan_param set_param;
+	uint8_t own_addr_type;
 	struct net_buf *buf;
 	int err;
-	bool active_scan;
 
-	(void)memset(&set_param, 0, sizeof(set_param));
-
-	set_param.scan_type = param->type;
-
-	/* for the rest parameters apply default values according to
-	 *  spec 4.2, vol2, part E, 7.8.10
-	 */
-	set_param.interval = sys_cpu_to_le16(param->interval);
-	set_param.window = sys_cpu_to_le16(param->window);
-
-	set_param.filter_policy = get_scan_filter_policy(param->options);
-
-	active_scan = param->type == BT_HCI_LE_SCAN_ACTIVE;
-	err = bt_id_set_scan_own_addr(active_scan, &set_param.addr_type);
+	err = bt_id_set_scan_own_addr(&own_addr_type);
 	if (err) {
 		return err;
 	}
@@ -392,7 +394,7 @@ static int start_le_scan_legacy(struct bt_le_scan_param *param)
 		return -ENOBUFS;
 	}
 
-	net_buf_add_mem(buf, &set_param, sizeof(set_param));
+	scan_param_add(buf, param, own_addr_type);
 
 	err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_SET_SCAN_PARAM, net_buf_take_plain(&buf), NULL);
 	if (err) {
