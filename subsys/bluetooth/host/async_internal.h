@@ -83,6 +83,9 @@ int bt_async_conn_submit(struct bt_conn *conn, struct bt_async_op *op,
  */
 void bt_async_complete(struct bt_async_op *op, int result);
 
+/* The application has asked for a cancel since the operation was accepted */
+bool bt_async_is_cancelled(const struct bt_async_op *op);
+
 /* Completes the operations for the connection that have started with proc. Called in any thread. */
 void bt_async_conn_complete(struct bt_conn *conn, const struct bt_async_proc *proc, int result);
 
@@ -102,6 +105,15 @@ void bt_async_conn_end_all(struct bt_conn *conn);
  */
 void bt_async_deliver(void);
 
+/* Commands are on their way for the operation that is being started, or are not any more. Until
+ * then it is not finished being started: see bt_async_sync_begin() and bt_async_host_begin().
+ */
+void bt_async_cmds_begin(void);
+void bt_async_cmds_end(void);
+
+/* bt_disable() has torn down the Host, or the controller has stopped responding */
+bool bt_async_is_down(void);
+
 /* What bt_async_proc.object returns */
 #define BT_ASYNC_SCANNER    UINT_TO_POINTER(1U)
 #define BT_ASYNC_INITIATOR  UINT_TO_POINTER(2U)
@@ -114,10 +126,10 @@ void bt_async_deliver(void);
  * before it calls bt_async_sync_end(): they keep their places, and nobody waits. Called in any
  * thread.
  *
- * Returns -EBUSY if an operation that changes the same object is being started. object can be NULL
- * to not be refused. The scanner, the initiator and, without extended advertising, the advertiser
- * have one random address in common: with sets_addr, -EBUSY is also returned if an operation that
- * sets that is being started for another one of them.
+ * Returns -EBUSY if an operation that changes the same object is being started, also when its
+ * commands are on their way. object can be NULL to not be refused. The scanner, the initiator and,
+ * without extended advertising, the advertiser have one random address in common: with sets_addr,
+ * -EBUSY is also returned if an operation that sets that is being started for another one of them.
  */
 int bt_async_sync_begin(const void *object, bool sets_addr);
 
@@ -135,6 +147,12 @@ bool bt_async_host_begin(uint8_t what);
 
 /* Does what was put off, on the Bluetooth workqueue */
 void bt_gap_async_deferred(uint8_t what);
+
+/* The operation whose commands have completed goes on, on the Bluetooth workqueue, unless something
+ * that the controller has sent before the last response still waits to be handled. This is called
+ * again when that has been.
+ */
+void bt_gap_async_go_on(void);
 
 /* Returns the result, for the function to return */
 int bt_async_sync_end(int result);

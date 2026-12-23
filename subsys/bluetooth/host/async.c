@@ -40,6 +40,8 @@ enum {
 #define OP_FLAG_ABORT BIT(0)
 /* Completed, and bt_async_wait() has not returned the result yet */
 #define OP_FLAG_RESULT BIT(1)
+/* bt_async_cancel() was called */
+#define OP_FLAG_CANCELLED BIT(2)
 
 /* bt_dev.async.state */
 enum {
@@ -200,6 +202,11 @@ void bt_async_complete(struct bt_async_op *op, int result)
 	work_submit();
 }
 
+bool bt_async_is_cancelled(const struct bt_async_op *op)
+{
+	return (op->_priv.flags & OP_FLAG_CANCELLED) != 0U;
+}
+
 void bt_async_cancel(struct bt_async_op *op)
 {
 	bool is_in_progress = true;
@@ -210,7 +217,7 @@ void bt_async_cancel(struct bt_async_op *op)
 	if (op->_priv.state == OP_QUEUED) {
 		op_set_done(op, -ECANCELED);
 	} else if (op->_priv.state == OP_ACTIVE) {
-		op->_priv.flags |= OP_FLAG_ABORT;
+		op->_priv.flags |= OP_FLAG_ABORT | OP_FLAG_CANCELLED;
 	} else {
 		/* Not in progress, or it has completed */
 		is_in_progress = false;
@@ -471,7 +478,7 @@ static bool has_common_addr(const void *object)
 static bool is_being_started(const void *object, bool sets_addr)
 {
 	if (object == BT_ASYNC_ANY) {
-		return bt_dev.async.starting != NULL;
+		return bt_dev.async.starting != NULL || bt_dev.async.has_cmds;
 	}
 
 	return (object != NULL && object == bt_dev.async.starting) ||
@@ -507,7 +514,7 @@ static bool sync_enter(const void *object, bool sets_addr, uint8_t what)
 		 * function does that is called in a callback is not put off for that.
 		 */
 		can_go_on = false;
-	} else if (bt_is_work_thread()) {
+	} else if (bt_is_work_thread() && !bt_dev.async.has_cmds) {
 		/* The start function of an operation may be what has called this */
 		can_go_on = true;
 	} else {
@@ -570,7 +577,7 @@ static bool op_can_start(const struct bt_async_op *op)
 	}
 
 	return (op->_priv.conn != NULL) ? !op_is_held(op)
-					: bt_dev.async.sync_cnt == 0U &&
+					: bt_dev.async.sync_cnt == 0U && !bt_dev.async.has_cmds &&
 						  bt_dev.async.deferred == 0U;
 }
 
@@ -613,7 +620,29 @@ static void start_ended(void)
 	bt_dev.async.sets_addr = false;
 }
 
-static bool async_is_down(void)
+void bt_async_cmds_begin(void)
+{
+	k_spinlock_key_t key;
+
+	key = k_spin_lock(&bt_dev.async.lock);
+	bt_dev.async.has_cmds = true;
+	k_spin_unlock(&bt_dev.async.lock, key);
+}
+
+void bt_async_cmds_end(void)
+{
+	k_spinlock_key_t key;
+
+	key = k_spin_lock(&bt_dev.async.lock);
+	bt_dev.async.has_cmds = false;
+	start_ended();
+	k_spin_unlock(&bt_dev.async.lock, key);
+
+	/* For what was put off, and the next operation */
+	work_submit();
+}
+
+bool bt_async_is_down(void)
 {
 	k_spinlock_key_t key;
 	bool is_down;
@@ -636,7 +665,8 @@ static void deferred_run(void)
 
 	key = k_spin_lock(&bt_dev.async.lock);
 
-	if (bt_dev.async.sync_cnt == 0U && bt_dev.async.state != ASYNC_HELD) {
+	if (!bt_dev.async.has_cmds && bt_dev.async.sync_cnt == 0U &&
+	    bt_dev.async.state != ASYNC_HELD) {
 		what = (bt_dev.async.state == ASYNC_OPEN) ? bt_dev.async.deferred : 0U;
 		bt_dev.async.deferred = 0U;
 	}
@@ -665,7 +695,7 @@ static bool op_run_next(void)
 	result = op->_priv.proc->start(op);
 
 	key = k_spin_lock(&bt_dev.async.lock);
-	if (op->_priv.conn == NULL) {
+	if (op->_priv.conn == NULL && !bt_dev.async.has_cmds) {
 		start_ended();
 	}
 	k_spin_unlock(&bt_dev.async.lock, key);
@@ -693,7 +723,7 @@ static void state_set(uint8_t state)
 	}
 
 	has_ops = !sys_slist_is_empty(&bt_dev.async.ops) || bt_dev.async.is_delivering ||
-		  bt_dev.async.deferred != 0U;
+		  bt_dev.async.has_cmds || bt_dev.async.deferred != 0U;
 
 	k_spin_unlock(&bt_dev.async.lock, key);
 
@@ -706,7 +736,10 @@ void bt_async_work_handler(struct k_work *work)
 {
 	ARG_UNUSED(work);
 
-	if (async_is_down()) {
+	/* bt_disable() has dropped what it was waiting for */
+	bt_gap_async_go_on();
+
+	if (bt_async_is_down()) {
 		ops_abort_all();
 	} else {
 		ops_abort(-ECANCELED);

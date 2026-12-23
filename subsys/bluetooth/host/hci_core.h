@@ -646,12 +646,47 @@ struct bt_dev {
 		uint8_t			state;
 		/* A completion callback is being invoked */
 		bool			is_delivering;
-		/* What the Host has put off meanwhile, see bt_async_host_begin() */
+		/* Commands are on their way for an operation that is being started, see
+		 * gap_async.h. No other one starts that is not for a connection.
+		 */
+		bool			has_cmds;
+		/* What the Host has put off for that, see bt_async_host_begin() */
 		uint8_t			deferred;
 		/* Carries them out and hands them back, on the Bluetooth workqueue */
 		struct k_work		work;
 	} async;
 
+	/* The commands of the operation that scans, see gap_async.h. The start function of the
+	 * operation writes this before it sends them, on the Bluetooth workqueue, and the encoders
+	 * and the handlers of the responses go by it.
+	 */
+	struct {
+		struct bt_hci_cmd_op	cmd;
+		/* The operation, or NULL if it has ended. Changed with the host lock held. */
+		struct bt_async_op	*op;
+		int (*next)(struct bt_async_op *op, int err);
+		/* How many packets have been put on bt_dev.rx_queue, how many of them have been
+		 * handled or dropped, and how many there were at the last response, see
+		 * bt_gap_async_go_on(). If the queue is empty, the numbers do not matter.
+		 */
+		atomic_t		rx_queued;
+		atomic_t		rx_handled;
+		uint32_t		rx_before_rsp;
+		/* The commands have completed, and with what */
+		bool			is_done;
+		int			result;
+		/* The commands that are to be sent, BT_GAP_ASYNC_* */
+		uint32_t		steps;
+		/* The one of them whose encoder runs */
+		uint16_t		step;
+		uint8_t			own_addr_type;
+		/* The random address to set */
+		bt_addr_t		addr;
+#if defined(CONFIG_BT_OBSERVER)
+		/* The parameters that the scanner gets */
+		struct bt_le_scan_param	scan_param;
+#endif /* CONFIG_BT_OBSERVER */
+	} gap_async;
 #endif /* CONFIG_BT_ASYNC_API */
 
 #if defined(CONFIG_BT_HCI_VS)

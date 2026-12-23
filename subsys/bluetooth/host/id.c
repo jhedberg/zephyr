@@ -36,6 +36,7 @@
 #include "common/bt_str.h"
 #include "common/rpa.h"
 #include "conn_internal.h"
+#include "gap_async.h"
 #include "hci_core.h"
 #include "id.h"
 #include "keys.h"
@@ -2035,6 +2036,34 @@ int bt_setup_random_id_addr(void)
 
 	return bt_id_create(NULL, NULL);
 }
+
+#if defined(CONFIG_BT_ASYNC_API)
+/* The random address in the commands of an operation, see gap_async.h. In place of
+ * set_random_address() and what calls that.
+ */
+int bt_id_async_addr_encode(struct net_buf *buf, struct bt_hci_cmd_op *op)
+{
+	ARG_UNUSED(op);
+
+	if (bt_addr_eq(&bt_dev.gap_async.addr, &bt_dev.random_addr)) {
+		return BT_HCI_CMD_SKIP;
+	}
+
+	LOG_DBG("%s", bt_addr_str(&bt_dev.gap_async.addr));
+	(void)net_buf_add_mem(buf, &bt_dev.gap_async.addr, sizeof(bt_dev.gap_async.addr));
+
+	return 0;
+}
+
+int bt_id_async_addr_rsp(struct bt_hci_cmd_op *op, struct net_buf *rp)
+{
+	ARGS_UNUSED(op, rp);
+
+	bt_addr_copy(&bt_dev.random_addr, &bt_dev.gap_async.addr);
+
+	return 0;
+}
+#endif /* CONFIG_BT_ASYNC_API */
 
 /* The scanner and the initiator share the random address with a legacy
  * advertiser, which can hold an NRPA there.

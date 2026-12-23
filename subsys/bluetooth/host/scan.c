@@ -39,6 +39,7 @@
 #include "common/bt_str.h"
 #include "conn_internal.h"
 #include "direction_internal.h"
+#include "gap_async.h"
 #include "hci_core.h"
 #include "id.h"
 #include "scan.h"

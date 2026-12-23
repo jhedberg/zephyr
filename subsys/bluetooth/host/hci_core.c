@@ -57,6 +57,7 @@
 #include "conn_internal.h"
 #include "crypto.h"
 #include "ecc.h"
+#include "gap_async.h"
 #include "gatt_internal.h"
 #include "hci_cmd_op.h"
 #include "hci_core.h"
@@ -722,6 +723,10 @@ static void cmd_op_complete(struct bt_hci_cmd_op *op, int result)
 
 	if (op->kind == CMD_OP_KIND_CB && op->desc->done != NULL) {
 		__maybe_unused int err;
+
+		if (IS_ENABLED(CONFIG_BT_ASYNC_API)) {
+			bt_gap_async_rsp(op);
+		}
 
 		op->err = (result < 0) ? (uint8_t)-result : 0U;
 		op->state = CMD_OP_DONE;
@@ -7171,12 +7176,28 @@ static void rx_queue_put(struct net_buf *buf)
 		return;
 	}
 
+	if (IS_ENABLED(CONFIG_BT_ASYNC_API)) {
+		bt_gap_async_rx_queued();
+	}
+
 	net_buf_slist_put(&bt_dev.rx_queue, net_buf_take(&buf));
 
 	const int err = bt_work_submit(&rx_work);
 
 	if (err < 0) {
 		LOG_ERR("Could not submit rx_work: %d", err);
+	}
+}
+
+static void rx_queue_purge(void)
+{
+	struct net_buf *buf;
+
+	while ((buf = net_buf_slist_get(&bt_dev.rx_queue)) != NULL) {
+		net_buf_unref(buf);
+		if (IS_ENABLED(CONFIG_BT_ASYNC_API)) {
+			bt_gap_async_rx_handled();
+		}
 	}
 }
 
@@ -7335,6 +7356,10 @@ static void rx_work_handler(struct k_work *work)
 		 * bt_disable() purges whatever remains on the queue.
 		 */
 		net_buf_unref(buf);
+		if (IS_ENABLED(CONFIG_BT_ASYNC_API)) {
+			bt_gap_async_rx_handled();
+		}
+
 		return;
 	}
 
@@ -7360,6 +7385,11 @@ static void rx_work_handler(struct k_work *work)
 		LOG_ERR("Unknown buf type %u", type);
 		net_buf_unref(buf);
 		break;
+	}
+
+	if (IS_ENABLED(CONFIG_BT_ASYNC_API)) {
+		bt_gap_async_rx_handled();
+		bt_gap_async_go_on();
 	}
 
 	/* Schedule the work handler to be executed again if there are
@@ -7562,7 +7592,7 @@ int bt_disable(void)
 	 * them. The workqueue itself is kept running, since delayable host
 	 * work may remain scheduled across an enable/disable cycle.
 	 */
-	net_buf_slist_purge(&bt_dev.rx_queue);
+	rx_queue_purge();
 
 	if (bt_is_work_thread()) {
 		(void)k_work_cancel(&rx_work);
