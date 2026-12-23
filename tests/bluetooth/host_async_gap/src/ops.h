@@ -40,7 +40,7 @@ void test_op_done(struct bt_async_op *op, int result);
 /* Wait for the completion callback and get the result */
 int test_op_wait(struct test_op *op);
 
-/* The address of the peer that reports */
+/* The address of the peer that ctlr_initiator_end() connects to, and of one that reports */
 extern const bt_addr_le_t test_peer;
 
 /* What the application has been told since the last check, with a space between two:
@@ -79,11 +79,13 @@ extern void (*on_disconnected)(struct bt_conn *conn);
 void ops_before(void *fixture);
 void ops_after(void *fixture);
 
-/* The commands that start the scanner and stop it. Without privacy, it gets a new address whenever
- * it is started. An RPA stays for as long as it is valid.
+/* The commands that start the scanner, stop it, and create a connection. Without privacy, the
+ * scanner gets a new address whenever it is started. An RPA stays for as long as it is valid.
  */
 #define SCAN_START       "R SP S1"
 #define SCAN_START_AGAIN COND_CODE_1(CONFIG_BT_PRIVACY, ("SP S1"), ("R SP S1"))
 #define SCAN_STOP        "S0"
+#define CREATE           COND_CODE_1(CONFIG_BT_PRIVACY, ("R I"), ("I"))
+#define CREATE_AGAIN     "I"
 
 #endif /* TESTS_BLUETOOTH_HOST_ASYNC_GAP_SRC_OPS_H_ */

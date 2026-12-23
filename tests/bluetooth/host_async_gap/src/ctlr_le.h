@@ -11,6 +11,8 @@
 
 #include <zephyr/bluetooth/addr.h>
 
+#include "ctlr.h"
+
 /* What the Controller of ctlr.h does with the commands for scanning, advertising and connecting: it
  * keeps the state that they are about, refuses what the Core Specification has it refuse in that
  * state, and writes down what it gets.
@@ -20,6 +22,7 @@
 
 struct ctlr_state {
 	bool scanning;
+	bool initiating;
 	/* The random address, for all but the advertising sets */
 	bt_addr_t random_addr;
 	/* Legacy advertising, or one per set */
@@ -48,13 +51,14 @@ void ctlr_le_reset(void);
  *  S0 S1     scan disable, enable         SP  scan parameters
  *  A0 A1     advertising disable, enable  AP AD AS  its parameters, data and scan response data
  *  R         random address               L+  peer added to the resolving list
+ *  I IC      create connection, cancel    D   disconnect
  *
  * The commands of an advertising set have its handle behind them: A1:0.
  */
 const char *ctlr_log(void);
 
 /* The parameters of the last command with this name but for the handle, or NULL if there was none.
- * Kept for S1 and SP.
+ * Kept for S1, SP and I.
  */
 const void *ctlr_param(const char *name);
 
@@ -78,5 +82,12 @@ void ctlr_report_legacy(const bt_addr_le_t *addr);
 
 /* The time for scanning has passed */
 void ctlr_scan_timeout(void);
+
+/* The creation of a connection has ended, with the peer at index 0 of ctlr.h if that is a success
+ */
+void ctlr_initiator_end(uint8_t status);
+
+/* That connection is down */
+void ctlr_disconnect(void);
 
 #endif /* TESTS_BLUETOOTH_HOST_ASYNC_GAP_SRC_CTLR_LE_H_ */

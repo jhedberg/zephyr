@@ -130,6 +130,8 @@ void common_before(void *fixture)
 	ARG_UNUSED(fixture);
 
 	ctlr_reset();
+	/* See ctlr_disconnect() */
+	ctlr_hold_disconn(true);
 	ctlr_le_reset();
 	zassert_ok(bt_enable(NULL), "Bluetooth init failed");
 	settle();

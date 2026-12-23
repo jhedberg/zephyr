@@ -25,6 +25,8 @@
 
 #define TIMEOUT_S 2U
 
+static struct bt_conn *conn;
+
 static void before(void *fixture)
 {
 	struct bt_le_oob oob;
@@ -39,6 +41,11 @@ static void before(void *fixture)
 static void after(void *fixture)
 {
 	(void)bt_le_set_rpa_timeout(CONFIG_BT_RPA_TIMEOUT);
+	if (conn != NULL) {
+		bt_conn_unref(conn);
+		conn = NULL;
+	}
+
 	ops_after(fixture);
 }
 
@@ -46,6 +53,18 @@ ZTEST_SUITE(gap_async_rpa, NULL, NULL, before, after, NULL);
 
 TEST_OP_DEFINE(op, "op");
 TEST_OP_DEFINE(stop_op, "stop");
+TEST_OP_DEFINE(second_op, "second");
+
+/* An attempt to connect that lasts for several addresses */
+static int connect(void)
+{
+	struct bt_conn_le_create_param param = *BT_CONN_LE_CREATE_CONN;
+
+	param.timeout = 10U * TIMEOUT_S * 100U;
+
+	return bt_conn_le_connect_async(BT_DEV_DEFAULT, &test_peer, &param,
+					BT_LE_CONN_PARAM_DEFAULT, &conn, &op.op);
+}
 
 static void rotate(void)
 {
@@ -108,11 +127,103 @@ static ZTEST(gap_async_rpa, test_start_without_new_address)
 	}
 }
 
+/* Before the controller has responded to the command that creates the connection: the creation goes
+ * on with the address that it has
+ */
+static ZTEST(gap_async_rpa, test_connect_with_response_held)
+{
+	ctlr_hold("I");
+	zassert_ok(connect());
+	ctlr_held_wait();
+	rotate();
+	ctlr_release();
+	EXPECT_EVENTS("");
+	ctlr_initiator_end(BT_HCI_ERR_SUCCESS);
+	EXPECT_EVENTS("op=0 C=0");
+}
+
 static int oob_get(void)
 {
 	struct bt_le_oob oob;
 
 	return bt_le_oob_get_local(BT_ID_DEFAULT, &oob);
+}
+
+/* While the controller looks for the peer: the creation is paused and goes on with the new address,
+ * which the application is not told
+ */
+static ZTEST(gap_async_rpa, test_connect)
+{
+	bt_addr_t addr;
+
+	zassert_ok(connect());
+	settle();
+	bt_addr_copy(&addr, &ctlr.random_addr);
+	(void)ctlr_log();
+
+	rotate();
+	EXPECT_CMDS("IC R");
+	/* Nothing waits for the controller on the Bluetooth workqueue for that */
+	ctlr_hold("I");
+	ctlr_initiator_end(BT_HCI_ERR_UNKNOWN_CONN_ID);
+	ctlr_held_wait();
+	zexpect_equal(call_on_workq(oob_get), -EBUSY);
+	ctlr_release();
+	EXPECT_EVENTS("");
+	EXPECT_CMDS("I");
+	zexpect_false(bt_addr_eq(&addr, &ctlr.random_addr));
+
+	ctlr_initiator_end(BT_HCI_ERR_SUCCESS);
+	EXPECT_EVENTS("op=0 C=0");
+}
+
+/* The address changes as soon as the commands of an attempt are through, and the next attempt is
+ * submitted behind it. The controller has given the first one up by then, but that goes on.
+ */
+static ZTEST(gap_async_rpa, test_second_behind_rotation)
+{
+	const bt_addr_le_t addr = {
+		.type = BT_ADDR_LE_RANDOM,
+		.a.val = {0x11U, 0x02U, 0x03U, 0x04U, 0x05U, 0xc6U},
+	};
+	struct bt_conn *second_conn = NULL;
+
+	ctlr_hold("I");
+	zassert_ok(connect());
+	ctlr_held_wait();
+	rotate();
+	zassert_ok(bt_conn_le_connect_async(BT_DEV_DEFAULT, &addr, BT_CONN_LE_CREATE_CONN,
+					    BT_LE_CONN_PARAM_DEFAULT, &second_conn,
+					    &second_op.op));
+	ctlr_release();
+	EXPECT_EVENTS("second=-EALREADY");
+	zexpect_false(ctlr.initiating);
+
+	ctlr_initiator_end(BT_HCI_ERR_UNKNOWN_CONN_ID);
+	settle();
+	zexpect_true(ctlr.initiating);
+	ctlr_initiator_end(BT_HCI_ERR_SUCCESS);
+	EXPECT_EVENTS("op=0 C=0");
+}
+
+/* The creation is given up while it is paused */
+static ZTEST(gap_async_rpa, test_cancel_while_paused)
+{
+	zassert_ok(connect());
+	settle();
+	(void)ctlr_log();
+	rotate();
+	EXPECT_CMDS("IC R");
+
+	/* The Host does not know that there is nothing to cancel any more, and is refused */
+	bt_async_cancel(&op.op);
+	EXPECT_EVENTS("");
+	EXPECT_CMDS("IC");
+	ctlr.disallowed = 0U;
+	ctlr_initiator_end(BT_HCI_ERR_UNKNOWN_CONN_ID);
+	EXPECT_EVENTS("op=-ECANCELED");
+	EXPECT_CMDS("");
+	zexpect_false(ctlr.initiating);
 }
 
 /* A thread asks for a new address while commands are on their way for an operation, and a callback
@@ -131,3 +242,52 @@ static ZTEST(gap_async_rpa, test_rotation_asked_for_twice)
 	EXPECT_EVENTS("op=0");
 	zexpect_ok(call_on_workq(oob_get));
 }
+
+#if defined(CONFIG_BT_EXT_ADV)
+/* What the callback for the end of an address does */
+static void (*on_expired)(struct bt_le_ext_adv *adv);
+
+static bool expired(struct bt_le_ext_adv *adv)
+{
+	if (on_expired != NULL) {
+		on_expired(adv);
+	}
+
+	return true;
+}
+
+static void do_connect(struct bt_le_ext_adv *adv)
+{
+	ARG_UNUSED(adv);
+
+	/* Creating the connection ends that address as well */
+	on_expired = NULL;
+	zexpect_ok(connect());
+}
+
+static void set_start(void (*fn)(struct bt_le_ext_adv *adv))
+{
+	static const struct bt_le_ext_adv_cb cb = {
+		.rpa_expired = expired,
+	};
+	struct bt_le_ext_adv *adv = NULL;
+
+	on_expired = fn;
+	zassert_ok(bt_le_ext_adv_create(BT_LE_EXT_ADV_NCONN, &cb, &adv));
+	zassert_ok(bt_le_ext_adv_start(adv, NULL));
+	settle();
+	(void)ctlr_log();
+}
+
+/* That needs a new address as well, unless it comes after the rotation */
+static ZTEST(gap_async_rpa, test_connect_in_rpa_expired)
+{
+	set_start(do_connect);
+	rotate();
+	EXPECT_EVENTS("");
+	zassert_true(ctlr.initiating);
+	ctlr_initiator_end(BT_HCI_ERR_SUCCESS);
+	EXPECT_EVENTS("op=0 C=0");
+}
+
+#endif /* CONFIG_BT_EXT_ADV */

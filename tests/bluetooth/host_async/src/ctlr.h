@@ -72,8 +72,8 @@ void *ctlr_evt_create(struct net_buf **buf, uint8_t evt, uint8_t len);
 void *ctlr_meta_create(struct net_buf **buf, uint8_t subevent, uint8_t len);
 void ctlr_evt_send(struct net_buf *evt);
 
-/* An LE Connection Complete event of a connection in the peripheral role */
-void ctlr_le_conn_complete(uint16_t handle, const bt_addr_le_t *peer);
+/* An LE Connection Complete event */
+void ctlr_le_conn_complete(uint16_t handle, uint8_t role, uint8_t status, const bt_addr_le_t *peer);
 
 /* A Disconnection Complete event. The Controller sends one itself after it has responded to HCI
  * Disconnect with success, unless ctlr_hold_disconn() was called.

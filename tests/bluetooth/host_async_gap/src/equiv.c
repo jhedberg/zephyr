@@ -6,6 +6,7 @@
 /* Each function that has an asynchronous form, on every path that the controller, the driver or the
  * state of the Host can lead it: the operation completes with what the synchronous function
  * returns, with the same commands and parameters sent by then, and leaves the same behind.
+ * Connecting is compared up to the connection.
  */
 
 #include <errno.h>
@@ -27,6 +28,20 @@
 
 #include "common.h"
 #include "ctlr_le.h"
+
+/* That of ctlr_initiator_end() */
+static const bt_addr_le_t peer = {
+	.type = BT_ADDR_LE_RANDOM,
+	.a.val = {0x01U, 0x02U, 0x03U, 0x04U, 0x05U, 0xc6U},
+};
+
+static const bt_addr_le_t other_peer = {
+	.type = BT_ADDR_LE_RANDOM,
+	.a.val = {0x11U, 0x02U, 0x03U, 0x04U, 0x05U, 0xc6U},
+};
+
+static struct bt_conn *conn;
+static struct bt_conn *other_conn;
 
 static const struct bt_data ad[] = {
 	BT_DATA_BYTES(BT_DATA_FLAGS, BT_LE_AD_GENERAL | BT_LE_AD_NO_BREDR),
@@ -53,6 +68,19 @@ CALL(scan_passive, bt_le_scan_start(BT_LE_SCAN_PASSIVE, NULL),
 CALL(scan_active, bt_le_scan_start(BT_LE_SCAN_ACTIVE, NULL),
 	bt_le_scan_start_async(BT_DEV_DEFAULT, BT_LE_SCAN_ACTIVE, op))
 CALL(scan_stop, bt_le_scan_stop(), bt_le_scan_stop_async(BT_DEV_DEFAULT, op))
+CALL(create,
+	bt_conn_le_create(&peer, BT_CONN_LE_CREATE_CONN, BT_LE_CONN_PARAM_DEFAULT, &conn),
+	bt_conn_le_connect_async(BT_DEV_DEFAULT, &peer, BT_CONN_LE_CREATE_CONN,
+		BT_LE_CONN_PARAM_DEFAULT, &conn, op))
+CALL(create_invalid,
+	bt_conn_le_create(&peer, BT_CONN_LE_CREATE_CONN, BT_LE_CONN_PARAM(1, 1, 0, 1), &conn),
+	bt_conn_le_connect_async(BT_DEV_DEFAULT, &peer, BT_CONN_LE_CREATE_CONN,
+		BT_LE_CONN_PARAM(1, 1, 0, 1), &conn, op))
+
+static void adv_conn(int *ret)
+{
+	*ret = bt_le_adv_start(BT_LE_ADV_CONN_FAST_1, ad, 1U, ad, 1U);
+}
 
 static void adv_nconn(int *ret)
 {
@@ -65,6 +93,33 @@ static void adv_identity(int *ret)
 					       BT_GAP_ADV_FAST_INT_MIN_2,
 					       BT_GAP_ADV_FAST_INT_MAX_2, NULL),
 			       ad, 1U, NULL, 0U);
+}
+
+static void create_other(int *ret)
+{
+	*ret = bt_conn_le_create(&other_peer, BT_CONN_LE_CREATE_CONN, BT_LE_CONN_PARAM_DEFAULT,
+				 &other_conn);
+}
+
+/* There is a connection to the peer, which the application does not refer to any more */
+static void connect(int *ret)
+{
+	*ret = bt_conn_le_create(&peer, BT_CONN_LE_CREATE_CONN, BT_LE_CONN_PARAM_DEFAULT,
+				 &other_conn);
+	if (*ret == 0) {
+		settle();
+		ctlr_initiator_end(BT_HCI_ERR_SUCCESS);
+		settle();
+	}
+}
+
+/* Every object of a connection is in use: that of this connection and that of an advertiser */
+static void connect_and_advertise(int *ret)
+{
+	connect(ret);
+	if (*ret == 0) {
+		adv_conn(ret);
+	}
 }
 
 struct equiv_case {
@@ -114,6 +169,7 @@ static const struct equiv_case cases[] = {
 	CASE(NULL, scan_passive),
 	CASE(NULL, scan_active),
 	CASE(scan_active, scan_passive),
+	CASE(create, scan_passive),
 	CASE(adv_nconn, scan_active),
 	CASE(adv_identity, scan_active),
 	CASES_CMD(NULL, scan_passive, "R"),
@@ -122,6 +178,20 @@ static const struct equiv_case cases[] = {
 	CASE(NULL, scan_stop),
 	CASE(scan_passive, scan_stop),
 	CASES_CMD(scan_passive, scan_stop, "S0"),
+
+	CASE(NULL, create),
+	CASE(NULL, create_invalid),
+	CASE(connect, create),
+	CASE(connect_and_advertise, create),
+	CASE(create_other, create),
+	CASE(scan_active, create),
+#if !defined(CONFIG_BT_PRIVACY) || defined(CONFIG_BT_EXT_ADV)
+	/* Else, the controller does not allow the new address, and the synchronous function goes on
+	 * nevertheless
+	 */
+	CASE(adv_identity, create),
+#endif /* !CONFIG_BT_PRIVACY || CONFIG_BT_EXT_ADV */
+	CASES_CMD(NULL, create, "I"),
 };
 
 struct outcome {
@@ -130,11 +200,19 @@ struct outcome {
 	 */
 	char cmds[64];
 	char later[64];
-	/* What the controller does */
+	/* What the controller does, and whether the application has got an object */
 	char state[64];
 	/* The parameters and the data that it has got, without the addresses */
 	uint32_t hash;
 };
+
+static void conn_put(struct bt_conn **c)
+{
+	if (*c != NULL) {
+		bt_conn_unref(*c);
+		*c = NULL;
+	}
+}
 
 static void hash_add(uint32_t *hash, const void *data, size_t len)
 {
@@ -147,7 +225,7 @@ static void hash_add(uint32_t *hash, const void *data, size_t len)
 
 static uint32_t ctlr_hash(void)
 {
-	static const char *const names[] = {"SP", "S1"};
+	static const char *const names[] = {"SP", "S1", "I"};
 	uint32_t hash = 0U;
 
 	ARRAY_FOR_EACH(names, i) {
@@ -159,6 +237,16 @@ static uint32_t ctlr_hash(void)
 	return hash;
 }
 
+/* The connection comes up as soon as the controller looks for the peer */
+static void peer_found(struct outcome *out, bool is_connecting)
+{
+	settle();
+	(void)snprintf(out->cmds, sizeof(out->cmds), "%s", ctlr_log());
+	if (is_connecting) {
+		ctlr_initiator_end(BT_HCI_ERR_SUCCESS);
+	}
+}
+
 static void run(const struct equiv_case *c, bool is_async, struct outcome *out)
 {
 	*out = (struct outcome){0};
@@ -166,6 +254,8 @@ static void run(const struct equiv_case *c, bool is_async, struct outcome *out)
 	ctlr_le_reset();
 	(void)bt_disable();
 	settle();
+	conn_put(&conn);
+	conn_put(&other_conn);
 	zassert_ok(bt_enable(NULL), "%s", c->name);
 	settle();
 
@@ -190,17 +280,35 @@ static void run(const struct equiv_case *c, bool is_async, struct outcome *out)
 
 		c->async(&op, &out->err);
 		if (out->err == 0) {
-			(void)bt_async_wait(&op, K_FOREVER, &out->err);
+			bool is_done = false;
+
+			if (c->sync == create) {
+				settle();
+				is_done = bt_async_wait(&op, K_NO_WAIT, &out->err) == 0;
+				peer_found(out, !is_done);
+			}
+
+			if (!is_done) {
+				(void)bt_async_wait(&op, K_FOREVER, &out->err);
+			}
 		}
 	} else {
 		c->sync(&out->err);
 	}
 
-	(void)snprintf(out->cmds, sizeof(out->cmds), "%s", ctlr_log());
+	if (c->sync == create) {
+		if (!is_async) {
+			peer_found(out, out->err == 0);
+		}
+	} else {
+		(void)snprintf(out->cmds, sizeof(out->cmds), "%s", ctlr_log());
+	}
+
 	settle();
 	(void)snprintf(out->later, sizeof(out->later), "%s", ctlr_log());
-	(void)snprintf(out->state, sizeof(out->state), "s%d a%d%d%d", ctlr.scanning,
-		       ctlr.adv[0].enabled, ctlr.adv[1].enabled, ctlr.adv[2].enabled);
+	(void)snprintf(out->state, sizeof(out->state), "s%d i%d a%d%d%d c%d", ctlr.scanning,
+		       ctlr.initiating, ctlr.adv[0].enabled, ctlr.adv[1].enabled,
+		       ctlr.adv[2].enabled, conn != NULL);
 	out->hash = ctlr_hash();
 
 	zexpect_true(c->refuse == NULL || ctlr_has_refused(), "%s: not sent", c->name);
@@ -215,6 +323,8 @@ static void after(void *fixture)
 {
 	common_after(fixture);
 	settle();
+	conn_put(&conn);
+	conn_put(&other_conn);
 }
 
 ZTEST_SUITE(gap_async_equiv, NULL, NULL, before, after, NULL);
@@ -229,6 +339,11 @@ static void compare_all(bool is_public)
 		ctlr_has_public_addr = is_public;
 		run(c, false, &sync);
 		run(c, true, &async);
+
+		if (c->sync == create && async.err == -EISCONN) {
+			/* bt_conn_le_create() does not tell this from a mistake */
+			async.err = -EINVAL;
+		}
 
 		zexpect_equal(async.err, sync.err, "%s: %d, synchronous %d", c->name, async.err,
 			      sync.err);

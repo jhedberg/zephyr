@@ -186,6 +186,12 @@ static int cmd_model(uint16_t opcode, const struct net_buf *cmd)
 	err = ctlr_on_cmd(opcode, cmd->data, (uint8_t)cmd->len, &rsp);
 	rsp.rp[0] = rsp.status;
 
+	if (err == 0 && (opcode == BT_HCI_OP_DISCONNECT || opcode == BT_HCI_OP_LE_CREATE_CONN ||
+			 opcode == BT_HCI_OP_LE_EXT_CREATE_CONN)) {
+		net_buf_unref(evt);
+		evt = cmd_status(opcode, rsp.status);
+	}
+
 	if (err != 0) {
 		net_buf_unref(evt);
 	} else if (rsp.is_held) {
@@ -367,15 +373,15 @@ static void rx_thread(void *p1, void *p2, void *p3)
 K_THREAD_DEFINE(ctlr_rx, RX_STACK_SIZE, rx_thread, NULL, NULL, NULL,
 		K_PRIO_COOP(CONFIG_BT_DRIVER_RX_HIGH_PRIO), 0, 0);
 
-void ctlr_le_conn_complete(uint16_t handle, const bt_addr_le_t *peer)
+void ctlr_le_conn_complete(uint16_t handle, uint8_t role, uint8_t status, const bt_addr_le_t *peer)
 {
 	struct bt_hci_evt_le_conn_complete *ev;
 	struct net_buf *evt;
 
 	ev = ctlr_meta_create(&evt, BT_HCI_EVT_LE_CONN_COMPLETE, sizeof(*ev));
-	ev->status = BT_HCI_ERR_SUCCESS;
+	ev->status = status;
 	ev->handle = sys_cpu_to_le16(handle);
-	ev->role = BT_HCI_ROLE_PERIPHERAL;
+	ev->role = role;
 	bt_addr_le_copy(&ev->peer_addr, peer);
 	ev->interval = sys_cpu_to_le16(BT_GAP_INIT_CONN_INT_MIN);
 	ev->supv_timeout = sys_cpu_to_le16(BT_GAP_MS_TO_CONN_TIMEOUT(SUPV_TIMEOUT_MS));

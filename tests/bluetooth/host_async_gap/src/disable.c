@@ -12,6 +12,7 @@
 
 #include <zephyr/bluetooth/async.h>
 #include <zephyr/bluetooth/bluetooth.h>
+#include <zephyr/bluetooth/conn.h>
 #include <zephyr/bluetooth/gap.h>
 #include <zephyr/kernel.h>
 #include <zephyr/sys/util.h>
@@ -21,7 +22,19 @@
 
 #include "ops.h"
 
-ZTEST_SUITE(gap_async_disable, NULL, NULL, ops_before, ops_after, NULL);
+static struct bt_conn *conn;
+
+static void after(void *fixture)
+{
+	if (conn != NULL) {
+		bt_conn_unref(conn);
+		conn = NULL;
+	}
+
+	ops_after(fixture);
+}
+
+ZTEST_SUITE(gap_async_disable, NULL, NULL, ops_before, after, NULL);
 
 TEST_OP_DEFINE(op, "op");
 TEST_OP_DEFINE(queued_op, "queued");
@@ -35,6 +48,24 @@ static int scan_start(void)
 static int scan_stop(void)
 {
 	return bt_le_scan_stop_async(BT_DEV_DEFAULT, &op.op);
+}
+
+static int connect(void)
+{
+	return bt_conn_le_connect_async(BT_DEV_DEFAULT, &test_peer, BT_CONN_LE_CREATE_CONN,
+					BT_LE_CONN_PARAM_DEFAULT, &conn, &op.op);
+}
+
+static int connect_and_cancel(void)
+{
+	int err = connect();
+
+	if (err == 0) {
+		settle();
+		bt_async_cancel(&op.op);
+	}
+
+	return err;
 }
 
 static int scan_first(void)
@@ -52,7 +83,27 @@ static const struct {
 	{"SP", NULL, scan_start},
 	{"S1", NULL, scan_start},
 	{"S0", scan_first, scan_stop},
+#if defined(CONFIG_BT_PRIVACY)
+	{"R", NULL, connect},
+#endif /* CONFIG_BT_PRIVACY */
+	{"I", NULL, connect},
+	{"IC", NULL, connect_and_cancel},
 };
+
+/* What the operation of the stage completes with when the controller does what it is asked for */
+static int stage_result(size_t i)
+{
+	settle();
+	if (stages[i].submit == connect) {
+		ctlr_initiator_end(BT_HCI_ERR_SUCCESS);
+	} else if (stages[i].submit == connect_and_cancel) {
+		ctlr_initiator_end(BT_HCI_ERR_UNKNOWN_CONN_ID);
+	} else {
+		/* It completes with its commands */
+	}
+
+	return test_op_wait(&op);
+}
 
 /* Bring an operation to the stage: the controller has the command and holds its response back.
  * Another operation is submitted behind it.
@@ -75,6 +126,14 @@ static void stage_enter(size_t i)
 	zassert_ok(bt_le_scan_stop_async(BT_DEV_DEFAULT, &queued_op.op));
 	(void)events_get();
 	k_sem_reset(&op.done);
+}
+
+static void conn_put(void)
+{
+	if (conn != NULL) {
+		bt_conn_unref(conn);
+		conn = NULL;
+	}
 }
 
 static int disable(void)
@@ -103,7 +162,9 @@ static ZTEST(gap_async_disable, test_every_stage)
 		zexpect_true(result == 0 || result == -EHOSTDOWN, "Stage %zu: %d", i, result);
 		zexpect_equal(queued_op.result, -EHOSTDOWN, "Stage %zu", i);
 		zexpect_true(sys_slist_is_empty(&bt_dev.async.ops), "Stage %zu", i);
+		zexpect_true(result == 0 || conn == NULL, "Stage %zu", i);
 
+		conn_put();
 		zexpect_equal(stages[i].submit(), -EHOSTDOWN, "Stage %zu", i);
 
 		/* Nothing is left of it: the same works after the next enable */
@@ -115,7 +176,10 @@ static ZTEST(gap_async_disable, test_every_stage)
 
 		k_sem_reset(&op.done);
 		zassert_ok(stages[i].submit(), "Stage %zu", i);
-		zexpect_ok(test_op_wait(&op), "Stage %zu", i);
+		zexpect_equal(stage_result(i),
+			      (stages[i].submit == connect_and_cancel) ? -ECANCELED : 0,
+			      "Stage %zu", i);
+		conn_put();
 	}
 }
 
@@ -133,6 +197,7 @@ static ZTEST(gap_async_disable, test_every_stage_silent)
 		zexpect_ok(k_sem_take(&queued_op.done, K_NO_WAIT), "Stage %zu", i);
 		zexpect_equal(op.result, -EHOSTDOWN, "Stage %zu: %d", i, op.result);
 		zexpect_equal(queued_op.result, -EHOSTDOWN, "Stage %zu", i);
+		conn_put();
 		zexpect_equal(stages[i].submit(), -EHOSTDOWN, "Stage %zu", i);
 
 		ctlr_release();
@@ -140,10 +205,16 @@ static ZTEST(gap_async_disable, test_every_stage_silent)
 	}
 }
 
-/* The driver does not send the command */
+/* The driver does not send the command. The one that ends an attempt is sent again, see
+ * gap_async_connect.
+ */
 static ZTEST(gap_async_disable, test_every_stage_send_fails)
 {
 	ARRAY_FOR_EACH(stages, i) {
+		if (stages[i].submit == connect_and_cancel) {
+			continue;
+		}
+
 		zassert_ok(bt_disable());
 		zassert_ok(bt_enable(NULL));
 		settle();
@@ -156,6 +227,7 @@ static ZTEST(gap_async_disable, test_every_stage_send_fails)
 		ctlr_send_fail(stages[i].cmd);
 		zassert_ok(stages[i].submit());
 		zexpect_equal(test_op_wait(&op), -EIO, "Stage %zu: %d", i, op.result);
+		conn_put();
 	}
 }
 
@@ -189,4 +261,25 @@ static ZTEST(gap_async_disable, test_from_callback)
 
 		zexpect_true(strncmp(events, "op=0 disabled queued=", 21U) == 0, "%s", events);
 	}
+}
+
+/* An attempt to connect ends with that, and does not count as given up by somebody */
+static ZTEST(gap_async_disable, test_from_callback_during_attempt)
+{
+	struct bt_conn *conn = NULL;
+
+	k_sem_reset(&queued_op.done);
+	zassert_ok(bt_conn_le_connect_async(BT_DEV_DEFAULT, &test_peer, BT_CONN_LE_CREATE_CONN,
+					    BT_LE_CONN_PARAM_DEFAULT, &conn, &queued_op.op));
+	settle();
+	zassert_true(ctlr.initiating);
+
+	disabled_result = -EINPROGRESS;
+	op.then = disable_then;
+	zassert_ok(bt_le_scan_stop_async(BT_DEV_DEFAULT, &op.op));
+	settle();
+	op.then = NULL;
+	zexpect_ok(disabled_result);
+	zexpect_equal(test_op_wait(&queued_op), -EHOSTDOWN);
+	zexpect_is_null(conn);
 }

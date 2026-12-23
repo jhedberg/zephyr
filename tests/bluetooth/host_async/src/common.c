@@ -105,7 +105,7 @@ void test_link_up(unsigned int idx)
 
 	/* The advertiser is where a connection in the peripheral role gets its object from */
 	zassert_ok(bt_le_adv_start(BT_LE_ADV_CONN_FAST_1, NULL, 0U, NULL, 0U));
-	ctlr_le_conn_complete(CTLR_HANDLE(idx), &addr);
+	ctlr_le_conn_complete(CTLR_HANDLE(idx), BT_HCI_ROLE_PERIPHERAL, BT_HCI_ERR_SUCCESS, &addr);
 	test_settle();
 	zassert_equal(test_conn_events.connected, count + 1U, "No connection");
 }

@@ -21,6 +21,7 @@
 
 #include "ctlr.h"
 #include "ctlr_le.h"
+#include "ops.h"
 
 /* Enough for the bonds of a test. Without a resolving list, the Host resolves the addresses. */
 #define RL_SIZE 3U
@@ -51,6 +52,7 @@ static struct {
 } params[] = {
 	{.name = "S1"},
 	{.name = "SP"},
+	{.name = "I"},
 };
 
 static void param_record(const char *name, const uint8_t *val, uint8_t len)
@@ -179,6 +181,16 @@ static void cmd_name(uint16_t opcode, const uint8_t *param, char name[NAME_SIZE]
 	case BT_HCI_OP_LE_ADD_DEV_TO_RL:
 		base = "L+";
 		break;
+	case BT_HCI_OP_LE_CREATE_CONN:
+	case BT_HCI_OP_LE_EXT_CREATE_CONN:
+		base = "I";
+		break;
+	case BT_HCI_OP_LE_CREATE_CONN_CANCEL:
+		base = "IC";
+		break;
+	case BT_HCI_OP_DISCONNECT:
+		base = "D";
+		break;
 	default:
 		base = "";
 		break;
@@ -267,6 +279,46 @@ static uint8_t set_apply(uint16_t opcode, const uint8_t *param)
 	}
 }
 
+static uint8_t init_apply(uint16_t opcode, const uint8_t *param)
+{
+	const bt_addr_le_t *peer;
+	uint8_t own_type;
+
+	if (opcode == BT_HCI_OP_LE_CREATE_CONN_CANCEL) {
+		if (!ctlr.initiating) {
+			return BT_HCI_ERR_CMD_DISALLOWED;
+		}
+
+		/* The event follows, see ctlr_initiator_end() */
+		ctlr.initiating = false;
+		return BT_HCI_ERR_SUCCESS;
+	}
+
+	if (opcode == BT_HCI_OP_LE_CREATE_CONN) {
+		const struct bt_hci_cp_le_create_conn *cp = (const void *)param;
+
+		own_type = cp->own_addr_type;
+		peer = &cp->peer_addr;
+	} else {
+		const struct bt_hci_cp_le_ext_create_conn *cp = (const void *)param;
+
+		own_type = cp->own_addr_type;
+		peer = &cp->peer_addr;
+	}
+
+	if (ctlr.initiating) {
+		return BT_HCI_ERR_CMD_DISALLOWED;
+	}
+
+	if (!own_addr_is_set(own_type, &ctlr.random_addr) || peer->type > BT_ADDR_LE_RANDOM) {
+		return BT_HCI_ERR_INVALID_PARAM;
+	}
+
+	ctlr.initiating = true;
+
+	return BT_HCI_ERR_SUCCESS;
+}
+
 /* Does what a command says, or tells why the Controller does not */
 static uint8_t cmd_apply(uint16_t opcode, const uint8_t *param)
 {
@@ -287,12 +339,17 @@ static uint8_t cmd_apply(uint16_t opcode, const uint8_t *param)
 	case BT_HCI_OP_LE_SET_EXT_ADV_ENABLE:
 		return set_apply(opcode, param);
 	case BT_HCI_OP_LE_SET_RANDOM_ADDRESS:
-		if (ctlr.scanning || (!IS_ENABLED(CONFIG_BT_EXT_ADV) && ctlr.adv[0].enabled)) {
+		if (ctlr.scanning || ctlr.initiating ||
+		    (!IS_ENABLED(CONFIG_BT_EXT_ADV) && ctlr.adv[0].enabled)) {
 			return BT_HCI_ERR_CMD_DISALLOWED;
 		}
 
 		bt_addr_copy(&ctlr.random_addr, (const bt_addr_t *)param);
 		return BT_HCI_ERR_SUCCESS;
+	case BT_HCI_OP_LE_CREATE_CONN:
+	case BT_HCI_OP_LE_EXT_CREATE_CONN:
+	case BT_HCI_OP_LE_CREATE_CONN_CANCEL:
+		return init_apply(opcode, param);
 	default:
 		return BT_HCI_ERR_SUCCESS;
 	}
@@ -415,4 +472,15 @@ void ctlr_scan_timeout(void)
 	ctlr.scanning = false;
 	(void)ctlr_meta_create(&evt, BT_HCI_EVT_LE_SCAN_TIMEOUT, 0U);
 	ctlr_evt_send(evt);
+}
+
+void ctlr_initiator_end(uint8_t status)
+{
+	ctlr.initiating = false;
+	ctlr_le_conn_complete(CTLR_HANDLE(0), BT_HCI_ROLE_CENTRAL, status, &test_peer);
+}
+
+void ctlr_disconnect(void)
+{
+	ctlr_disconn_complete(CTLR_HANDLE(0), BT_HCI_ERR_REMOTE_USER_TERM_CONN);
 }
