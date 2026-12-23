@@ -2587,6 +2587,7 @@ int bt_le_create_conn_cancel(void)
 {
 	struct net_buf *buf;
 	struct bt_hci_cmd_state_set state;
+	int err;
 
 	buf = bt_hci_cmd_alloc(K_FOREVER);
 	if (!buf) {
@@ -2596,8 +2597,16 @@ int bt_le_create_conn_cancel(void)
 	bt_hci_cmd_state_set_init(buf, &state, bt_dev.flags,
 				  BT_DEV_INITIATING, false);
 
-	return bt_hci_cmd_send_sync(BT_HCI_OP_LE_CREATE_CONN_CANCEL, net_buf_take_plain(&buf),
-				    NULL);
+	/* The buffer is kept, as it tells whether the command was sent */
+	err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_CREATE_CONN_CANCEL, net_buf_ref(buf), NULL);
+	if (err == -EIO && cmd(buf)->err != 0U) {
+		/* Not sent. The Controller can refuse the command with -EIO as well. */
+		err = -EAGAIN;
+	}
+
+	net_buf_unref(buf);
+
+	return err;
 }
 #endif /* CONFIG_BT_CENTRAL */
 

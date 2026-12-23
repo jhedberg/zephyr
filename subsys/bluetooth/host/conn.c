@@ -2662,6 +2662,37 @@ static int conn_disconnect(struct bt_conn *conn, uint8_t reason)
 	return err;
 }
 
+/* Has the controller stop creating the connection. If the command could not be sent, returns 0 as
+ * well, and deferred_work() tries again.
+ */
+static int create_conn_cancel(struct bt_conn *conn)
+{
+	k_spinlock_key_t key;
+	k_timeout_t delay;
+	int err;
+
+	err = bt_le_create_conn_cancel();
+	if (err == -ENOBUFS) {
+		LOG_WRN("No buffers to cancel connection, retrying in 10 ms");
+		delay = K_MSEC(10);
+	} else if (err == -EAGAIN) {
+		/* The driver has failed, which is logged each time */
+		delay = K_SECONDS(1);
+	} else {
+		return err;
+	}
+
+	key = k_spin_lock(&conn_state_lock);
+
+	if (conn->state == BT_CONN_INITIATING) {
+		(void)bt_work_reschedule(&conn->deferred_work, delay);
+	}
+
+	k_spin_unlock(&conn_state_lock, key);
+
+	return 0;
+}
+
 int bt_conn_disconnect(struct bt_conn *conn, uint8_t reason)
 {
 	switch (conn->state) {
@@ -2673,7 +2704,7 @@ int bt_conn_disconnect(struct bt_conn *conn, uint8_t reason)
 		if (bt_conn_is_le(conn)) {
 			if (IS_ENABLED(CONFIG_BT_CENTRAL)) {
 				k_work_cancel_delayable(&conn->deferred_work);
-				return bt_le_create_conn_cancel();
+				return create_conn_cancel(conn);
 			}
 		}
 #if defined(CONFIG_BT_ISO)
@@ -3067,10 +3098,7 @@ static void deferred_work(struct k_work *work)
 		 * auto connect flag if it was set, instead just cancel
 		 * connection directly
 		 */
-		if (bt_le_create_conn_cancel() == -ENOBUFS) {
-			LOG_WRN("No buffers to cancel connection, retrying in 10 ms");
-			bt_work_reschedule(dwork, K_MSEC(10));
-		}
+		(void)create_conn_cancel(conn);
 		return;
 	}
 
@@ -5129,9 +5157,23 @@ int bt_conn_create_auto_stop(void)
 	}
 
 	bt_conn_set_state(conn, BT_CONN_DISCONNECTED);
-	bt_conn_unref(conn);
 
 	err = bt_le_create_conn_cancel();
+	if (err == -EAGAIN || err == -ENOBUFS) {
+		/* Not sent: the controller goes on, so this function can be called again. If the
+		 * flag is clear, a connection has come up meanwhile, and nothing goes on.
+		 */
+		k_sched_lock();
+		if (atomic_test_bit(bt_dev.flags, BT_DEV_INITIATING)) {
+			bt_conn_set_state(conn, BT_CONN_INITIATING_FILTER_LIST);
+		}
+		k_sched_unlock();
+
+		err = (err == -EAGAIN) ? -EIO : err;
+	}
+
+	bt_conn_unref(conn);
+
 	if (err) {
 		LOG_ERR("Failed to stop initiator");
 		return err;

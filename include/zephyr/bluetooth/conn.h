@@ -15,7 +15,7 @@
  * @brief Connection management
  * @defgroup bt_conn Connection management
  * @since 1.0
- * @version 2.1.0
+ * @version 2.1.1
  * @ingroup bluetooth
  * @{
  */
@@ -1823,9 +1823,12 @@ int bt_conn_le_set_default_phy(uint8_t pref_tx_phy, uint8_t pref_rx_phy);
  *  been terminated. If the controller rejects the request, a warning is
  *  logged, the connection stays connected and the callback is not called. A
  *  caller that waits for the callback should therefore use a timeout, and may
- *  retry. For other connection types, and for a connection that is still
- *  being created, the function returns the result of the request instead of
- *  queuing it.
+ *  retry. For other connection types, the function returns the result of the
+ *  request instead of queuing it.
+ *
+ *  For a connection that is still being created, zero means that this has been
+ *  or will be cancelled. The @ref bt_conn_cb.connected callback tells how it
+ *  ended: without an error if the connection was faster than the cancel.
  *
  *  @param conn Connection to disconnect.
  *  @param reason Reason code for the disconnection.

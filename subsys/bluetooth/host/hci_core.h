@@ -778,6 +778,7 @@ uint8_t bt_get_phy(uint8_t hci_phy);
 int bt_get_df_cte_type(uint8_t hci_cte_type);
 
 int bt_le_create_conn(const struct bt_conn *conn);
+/* Returns -EAGAIN if the driver has not sent the command */
 int bt_le_create_conn_cancel(void);
 int bt_le_create_conn_synced(const struct bt_conn *conn, const struct bt_le_ext_adv *adv,
 			     uint8_t subevent);
