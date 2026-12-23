@@ -60,6 +60,7 @@ Core Host and drivers
 .. toctree::
    :maxdepth: 1
 
+   async.rst
    l2cap.rst
    connection_mgmt.rst
    data_buffer.rst
