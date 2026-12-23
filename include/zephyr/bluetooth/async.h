@@ -38,8 +38,8 @@
  *   @kconfig{CONFIG_BT_MESH}, operations that scan, advertise or connect are not available.
  *
  * A call that returns an error changes nothing, and no completion follows. What depends on the
- * state of the Host, of an object or of the peer, such as a connection that is gone, is not judged
- * by the call but when the turn of the operation has come, and is its result.
+ * state of the Host, of an object or of the peer, such as a connection or a channel that is gone,
+ * is not judged by the call but when the turn of the operation has come, and is its result.
  *
  * <b>Order.</b> Operations that scan, advertise or connect are carried out one after the other, in
  * the order in which they were accepted. One that needs what another one leaves behind can be
@@ -80,7 +80,7 @@
  *   what it was for. That has not happened, and will not.
  * - -EINPROGRESS: bt_async_cancel() has ended the operation when what it was for could not be
  *   stopped any more. That goes on without the operation.
- * - -ENOTCONN: The connection was gone, or went before the operation had completed.
+ * - -ENOTCONN: The connection or the channel was gone, or went before the operation had completed.
  * - -EHOSTDOWN: bt_disable() ended the operation, or the Controller has stopped responding. That
  *   takes precedence over -ENOTCONN. In the second case nothing works before bt_disable() and
  *   bt_enable() have been called, and a synchronous function that waits for a command in a thread

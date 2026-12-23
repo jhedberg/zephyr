@@ -642,6 +642,8 @@ struct bt_dev {
 		uint8_t			sync_cnt;
 		/* Those on the Bluetooth workqueue, one in the other. Only used there. */
 		uint8_t			work_depth;
+		/* The last one that an L2CAP send was given. Protected by the host lock. */
+		uint16_t		send_id;
 		/* Whether operations are accepted, see async.c */
 		uint8_t			state;
 		/* A completion callback is being invoked */

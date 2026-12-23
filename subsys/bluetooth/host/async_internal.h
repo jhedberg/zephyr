@@ -51,6 +51,11 @@ struct bt_async_proc {
 	 */
 	void (*abort)(struct bt_async_op *op, int err);
 
+	/* Releases what the operation still owns, or NULL. Runs on the Bluetooth workqueue
+	 * without the host lock, right before the operation is handed back.
+	 */
+	void (*drop)(struct bt_async_op *op);
+
 	/* It is there to end the connection, so it has succeeded when that is gone. The operations
 	 * behind it for the same connection start when it has completed, and it does not wait for
 	 * others itself but those that are for the same: a peer that does not respond cannot keep
@@ -104,6 +109,10 @@ bool bt_async_any(bt_async_match_t match, const void *arg);
  */
 void bt_async_conn_complete(struct bt_conn *conn, const struct bt_async_proc *proc,
 			    bt_async_match_t match, const void *arg, int result);
+
+/* The same for those that have not started */
+void bt_async_conn_flush(struct bt_conn *conn, const struct bt_async_proc *proc,
+			 bt_async_match_t match, const void *arg, int err);
 
 /* The first of those that have started, or NULL. The operation is valid on the Bluetooth
  * workqueue, or for as long as something else keeps it from completing.

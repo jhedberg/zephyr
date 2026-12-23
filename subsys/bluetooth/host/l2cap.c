@@ -36,6 +36,7 @@
 
 #include "buf_view.h"
 #include "hci_core.h"
+#include "async_internal.h"
 #include "conn_internal.h"
 #include "l2cap_internal.h"
 
@@ -309,6 +310,14 @@ static void l2cap_server_release(struct bt_l2cap_server *server)
 }
 #endif /* CONFIG_BT_L2CAP_DYNAMIC_CHANNEL */
 
+#if defined(CONFIG_BT_ASYNC_API) && defined(CONFIG_BT_L2CAP_DYNAMIC_CHANNEL)
+static void l2cap_async_drop(struct bt_l2cap_chan *chan);
+static void l2cap_async_end(struct bt_l2cap_chan *chan);
+#else
+#define l2cap_async_drop(_chan)
+#define l2cap_async_end(_chan)
+#endif /* CONFIG_BT_ASYNC_API && CONFIG_BT_L2CAP_DYNAMIC_CHANNEL */
+
 static void cancel_data_ready(struct bt_l2cap_le_chan *lechan);
 static bool chan_has_data(struct bt_l2cap_le_chan *lechan);
 static void l2cap_chan_del(struct bt_l2cap_chan *chan)
@@ -335,6 +344,10 @@ static void l2cap_chan_del(struct bt_l2cap_chan *chan)
 
 	cancel_data_ready(le_chan);
 
+	if (IS_ENABLED(CONFIG_BT_ASYNC_API) && L2CAP_LE_CID_IS_DYN(le_chan->rx.cid)) {
+		l2cap_async_drop(chan);
+	}
+
 	/* Remove buffers on the PDU TX queue. We can't do that in
 	 * `l2cap_chan_destroy()` as it is not called for fixed channels.
 	 */
@@ -348,6 +361,10 @@ static void l2cap_chan_del(struct bt_l2cap_chan *chan)
 		}
 
 		net_buf_unref(buf);
+	}
+
+	if (IS_ENABLED(CONFIG_BT_ASYNC_API) && L2CAP_LE_CID_IS_DYN(le_chan->rx.cid)) {
+		l2cap_async_end(chan);
 	}
 
 	if (ops->disconnected) {
@@ -1005,7 +1022,14 @@ static struct bt_l2cap_le_chan *get_ready_chan(struct bt_conn *conn)
 	}
 
 	SYS_SLIST_FOR_EACH_CONTAINER(&conn->l2cap_data_ready, lechan, _pdu_ready) {
-		if (chan_has_data(lechan)) {
+		/* What a channel that is shut down still has is about to be released, and the
+		 * operations for that have ended
+		 */
+		const bool is_shut_down =
+			IS_ENABLED(CONFIG_BT_ASYNC_API) &&
+			atomic_test_bit(lechan->chan.status, BT_L2CAP_STATUS_SHUTDOWN);
+
+		if (chan_has_data(lechan) && !is_shut_down) {
 			LOG_DBG("sending from chan %p (%s) data %d", lechan,
 				L2CAP_LE_CID_IS_DYN(lechan->tx.cid) ? "dynamic" : "static",
 				chan_has_data(lechan));
@@ -1076,6 +1100,113 @@ __weak void bt_test_l2cap_data_pull_spy(struct bt_conn *conn,
 					size_t *length)
 {
 }
+
+#if defined(CONFIG_BT_ASYNC_API) && defined(CONFIG_BT_L2CAP_DYNAMIC_CHANNEL)
+struct send_async_args {
+	struct bt_l2cap_le_chan *le_chan;
+	/* The operation has a reference to it until it is started, and is found by it after that */
+	struct net_buf *buf;
+	/* With the SDU length */
+	uint16_t len;
+	/* The result if the channel was not connected in the call */
+	int16_t err;
+	/* What the TX callback of the last part finds the operation by, as that can come after the
+	 * operation has ended with its channel
+	 */
+	uint16_t id;
+	bool is_started;
+	/* The last part has been given to conn.c. Protected by the host lock (bt_dev_lock()), under
+	 * which an operation that has been started completes, except by the TX callback.
+	 */
+	bool is_sent;
+};
+
+BT_ASYNC_ARGS_CHECK(struct send_async_args);
+
+static const struct bt_async_proc send_async_proc;
+
+static struct send_async_args *send_async_args_of(struct bt_async_op *op)
+{
+	return BT_ASYNC_ARGS(op, struct send_async_args);
+}
+
+static bool send_async_match_buf(struct bt_async_op *op, const void *buf)
+{
+	return send_async_args_of(op)->buf == buf && !send_async_args_of(op)->is_sent;
+}
+
+static bool send_async_match_chan(struct bt_async_op *op, const void *le_chan)
+{
+	return send_async_args_of(op)->le_chan == le_chan;
+}
+
+/* The same for an operation of any function */
+static bool send_async_has_chan(struct bt_async_op *op, const void *le_chan)
+{
+	return op->_priv.proc == &send_async_proc && send_async_match_chan(op, le_chan);
+}
+
+static bool send_async_match_sent(struct bt_async_op *op, const void *id)
+{
+	return send_async_args_of(op)->is_sent && send_async_args_of(op)->id == POINTER_TO_UINT(id);
+}
+
+/* The controller has completed the last packet of the SDU, or never will */
+static void send_async_completed(struct bt_conn *conn, void *user_data, int err)
+{
+	bt_async_conn_complete(conn, &send_async_proc, send_async_match_sent, user_data,
+			       (err == 0) ? 0 : -ENOTCONN);
+}
+
+/* If the SDU is that of an operation, that is told in the place of the channel's sent callback */
+static void l2cap_async_last_sent(struct bt_conn *conn, struct net_buf *pdu)
+{
+	struct bt_async_op *op;
+
+	BT_DEV_LOCK_ASSERT();
+
+	op = bt_async_conn_find(conn, &send_async_proc, send_async_match_buf, pdu);
+	if (op != NULL) {
+		send_async_args_of(op)->id = ++bt_dev.async.send_id;
+		send_async_args_of(op)->is_sent = true;
+		make_closure(pdu->user_data, send_async_completed,
+			     UINT_TO_POINTER(bt_dev.async.send_id));
+	}
+}
+
+/* The SDUs of a channel are about to be released: completes the operations that have started. A
+ * buffer that is allocated after that can be the same as that of one of them.
+ */
+static void l2cap_async_drop(struct bt_l2cap_chan *chan)
+{
+	bt_dev_lock();
+	bt_async_conn_complete(chan->conn, &send_async_proc, send_async_match_chan,
+			       BT_L2CAP_LE_CHAN(chan), -ENOTCONN);
+	bt_dev_unlock();
+}
+
+/* The operations of a channel that goes complete, before its disconnected callback */
+static void l2cap_async_end(struct bt_l2cap_chan *chan)
+{
+	struct bt_l2cap_le_chan *le_chan = BT_L2CAP_LE_CHAN(chan);
+
+	do {
+		bt_async_conn_flush(chan->conn, &send_async_proc, send_async_match_chan, le_chan,
+				    -ENOTCONN);
+		l2cap_async_drop(chan);
+
+		if (!bt_is_work_thread()) {
+			/* An attempt to connect a channel has failed in a thread of the
+			 * application. The operations are handed back later.
+			 */
+			break;
+		}
+
+		/* The completion callbacks can submit others for the channel */
+		bt_async_deliver();
+	} while (bt_async_any(send_async_has_chan, le_chan));
+}
+#endif /* CONFIG_BT_ASYNC_API && CONFIG_BT_L2CAP_DYNAMIC_CHANNEL */
 
 struct net_buf *l2cap_data_pull(struct bt_conn *conn,
 				size_t amount,
@@ -1180,6 +1311,12 @@ struct net_buf *l2cap_data_pull(struct bt_conn *conn,
 		make_closure(pdu->user_data,
 			     sdu_end ? l2cap_chan_sdu_sent : NULL,
 			     sdu_end ? UINT_TO_POINTER(lechan->tx.cid) : NULL);
+
+#if defined(CONFIG_BT_ASYNC_API) && defined(CONFIG_BT_L2CAP_DYNAMIC_CHANNEL)
+		if (sdu_end) {
+			l2cap_async_last_sent(conn, pdu);
+		}
+#endif /* CONFIG_BT_ASYNC_API && CONFIG_BT_L2CAP_DYNAMIC_CHANNEL */
 	}
 
 	if (last_frag) {
@@ -2764,6 +2901,7 @@ static void l2cap_chan_shutdown(struct bt_l2cap_chan *chan)
 	 */
 	bt_dev_lock();
 	atomic_set_bit(chan->status, BT_L2CAP_STATUS_SHUTDOWN);
+	l2cap_async_drop(chan);
 	bt_dev_unlock();
 
 	/* Destroy segmented SDU if it exists */
@@ -3991,3 +4129,128 @@ int bt_l2cap_chan_send(struct bt_l2cap_chan *chan, struct net_buf *buf)
 
 	return -EINVAL;
 }
+
+#if defined(CONFIG_BT_ASYNC_API) && defined(CONFIG_BT_L2CAP_DYNAMIC_CHANNEL)
+static int send_async_start(struct bt_async_op *op)
+{
+	struct send_async_args *args = send_async_args_of(op);
+	int err;
+
+	if (args->err != 0) {
+		return args->err;
+	}
+
+	/* The TX processor holds the lock for a whole pass, so it does not see the buffer before
+	 * the operation can be found by it
+	 */
+	bt_dev_lock();
+
+	if (!sys_slist_find(&op->_priv.conn->channels, &args->le_chan->chan.node, NULL) ||
+	    args->le_chan->state != BT_L2CAP_CONNECTED) {
+		/* It has gone since it was looked at in the call, and may have been released: it is
+		 * only compared by its address then. Or it is being connected again.
+		 */
+		bt_dev_unlock();
+		return -ENOTCONN;
+	}
+
+	args->is_started = true;
+	err = bt_l2cap_dyn_chan_send(args->le_chan, args->buf);
+	if (err != 0) {
+		args->is_started = false;
+	} else {
+		args->len = args->buf->len;
+	}
+
+	bt_dev_unlock();
+
+	if (err != 0) {
+		return (err == -ESHUTDOWN) ? -ENOTCONN : err;
+	}
+
+	return BT_ASYNC_PENDING;
+}
+
+static void send_async_abort(struct bt_async_op *op, int err)
+{
+	struct send_async_args *args = send_async_args_of(op);
+	struct bt_l2cap_le_chan *le_chan = args->le_chan;
+	struct net_buf *buf = NULL;
+
+	bt_dev_lock();
+
+	/* If no part of it has been given to the controller, which can be so for a long time when
+	 * the peer gives no credits
+	 */
+	if (!args->is_sent && args->buf->len == args->len &&
+	    (le_chan->_pdu_remaining == 0U ||
+	     k_fifo_peek_head(&le_chan->tx_queue) != args->buf) &&
+	    k_queue_remove(&le_chan->tx_queue._queue, args->buf)) {
+		buf = args->buf;
+		/* Before the lock is released, as l2cap_async_last_sent() looks for the buffer */
+		bt_async_complete(op, err);
+	} else if (err != -ECANCELED) {
+		/* On its way */
+		bt_async_complete(op, err);
+	} else {
+		/* On its way, and it completes when it has arrived */
+	}
+
+	bt_dev_unlock();
+
+	if (buf != NULL) {
+		/* The destroy callback of its pool is the application's */
+		net_buf_unref(buf);
+	}
+}
+
+static void send_async_drop(struct bt_async_op *op)
+{
+	const struct send_async_args *args = send_async_args_of(op);
+
+	if (!args->is_started) {
+		net_buf_unref(args->buf);
+	}
+}
+
+static const struct bt_async_proc send_async_proc = {
+	.start = send_async_start,
+	.abort = send_async_abort,
+	.drop = send_async_drop,
+};
+
+int bt_l2cap_chan_send_async(struct bt_l2cap_chan *chan, struct net_buf *buf,
+			     struct bt_async_op *op)
+{
+	struct bt_conn *conn;
+	struct send_async_args args = {
+		.buf = buf,
+	};
+
+	if (chan == NULL || buf == NULL || buf->ref != 1U || buf->frags != NULL ||
+	    net_buf_headroom(buf) < BT_L2CAP_SDU_CHAN_SEND_RESERVE) {
+		return -EINVAL;
+	}
+
+	/* Read once: disconnection clears it on another thread */
+	conn = chan->conn;
+	if (conn == NULL) {
+		args.err = -ENOTCONN;
+	} else {
+		args.le_chan = BT_L2CAP_LE_CHAN(chan);
+
+		if (!bt_conn_is_le(conn) || L2CAP_LE_CID_IS_FIXED(args.le_chan->tx.cid)) {
+			return -ENOTSUP;
+		}
+
+		if (args.le_chan->state != BT_L2CAP_CONNECTED ||
+		    atomic_test_bit(chan->status, BT_L2CAP_STATUS_SHUTDOWN)) {
+			args.err = -ENOTCONN;
+		}
+	}
+
+	return (conn != NULL)
+		       ? bt_async_conn_submit(conn, op, &send_async_proc, &args, sizeof(args))
+		       : bt_async_submit(op, &send_async_proc, &args, sizeof(args));
+}
+#endif /* CONFIG_BT_ASYNC_API && CONFIG_BT_L2CAP_DYNAMIC_CHANNEL */

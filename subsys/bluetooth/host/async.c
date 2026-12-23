@@ -285,19 +285,20 @@ int bt_async_conn_submit(struct bt_conn *conn, struct bt_async_op *op,
 	return err;
 }
 
-/* The first operation for the connection that has started with proc and has not completed, and for
- * which match, if that is not NULL, returns true. NULL if there is none. Called with the lock held.
+/* The first operation in a state, for the connection, with proc, and for which match, if that is
+ * not NULL, returns true. NULL if there is none. Called with the lock held.
  */
-static struct bt_async_op *conn_op_find(struct bt_conn *conn, const struct bt_async_proc *proc,
-					bt_async_match_t match, const void *arg)
+static struct bt_async_op *conn_op_find(uint8_t state, struct bt_conn *conn,
+					const struct bt_async_proc *proc, bt_async_match_t match,
+					const void *arg)
 {
 	sys_snode_t *node;
 
 	SYS_SLIST_FOR_EACH_NODE(&bt_dev.async.ops, node) {
 		struct bt_async_op *op = op_of(node);
 
-		if (op->_priv.state == OP_ACTIVE && op->_priv.conn == conn &&
-		    op->_priv.proc == proc && (match == NULL || match(op, arg))) {
+		if (op->_priv.state == state && op->_priv.conn == conn && op->_priv.proc == proc &&
+		    (match == NULL || match(op, arg))) {
 			return op;
 		}
 	}
@@ -305,21 +306,33 @@ static struct bt_async_op *conn_op_find(struct bt_conn *conn, const struct bt_as
 	return NULL;
 }
 
-void bt_async_conn_complete(struct bt_conn *conn, const struct bt_async_proc *proc,
-			    bt_async_match_t match, const void *arg, int result)
+static void conn_ops_complete(uint8_t state, struct bt_conn *conn, const struct bt_async_proc *proc,
+			      bt_async_match_t match, const void *arg, int result)
 {
 	struct bt_async_op *op;
 	k_spinlock_key_t key;
 
 	key = k_spin_lock(&bt_dev.async.lock);
 
-	while ((op = conn_op_find(conn, proc, match, arg)) != NULL) {
+	while ((op = conn_op_find(state, conn, proc, match, arg)) != NULL) {
 		op_set_done(op, result);
 	}
 
 	k_spin_unlock(&bt_dev.async.lock, key);
 
 	work_submit();
+}
+
+void bt_async_conn_complete(struct bt_conn *conn, const struct bt_async_proc *proc,
+			    bt_async_match_t match, const void *arg, int result)
+{
+	conn_ops_complete(OP_ACTIVE, conn, proc, match, arg, result);
+}
+
+void bt_async_conn_flush(struct bt_conn *conn, const struct bt_async_proc *proc,
+			 bt_async_match_t match, const void *arg, int err)
+{
+	conn_ops_complete(OP_QUEUED, conn, proc, match, arg, err);
 }
 
 struct bt_async_op *bt_async_conn_find(struct bt_conn *conn, const struct bt_async_proc *proc,
@@ -329,7 +342,7 @@ struct bt_async_op *bt_async_conn_find(struct bt_conn *conn, const struct bt_asy
 	k_spinlock_key_t key;
 
 	key = k_spin_lock(&bt_dev.async.lock);
-	op = conn_op_find(conn, proc, match, arg);
+	op = conn_op_find(OP_ACTIVE, conn, proc, match, arg);
 	k_spin_unlock(&bt_dev.async.lock, key);
 
 	return op;
@@ -435,6 +448,10 @@ static void ops_deliver(bool only_waiters)
 		bt_dev.async.is_delivering = true;
 
 		k_spin_unlock(&bt_dev.async.lock, key);
+
+		if (op->_priv.proc->drop != NULL) {
+			op->_priv.proc->drop(op);
+		}
 
 		if (IS_ENABLED(CONFIG_BT_CONN) && conn != NULL) {
 			bt_conn_unref(conn);
