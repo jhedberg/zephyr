@@ -203,6 +203,10 @@ int bt_gap_async_plan(struct bt_hci_cmd_op *cmd, const struct bt_hci_cmd_step *s
 
 void bt_gap_async_deferred(uint8_t what)
 {
+	if (IS_ENABLED(CONFIG_BT_PRIVACY) && (what & BT_ASYNC_DEFER_RPA) != 0U) {
+		bt_id_rpa_timeout();
+	}
+
 	if (IS_ENABLED(CONFIG_BT_SMP) && (what & BT_ASYNC_DEFER_ID) != 0U) {
 		bt_id_pending_keys_update();
 	}

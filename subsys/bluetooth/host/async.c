@@ -484,12 +484,15 @@ static void ops_abort_all(void)
 	ops_abort(-EHOSTDOWN);
 }
 
-/* Whether it has the random address that is not that of an advertising set */
+/* Whether it has the random address that is not that of an advertising set. With privacy, the
+ * advertiser that is not a set of the application has the same RPA as the scanner.
+ */
 static bool has_common_addr(const void *object)
 {
 	return object == BT_ASYNC_SCANNER || object == BT_ASYNC_INITIATOR ||
 	       (object == BT_ASYNC_ADVERTISER &&
-		!(IS_ENABLED(CONFIG_BT_EXT_ADV) && BT_DEV_FEAT_LE_EXT_ADV(bt_dev.le.features)));
+		(IS_ENABLED(CONFIG_BT_PRIVACY) ||
+		 !(IS_ENABLED(CONFIG_BT_EXT_ADV) && BT_DEV_FEAT_LE_EXT_ADV(bt_dev.le.features))));
 }
 
 /* Whether an operation that is being started keeps others from the object, or from the common
@@ -562,6 +565,15 @@ bool bt_async_host_begin(uint8_t what)
 	/* A synchronous function for the scanner that can go on also can here */
 	return (what == BT_ASYNC_DEFER_SCAN) ? sync_enter(BT_ASYNC_SCANNER, true, what)
 					     : sync_enter(BT_ASYNC_ANY, false, what);
+}
+
+void bt_async_host_done(uint8_t what)
+{
+	k_spinlock_key_t key;
+
+	key = k_spin_lock(&bt_dev.async.lock);
+	bt_dev.async.deferred &= ~what;
+	k_spin_unlock(&bt_dev.async.lock, key);
 }
 
 int bt_async_sync_end(int result)

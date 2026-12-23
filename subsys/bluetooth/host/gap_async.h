@@ -40,7 +40,10 @@
 #define BT_GAP_ASYNC_ADDR         BIT(0)
 #define BT_GAP_ASYNC_SCAN_STOP    BIT(1)
 #define BT_GAP_ASYNC_SCAN_START   BIT(2)
+#define BT_GAP_ASYNC_RPA_TIMEOUT  BIT(3)
 
+/* The address is an RPA */
+#define BT_GAP_ASYNC_ADDR_IS_RPA  BIT(29)
 /* bt_async_cancel() ends the sequence before its next command */
 #define BT_GAP_ASYNC_CAN_CANCEL   BIT(31)
 
@@ -89,17 +92,27 @@ int bt_gap_async_plan(struct bt_hci_cmd_op *cmd, const struct bt_hci_cmd_step *s
 		.num_steps = ARRAY_SIZE(_steps),                                                   \
 	}
 
-/* The step that sets the random address */
+/* The two steps that set the random address, and the timeout of RPAs after that */
 int bt_id_async_addr_encode(struct net_buf *buf, struct bt_hci_cmd_op *op);
 int bt_id_async_addr_rsp(struct bt_hci_cmd_op *op, struct net_buf *rp);
+int bt_id_async_rpa_timeout_encode(struct net_buf *buf, struct bt_hci_cmd_op *op);
+int bt_id_async_rpa_timeout_rsp(struct bt_hci_cmd_op *op, struct net_buf *rp);
 
-#define BT_ID_ASYNC_ADDR_STEP                                                                      \
+#define BT_ID_ASYNC_ADDR_STEPS                                                                     \
 	{                                                                                          \
 		.opcode = BT_HCI_OP_LE_SET_RANDOM_ADDRESS,                                         \
 		.plan = BT_GAP_ASYNC_ADDR,                                                         \
 		.encode = bt_id_async_addr_encode,                                                 \
 		.rsp = bt_id_async_addr_rsp,                                                       \
-	}
+		.flags = BT_HCI_CMD_STEP_OPTIONAL,                                                 \
+	},                                                                                         \
+	IF_ENABLED(CONFIG_BT_RPA_TIMEOUT_DYNAMIC, ({                                               \
+		.opcode = BT_HCI_OP_LE_SET_RPA_TIMEOUT,                                            \
+		.plan = BT_GAP_ASYNC_RPA_TIMEOUT,                                                  \
+		.encode = bt_id_async_rpa_timeout_encode,                                          \
+		.rsp = bt_id_async_rpa_timeout_rsp,                                                \
+		.flags = BT_HCI_CMD_STEP_OPTIONAL,                                                 \
+	},))
 
 /* Plans the address for the scanner, as bt_id_set_scan_own_addr() */
 int bt_id_async_scan_own_addr(uint8_t *own_addr_type);

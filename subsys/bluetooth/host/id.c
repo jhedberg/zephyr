@@ -359,15 +359,11 @@ submit:
 }
 #endif
 
-static void le_rpa_timeout_submit(void)
+static void le_rpa_timeout_schedule(void)
 {
 	/* Read once: bt_le_set_rpa_timeout() may change it from another thread. */
 	const uint16_t timeout = bt_dev.rpa_timeout;
 	int ret;
-
-#if defined(CONFIG_BT_RPA_TIMEOUT_DYNAMIC)
-	le_rpa_timeout_update();
-#endif
 
 	/* 0 means already pending: that timer keeps its recorded timeout */
 	ret = bt_work_schedule(&bt_dev.rpa_update, K_SECONDS(timeout));
@@ -376,6 +372,15 @@ static void le_rpa_timeout_submit(void)
 	} else if (ret > 0) {
 		bt_dev.rpa_update_timeout = timeout;
 	}
+}
+
+static void le_rpa_timeout_submit(void)
+{
+#if defined(CONFIG_BT_RPA_TIMEOUT_DYNAMIC)
+	le_rpa_timeout_update();
+#endif
+
+	le_rpa_timeout_schedule();
 }
 
 /* this function sets new RPA only if current one is no longer valid */
@@ -751,16 +756,36 @@ static void le_update_private_addr(void)
 #endif
 }
 
-static void le_force_rpa_timeout(void)
+/* Returns -EBUSY while an operation is being started, or 0 */
+static int le_force_rpa_timeout(void)
 {
 #if defined(CONFIG_BT_PRIVACY)
 	struct k_work_sync sync;
+#endif
 
+	if (IS_ENABLED(CONFIG_BT_ASYNC_API)) {
+		/* The operations that the rpa_expired callbacks submit come after the rotation */
+		int err = bt_async_sync_begin(BT_ASYNC_ANY, false);
+
+		if (err != 0) {
+			return err;
+		}
+	}
+
+#if defined(CONFIG_BT_PRIVACY)
 	k_work_cancel_delayable_sync(&bt_dev.rpa_update, &sync);
 #endif
+
+	if (IS_ENABLED(CONFIG_BT_ASYNC_API)) {
+		/* A rotation that was put off would replace the address that the caller gets */
+		bt_async_host_done(BT_ASYNC_DEFER_RPA);
+	}
+
 	(void)le_adv_rpa_timeout();
 	le_rpa_invalidate();
 	le_update_private_addr();
+
+	return IS_ENABLED(CONFIG_BT_ASYNC_API) ? bt_async_sync_end(0) : 0;
 }
 
 #if defined(CONFIG_BT_PRIVACY)
@@ -770,7 +795,7 @@ static int bt_gen_irk(uint8_t id)
 	return bt_rand(&bt_dev.irk[id], sizeof(bt_dev.irk[id]));
 }
 
-static void rpa_timeout(struct k_work *work)
+static void rpa_rotate(void)
 {
 	bool adv_enabled;
 
@@ -801,6 +826,24 @@ static void rpa_timeout(struct k_work *work)
 	}
 
 	le_update_private_addr();
+}
+
+static void rpa_timeout(struct k_work *work)
+{
+	if (IS_ENABLED(CONFIG_BT_ASYNC_API) && !bt_async_host_begin(BT_ASYNC_DEFER_RPA)) {
+		return;
+	}
+
+	rpa_rotate();
+
+	if (IS_ENABLED(CONFIG_BT_ASYNC_API)) {
+		(void)bt_async_sync_end(0);
+	}
+}
+
+void bt_id_rpa_timeout(void)
+{
+	rpa_timeout(NULL);
 }
 #endif /* CONFIG_BT_PRIVACY */
 
@@ -2038,6 +2081,8 @@ int bt_setup_random_id_addr(void)
 }
 
 #if defined(CONFIG_BT_ASYNC_API) && defined(CONFIG_BT_OBSERVER)
+static bool scan_addr_refusal_is_ignored(void);
+
 /* The random address in the commands of an operation, see gap_async.h. In place of
  * set_random_address() and what calls that.
  */
@@ -2049,6 +2094,50 @@ static void async_addr_plan(const bt_addr_t *addr)
 	if (IS_ENABLED(CONFIG_BT_LOG_SNIFFER_INFO)) {
 		LOG_INF("Random address: %s", bt_addr_str(addr));
 	}
+}
+
+#if defined(CONFIG_BT_PRIVACY)
+/* As le_rpa_timeout_submit() */
+static void async_rpa_timeout_plan(void)
+{
+	le_rpa_timeout_schedule();
+	bt_dev.gap_async.steps |= BT_GAP_ASYNC_RPA_TIMEOUT;
+}
+#endif /* CONFIG_BT_PRIVACY */
+
+/* As bt_id_set_private_addr() */
+static int async_private_addr_plan(uint8_t id)
+{
+	bt_addr_t addr;
+	int err;
+
+#if defined(CONFIG_BT_PRIVACY)
+	if (atomic_test_bit(bt_dev.flags, BT_DEV_RPA_VALID)) {
+		return 0;
+	}
+
+	async_rpa_timeout_plan();
+
+	err = bt_rpa_create(bt_dev.irk[id], &addr);
+	if (err != 0) {
+		return err;
+	}
+
+	bt_dev.gap_async.steps |= BT_GAP_ASYNC_ADDR_IS_RPA;
+#else
+	ARG_UNUSED(id);
+
+	err = bt_rand(addr.val, sizeof(addr.val));
+	if (err != 0) {
+		return err;
+	}
+
+	BT_ADDR_SET_NRPA(&addr);
+#endif /* CONFIG_BT_PRIVACY */
+
+	async_addr_plan(&addr);
+
+	return 0;
 }
 
 int bt_id_async_addr_encode(struct net_buf *buf, struct bt_hci_cmd_op *op)
@@ -2067,12 +2156,56 @@ int bt_id_async_addr_encode(struct net_buf *buf, struct bt_hci_cmd_op *op)
 
 int bt_id_async_addr_rsp(struct bt_hci_cmd_op *op, struct net_buf *rp)
 {
-	ARGS_UNUSED(op, rp);
+	const uint8_t status = bt_hci_cmd_op_status(op);
 
-	bt_addr_copy(&bt_dev.random_addr, &bt_dev.gap_async.addr);
+	ARG_UNUSED(rp);
+
+	if (status == BT_HCI_ERR_SUCCESS) {
+		bt_addr_copy(&bt_dev.random_addr, &bt_dev.gap_async.addr);
+		if ((bt_dev.gap_async.steps & BT_GAP_ASYNC_ADDR_IS_RPA) != 0U) {
+			atomic_set_bit(bt_dev.flags, BT_DEV_RPA_VALID);
+		}
+
+		return 0;
+	}
+
+	if (status == BT_HCI_ERR_CMD_DISALLOWED && scan_addr_refusal_is_ignored()) {
+		return 0;
+	}
+
+	return bt_hci_status_to_errno(status);
+}
+
+#if defined(CONFIG_BT_RPA_TIMEOUT_DYNAMIC)
+int bt_id_async_rpa_timeout_encode(struct net_buf *buf, struct bt_hci_cmd_op *op)
+{
+	ARG_UNUSED(op);
+
+	if (!atomic_test_bit(bt_dev.flags, BT_DEV_RPA_TIMEOUT_CHANGED)) {
+		return BT_HCI_CMD_SKIP;
+	}
+
+	bt_dev.gap_async.rpa_timeout = bt_dev.rpa_timeout;
+	net_buf_add_le16(buf, bt_dev.gap_async.rpa_timeout);
 
 	return 0;
 }
+
+int bt_id_async_rpa_timeout_rsp(struct bt_hci_cmd_op *op, struct net_buf *rp)
+{
+	ARG_UNUSED(rp);
+
+	if (bt_hci_cmd_op_status(op) != BT_HCI_ERR_SUCCESS) {
+		LOG_ERR("Failed to send HCI RPA timeout command");
+	} else if (bt_dev.rpa_timeout == bt_dev.gap_async.rpa_timeout) {
+		atomic_clear_bit(bt_dev.flags, BT_DEV_RPA_TIMEOUT_CHANGED);
+	} else {
+		/* Changed again meanwhile */
+	}
+
+	return 0;
+}
+#endif /* CONFIG_BT_RPA_TIMEOUT_DYNAMIC */
 #endif /* CONFIG_BT_ASYNC_API && CONFIG_BT_OBSERVER */
 
 /* The scanner and the initiator share the random address with a legacy
@@ -2132,7 +2265,10 @@ int bt_id_set_create_conn_own_addr(bool use_filter, uint8_t *own_addr_type)
 			/* Force new RPA timeout so that RPA timeout is not
 			 * triggered while direct initiator is active.
 			 */
-			le_force_rpa_timeout();
+			err = le_force_rpa_timeout();
+			if (err != 0) {
+				return err;
+			}
 		}
 
 		if (BT_FEAT_LE_PRIVACY(bt_dev.le.features)) {
@@ -2312,27 +2448,16 @@ static uint8_t scan_own_addr(enum role_addr *addr)
 int bt_id_async_scan_own_addr(uint8_t *own_addr_type)
 {
 	enum role_addr addr;
-	bt_addr_t nrpa;
-	int err;
 
 	*own_addr_type = scan_own_addr(&addr);
 
 	switch (addr) {
 	case ROLE_ADDR_PRIVATE:
-		/* As bt_id_set_private_addr() */
-		err = bt_rand(nrpa.val, sizeof(nrpa.val));
-		if (err != 0) {
-			return err;
-		}
-
-		BT_ADDR_SET_NRPA(&nrpa);
-		async_addr_plan(&nrpa);
-		return 0;
+		return async_private_addr_plan(BT_ID_DEFAULT);
 	case ROLE_ADDR_IDENTITY:
 		async_addr_plan(&bt_dev.id_addr[BT_ID_DEFAULT].a);
 		return 0;
 	default:
-		/* That of another role */
 		return 0;
 	}
 }
@@ -2646,7 +2771,10 @@ int bt_le_oob_get_local(uint8_t id, struct bt_le_oob *oob)
 			return -EINVAL;
 		}
 
-		le_force_rpa_timeout();
+		err = le_force_rpa_timeout();
+		if (err != 0) {
+			return err;
+		}
 
 		bt_addr_le_copy_addr(&oob->addr, &bt_dev.random_addr, BT_ADDR_LE_RANDOM);
 	} else {
@@ -2703,7 +2831,10 @@ int bt_le_ext_adv_oob_get_local(struct bt_le_ext_adv *adv,
 				}
 			}
 
-			le_force_rpa_timeout();
+			err = le_force_rpa_timeout();
+			if (err != 0) {
+				return err;
+			}
 		}
 
 		bt_addr_le_copy(&oob->addr, &adv->adv_addr);

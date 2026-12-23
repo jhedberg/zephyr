@@ -1422,8 +1422,8 @@ struct bt_le_per_adv_param {
  *                       This error code is only guaranteed when using Zephyr
  *                       controller, for other controllers code returned in
  *                       this case may be -EIO.
- * @retval -EBUSY Without extended advertising, an asynchronous operation that scans is being
- *                carried out, see @ref bt_async.
+ * @retval -EBUSY Without extended advertising or with privacy, an asynchronous operation that scans
+ *                is being carried out, see @ref bt_async.
  */
 int bt_le_adv_start(const struct bt_le_adv_param *param,
 		    const struct bt_data *ad, size_t ad_len,
@@ -2962,7 +2962,7 @@ int bt_priv_le_scan_start_async(const struct bt_le_scan_param *param, struct bt_
  *
  * @retval 0          The operation is accepted, and completes once.
  * @retval -EINVAL    Invalid @p dev or @p param, or @p op->done is NULL.
- * @retval -ENOTSUP   The build has @kconfig{CONFIG_BT_PRIVACY} or @kconfig{CONFIG_BT_MESH}.
+ * @retval -ENOTSUP   The build has @kconfig{CONFIG_BT_MESH}.
  * @retval -EBUSY     @p op is in progress.
  * @retval -EHOSTDOWN Bluetooth is not enabled, is being disabled, or the controller has stopped
  *                    responding.
@@ -3004,7 +3004,7 @@ int bt_priv_le_scan_stop_async(struct bt_async_op *op);
  *
  * @retval 0          The operation is accepted, and completes once.
  * @retval -EINVAL    Invalid @p dev, or @p op->done is NULL.
- * @retval -ENOTSUP   The build has @kconfig{CONFIG_BT_PRIVACY} or @kconfig{CONFIG_BT_MESH}.
+ * @retval -ENOTSUP   The build has @kconfig{CONFIG_BT_MESH}.
  * @retval -EBUSY     @p op is in progress.
  * @retval -EHOSTDOWN Bluetooth is not enabled, is being disabled, or the controller has stopped
  *                    responding.
@@ -3199,6 +3199,8 @@ struct bt_le_oob {
  *
  * @return Zero on success or error code otherwise, positive in case of
  *         protocol error or negative (POSIX) in case of stack internal error.
+ * @retval -EBUSY With privacy, an asynchronous operation that scans is being
+ *         carried out, see @ref bt_async.
  */
 int bt_le_oob_get_local(uint8_t id, struct bt_le_oob *oob);
 
@@ -3228,6 +3230,7 @@ int bt_le_oob_get_local(uint8_t id, struct bt_le_oob *oob);
  *
  * @return Zero on success or error code otherwise, positive in case
  * of protocol error or negative (POSIX) in case of stack internal error.
+ * @retval -EBUSY As for bt_le_oob_get_local().
  */
 int bt_le_ext_adv_oob_get_local(struct bt_le_ext_adv *adv,
 				struct bt_le_oob *oob);

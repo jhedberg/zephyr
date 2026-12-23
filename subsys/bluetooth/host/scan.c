@@ -2266,7 +2266,7 @@ static int bt_le_scan_async_start_rsp(struct bt_hci_cmd_op *op, struct net_buf *
 		.encode = _enable,                                                                 \
 		.state = &bt_le_scan_async_stopped,                                                \
 	},                                                                                         \
-	BT_ID_ASYNC_ADDR_STEP,                                                                     \
+	BT_ID_ASYNC_ADDR_STEPS                                                                     \
 	{                                                                                          \
 		.opcode = _opcode_param,                                                           \
 		.plan = BT_GAP_ASYNC_SCAN_START,                                                   \
@@ -2404,10 +2404,6 @@ int bt_priv_le_scan_start_async(const struct bt_le_scan_param *param, struct bt_
 		.sets_addr = true,
 	};
 
-	if (IS_ENABLED(CONFIG_BT_PRIVACY)) {
-		return -ENOTSUP;
-	}
-
 	if (param == NULL || !valid_le_scan_param(param)) {
 		return -EINVAL;
 	}
@@ -2456,10 +2452,6 @@ int bt_priv_le_scan_stop_async(struct bt_async_op *op)
 		.object = scan_async_object,
 		.sets_addr = true,
 	};
-
-	if (IS_ENABLED(CONFIG_BT_PRIVACY)) {
-		return -ENOTSUP;
-	}
 
 	return bt_async_submit(op, &proc, NULL, 0U);
 }

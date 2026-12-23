@@ -51,19 +51,21 @@
  *
  * <b>Synchronous functions.</b> They do not wait for operations that have not started, but do not
  * get into the middle of one that scans either: bt_le_scan_start(), bt_le_scan_stop() and the
- * functions that create a connection return -EBUSY then. So do bt_le_adv_start() and
- * bt_le_adv_stop() without extended advertising, as the scanner and the advertiser have one random
- * address in common. That also holds in the callbacks of the Host, which are invoked while the
- * operation is carried out, but not in the completion callback of the operation itself. A callback
- * that takes long makes that time longer. A later version may wait in place of returning -EBUSY, so
- * the caller must not hold what a callback of the Host waits for.
+ * functions that create a connection return -EBUSY then. So do bt_le_adv_start() without extended
+ * advertising or with @kconfig{CONFIG_BT_PRIVACY}, bt_le_adv_stop() without either, and
+ * bt_le_oob_get_local() and bt_le_ext_adv_oob_get_local() with privacy, as the scanner and the
+ * advertiser have one random address in common. That also holds in the callbacks of the Host, which
+ * are invoked while the operation is carried out, but not in the completion callback of the
+ * operation itself. A callback that takes long makes that time longer. A later version may wait in
+ * place of returning -EBUSY, so the caller must not hold what a callback of the Host waits for.
  *
  * In the same way, an operation that scans does not start while another thread is in the middle of
  * one of these functions, and what the Host does by itself with the scanner and the initiator is
- * put off for both: for example, the connection to a peer that the scanner has found is created
- * afterwards. The functions for periodic advertising and synchronization, for the identities and
- * for the Filter Accept List are not kept apart from operations: their commands can mix, as those
- * of two synchronous functions in two threads.
+ * put off for both: for example, private addresses are rotated afterwards, and the connection to a
+ * peer that the scanner has found is created then. bt_le_set_rpa_timeout() and the functions for
+ * periodic advertising and synchronization, for the identities and for the Filter Accept List are
+ * not kept apart from operations: their commands can mix, as those of two synchronous functions in
+ * two threads.
  *
  * <b>Completion.</b> The result is 0 or a negative error number. The function tells which. These
  * have the same meaning everywhere:

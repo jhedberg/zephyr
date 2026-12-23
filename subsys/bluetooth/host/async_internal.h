@@ -128,8 +128,9 @@ bool bt_async_is_down(void);
  *
  * Returns -EBUSY if an operation that changes the same object is being started, also when its
  * commands are on their way. object can be NULL to not be refused. The scanner, the initiator and,
- * without extended advertising, the advertiser have one random address in common: with sets_addr,
- * -EBUSY is also returned if an operation that sets that is being started for another one of them.
+ * with privacy or without extended advertising, the advertiser have one random address in common:
+ * with sets_addr, -EBUSY is also returned if an operation that sets that is being started for
+ * another one of them.
  */
 int bt_async_sync_begin(const void *object, bool sets_addr);
 
@@ -137,6 +138,7 @@ int bt_async_sync_begin(const void *object, bool sets_addr);
 #define BT_ASYNC_DEFER_SCAN      BIT(0) /* Has the scanner run as its users want */
 #define BT_ASYNC_DEFER_ID        BIT(1) /* Changes the resolving list, see BT_DEV_ID_PENDING */
 #define BT_ASYNC_DEFER_INITIATOR BIT(2) /* Creates a connection, or goes on with that */
+#define BT_ASYNC_DEFER_RPA       BIT(3) /* Changes the private addresses */
 
 /* The Host is about to do one of these. Returns false if it has to wait for an operation that is
  * being started or, on the Bluetooth workqueue, for a synchronous function that another thread is
@@ -144,6 +146,9 @@ int bt_async_sync_begin(const void *object, bool sets_addr);
  * Otherwise, bt_async_sync_end() follows, as after bt_async_sync_begin(). Called in any thread.
  */
 bool bt_async_host_begin(uint8_t what);
+
+/* What was put off has been done meanwhile */
+void bt_async_host_done(uint8_t what);
 
 /* Does what was put off, on the Bluetooth workqueue */
 void bt_gap_async_deferred(uint8_t what);

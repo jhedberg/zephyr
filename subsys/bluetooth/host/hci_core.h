@@ -679,6 +679,10 @@ struct bt_dev {
 		uint32_t		steps;
 		/* The one of them whose encoder runs */
 		uint16_t		step;
+#if defined(CONFIG_BT_RPA_TIMEOUT_DYNAMIC)
+		/* What the controller is being told */
+		uint16_t		rpa_timeout;
+#endif /* CONFIG_BT_RPA_TIMEOUT_DYNAMIC */
 		uint8_t			own_addr_type;
 		/* The random address to set */
 		bt_addr_t		addr;
