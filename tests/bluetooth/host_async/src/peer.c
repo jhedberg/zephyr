@@ -151,7 +151,9 @@ static uint8_t build_rsp(uint16_t conn_handle, const uint8_t *req, size_t len)
 		return 0U;
 	}
 	case BT_ATT_OP_WRITE_REQ:
-		if (arg == PEER_VAL_HANDLE && len - 3U <= sizeof(peer.val)) {
+		if (arg == PEER_CCC_HANDLE) {
+			peer.ccc = sys_get_le16(&req[3]);
+		} else if (arg == PEER_VAL_HANDLE && len - 3U <= sizeof(peer.val)) {
 			peer.val_len = len - 3U;
 			(void)memcpy(peer.val, &req[3], peer.val_len);
 		} else {
@@ -277,6 +279,16 @@ static void peer_acl_rx(uint16_t handle, bool is_start, const uint8_t *data, uin
 		pdu_rx(handle, sys_le16_to_cpu(hdr->cid), (const uint8_t *)&hdr[1],
 		       sys_le16_to_cpu(hdr->len));
 	}
+}
+
+void peer_notify(uint16_t handle, const void *data, uint16_t len)
+{
+	uint8_t pdu[3U + PEER_VAL_MAX];
+
+	pdu[0] = BT_ATT_OP_NOTIFY;
+	sys_put_le16(PEER_VAL_HANDLE, &pdu[1]);
+	(void)memcpy(&pdu[3], data, len);
+	ctlr_l2cap_rx(handle, BT_L2CAP_CID_ATT, pdu, 3U + len);
 }
 
 void peer_reset(void)

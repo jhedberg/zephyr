@@ -27,6 +27,7 @@
 #include "ctlr.h"
 #include "host/att_internal.h"
 #include "host/conn_internal.h"
+#include "host/keys.h"
 #include "host/l2cap_internal.h"
 #include "peer.h"
 
@@ -50,6 +51,9 @@ static size_t data_len;
 static unsigned int data_cnt;
 static uint16_t handles[8];
 static unsigned int attr_cnt;
+static unsigned int notify_cnt;
+static unsigned int unsubscribed_cnt;
+static unsigned int unsubscribed_seq;
 /* Told the end or an error, or invoked at all if it should not be */
 static unsigned int unexpected_cnt;
 
@@ -61,6 +65,8 @@ static void gatt_before(void *fixture)
 	data_len = 0U;
 	data_cnt = 0U;
 	attr_cnt = 0U;
+	notify_cnt = 0U;
+	unsubscribed_cnt = 0U;
 	unexpected_cnt = 0U;
 	iter = BT_GATT_ITER_CONTINUE;
 	in_data = NULL;
@@ -116,6 +122,25 @@ static uint8_t discover_func(struct bt_conn *c, const struct bt_gatt_attr *attr,
 static void write_func(struct bt_conn *c, uint8_t err, struct bt_gatt_write_params *params)
 {
 	unexpected_cnt++;
+}
+
+static void subscribe_func(struct bt_conn *c, uint8_t err, struct bt_gatt_subscribe_params *params)
+{
+	unexpected_cnt++;
+}
+
+static uint8_t notify_func(struct bt_conn *c, struct bt_gatt_subscribe_params *params,
+			   const void *buf, uint16_t len)
+{
+	if (buf == NULL) {
+		unsubscribed_cnt++;
+		unsubscribed_seq = test_seq_next();
+		return BT_GATT_ITER_STOP;
+	}
+
+	notify_cnt++;
+
+	return iter;
 }
 
 static struct bt_gatt_read_params read_params(void)
@@ -457,6 +482,155 @@ static ZTEST(async_gatt, test_exchange_mtu)
 	zexpect_equal(test_op_wait(&op), -EALREADY);
 }
 
+static struct bt_gatt_subscribe_params sub_params(void)
+{
+	return (struct bt_gatt_subscribe_params){
+		.notify = notify_func,
+		.subscribe = subscribe_func,
+		.value_handle = PEER_VAL_HANDLE,
+		.ccc_handle = PEER_CCC_HANDLE,
+		.value = BT_GATT_CCC_NOTIFY,
+	};
+}
+
+static ZTEST(async_gatt, test_subscribe)
+{
+	struct bt_gatt_subscribe_params params = sub_params();
+	const uint8_t value = 1U;
+	struct test_op op;
+
+	test_op_init(&op);
+
+	zassert_ok(bt_gatt_subscribe_async(conn, &params, &op.op));
+	zexpect_equal(test_op_wait(&op), 0);
+	zexpect_equal(peer.ccc, BT_GATT_CCC_NOTIFY);
+
+	peer_notify(CTLR_HANDLE(0), &value, sizeof(value));
+	test_settle();
+	zexpect_equal(notify_cnt, 1U);
+
+	zassert_ok(bt_gatt_subscribe_async(conn, &params, &op.op));
+	zexpect_equal(test_op_wait(&op), -EALREADY);
+
+	zassert_ok(bt_gatt_unsubscribe_async(conn, &params, &op.op));
+	zexpect_equal(test_op_wait(&op), 0);
+	zexpect_equal(peer.ccc, 0U);
+	zexpect_equal(unsubscribed_cnt, 1U);
+	zexpect_true(unsubscribed_seq < op.seq);
+
+	peer_notify(CTLR_HANDLE(0), &value, sizeof(value));
+	test_settle();
+	zexpect_equal(notify_cnt, 1U);
+
+	zassert_ok(bt_gatt_unsubscribe_async(conn, &params, &op.op));
+	zexpect_equal(test_op_wait(&op), -EINVAL);
+	zexpect_equal(unsubscribed_cnt, 1U);
+}
+
+static ZTEST(async_gatt, test_subscribe_refused)
+{
+	struct bt_gatt_subscribe_params params = sub_params();
+	const uint8_t value = 1U;
+	struct test_op op;
+
+	test_op_init(&op);
+	peer.err = BT_ATT_ERR_AUTHORIZATION;
+
+	zassert_ok(bt_gatt_subscribe_async(conn, &params, &op.op));
+	zexpect_equal(test_op_wait(&op), BT_ATT_ERR_AUTHORIZATION);
+	peer_notify(CTLR_HANDLE(0), &value, sizeof(value));
+	test_settle();
+	zexpect_equal(notify_cnt, 0U);
+	zexpect_equal(unsubscribed_cnt, 0U, "The end of a subscription that there was not");
+}
+
+static ZTEST(async_gatt, test_subscribe_twice)
+{
+	struct bt_gatt_subscribe_params params = sub_params();
+	struct bt_gatt_subscribe_params second_params = sub_params();
+	struct test_op op;
+
+	test_op_init(&op);
+
+	/* The second subscription to a value needs no request, which bt_gatt_subscribe() has no
+	 * way to tell
+	 */
+	zassert_ok(bt_gatt_subscribe_async(conn, &params, &op.op));
+	zexpect_equal(test_op_wait(&op), 0);
+	zassert_ok(bt_gatt_subscribe_async(conn, &second_params, &op.op));
+	zexpect_equal(test_op_wait(&op), 0);
+	zexpect_equal(atomic_get(&peer.req_count), 1);
+
+	zassert_ok(bt_gatt_unsubscribe_async(conn, &params, &op.op));
+	zexpect_equal(test_op_wait(&op), 0);
+	zexpect_equal(atomic_get(&peer.req_count), 1);
+	zassert_ok(bt_gatt_unsubscribe_async(conn, &second_params, &op.op));
+	zexpect_equal(test_op_wait(&op), 0);
+	zexpect_equal(atomic_get(&peer.req_count), 2);
+	zexpect_equal(unsubscribed_cnt, 2U);
+}
+
+static ZTEST(async_gatt, test_subscribe_then_unsubscribe)
+{
+	struct bt_gatt_subscribe_params params = sub_params();
+	struct test_op sub, unsub;
+
+	test_op_init(&sub);
+	test_op_init(&unsub);
+
+	/* The parameters are those of the first one until it completes */
+	zassert_ok(bt_gatt_subscribe_async(conn, &params, &sub.op));
+	zexpect_equal(bt_gatt_unsubscribe_async(conn, &params, &unsub.op), -EBUSY);
+	zexpect_equal(test_op_wait(&sub), 0);
+	zassert_ok(bt_gatt_unsubscribe_async(conn, &params, &unsub.op));
+	zexpect_equal(test_op_wait(&unsub), 0);
+	zexpect_equal(peer.ccc, 0U);
+	zexpect_equal(atomic_get(&peer.req_count), 2);
+}
+
+#if defined(CONFIG_BT_GATT_AUTO_DISCOVER_CCC)
+static ZTEST(async_gatt, test_subscribe_discovers_ccc)
+{
+	struct bt_gatt_subscribe_params params = sub_params();
+	struct bt_gatt_discover_params disc_params = { 0 };
+	struct test_op op;
+
+	test_op_init(&op);
+	params.ccc_handle = BT_GATT_AUTO_DISCOVER_CCC_HANDLE;
+	params.end_handle = PEER_CCC_HANDLE;
+	params.disc_params = &disc_params;
+
+	zassert_ok(bt_gatt_subscribe_async(conn, &params, &op.op));
+	zexpect_equal(test_op_wait(&op), 0);
+	zexpect_equal(peer.ccc, BT_GATT_CCC_NOTIFY);
+	zexpect_equal(params.ccc_handle, PEER_CCC_HANDLE);
+
+	zassert_ok(bt_gatt_unsubscribe_async(conn, &params, &op.op));
+	zexpect_equal(test_op_wait(&op), 0);
+
+	/* No descriptor, and an error while looking for it */
+	params = sub_params();
+	params.ccc_handle = BT_GATT_AUTO_DISCOVER_CCC_HANDLE;
+	params.end_handle = BT_ATT_LAST_ATTRIBUTE_HANDLE;
+	params.value_handle = PEER_SVC2_HANDLE;
+	params.disc_params = &disc_params;
+	zassert_ok(bt_gatt_subscribe_async(conn, &params, &op.op));
+	zexpect_equal(test_op_wait(&op), -ENOENT);
+
+	peer.err = BT_ATT_ERR_AUTHORIZATION;
+	params.value_handle = PEER_VAL_HANDLE;
+	zassert_ok(bt_gatt_subscribe_async(conn, &params, &op.op));
+	zexpect_equal(test_op_wait(&op), BT_ATT_ERR_AUTHORIZATION);
+	peer.err = 0U;
+
+	/* It can be tried again */
+	zassert_ok(bt_gatt_subscribe_async(conn, &params, &op.op));
+	zexpect_equal(test_op_wait(&op), 0);
+	zassert_ok(bt_gatt_unsubscribe_async(conn, &params, &op.op));
+	zexpect_equal(test_op_wait(&op), 0);
+}
+#endif /* CONFIG_BT_GATT_AUTO_DISCOVER_CCC */
+
 /* More requests than the pools of the Host have room for */
 #define MANY (CONFIG_BT_ATT_TX_COUNT * 3)
 
@@ -708,22 +882,22 @@ static ZTEST(async_gatt, test_cancel_exchange_mtu)
 static ZTEST(async_gatt, test_disconnected)
 {
 	struct bt_gatt_read_params params[3] = {read_params(), read_params(), read_params()};
-	struct bt_gatt_write_params write = long_write_params();
-	struct test_op ops[3], write_op, late;
+	struct bt_gatt_subscribe_params sub = sub_params();
+	struct test_op ops[3], sub_op, late;
 
 	ARRAY_FOR_EACH(ops, i) {
 		test_op_init(&ops[i]);
 	}
-	test_op_init(&write_op);
+	test_op_init(&sub_op);
 	test_op_init(&late);
 	peer.is_held = true;
 
-	/* One with the peer, one that waits for the bearer, one in a queue that a write in several
-	 * parts holds up, and that write
+	/* One with the peer, one that waits for the bearer, one in a queue that a subscription
+	 * holds up, and that subscription
 	 */
 	zassert_ok(bt_gatt_read_async(conn, &params[0], &ops[0].op));
 	zassert_ok(bt_gatt_read_async(conn, &params[1], &ops[1].op));
-	zassert_ok(bt_gatt_write_async(conn, &write, &write_op.op));
+	zassert_ok(bt_gatt_subscribe_async(conn, &sub, &sub_op.op));
 	zassert_ok(bt_gatt_read_async(conn, &params[2], &ops[2].op));
 	test_settle();
 
@@ -736,8 +910,9 @@ static ZTEST(async_gatt, test_disconnected)
 		zexpect_equal(ops[i].result, -ENOTCONN);
 		zexpect_true(ops[i].seq < test_conn_events.disconnected_seq);
 	}
-	zexpect_equal(write_op.count, 1U);
-	zexpect_equal(write_op.result, -ENOTCONN);
+	zexpect_equal(sub_op.count, 1U);
+	zexpect_equal(sub_op.result, -ENOTCONN);
+	zexpect_equal(unsubscribed_cnt, 0U);
 
 	/* The connection is not there any more, but its object is */
 	zassert_ok(bt_gatt_read_async(conn, &params[0], &late.op));
@@ -747,6 +922,32 @@ static ZTEST(async_gatt, test_disconnected)
 static int disconnect(struct test_op *op)
 {
 	return bt_conn_disconnect_async(conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN, &op->op);
+}
+
+/* The peer does not respond to a subscribe, which no operation gets past but the one that ends the
+ * connection
+ */
+static ZTEST(async_gatt, test_disconnect_during_subscribe)
+{
+	struct bt_gatt_subscribe_params sub = sub_params();
+	struct bt_gatt_read_params read = read_params();
+	struct test_op sub_op, read_op, disconnect_op;
+
+	test_op_init(&sub_op);
+	test_op_init(&read_op);
+	test_op_init(&disconnect_op);
+	peer.is_held = true;
+
+	zassert_ok(bt_gatt_subscribe_async(conn, &sub, &sub_op.op));
+	zassert_ok(bt_gatt_read_async(conn, &read, &read_op.op));
+	test_settle();
+	zassert_ok(disconnect(&disconnect_op));
+	zexpect_equal(test_op_wait(&disconnect_op), 0);
+	test_settle();
+	zexpect_equal(sub_op.result, -ENOTCONN);
+	zexpect_equal(read_op.result, -ENOTCONN);
+	zexpect_equal(atomic_get(&peer.req_count), 1);
+	zexpect_equal(test_conn_events.disconnected, 1U);
 }
 
 static struct test_op after_ops[3];
@@ -794,13 +995,140 @@ static ZTEST(async_gatt, test_submit_when_disconnected)
 	}
 }
 
+/* The parameters are the caller's when the operation has completed: nothing may refer to them */
+static struct bt_gatt_subscribe_params own_params;
+
+static void own_params_poison(struct test_op *op)
+{
+	(void)memset(&own_params, 0xa5, sizeof(own_params));
+}
+
+static bool own_params_are_poisoned(void)
+{
+	const uint8_t *byte = (const uint8_t *)&own_params;
+
+	for (size_t i = 0U; i < sizeof(own_params); i++) {
+		if (byte[i] != 0xa5U) {
+			return false;
+		}
+	}
+
+	return true;
+}
+
+/* A notification comes before the response to the subscribe, and the application wants no more. The
+ * operation goes on until the peer has been told, and is the last to use the parameters.
+ */
+static ZTEST(async_gatt, test_stop_before_subscribed)
+{
+	const uint8_t value = 1U;
+	struct test_op op;
+
+	test_op_init(&op);
+	op.then = own_params_poison;
+	own_params = sub_params();
+	iter = BT_GATT_ITER_STOP;
+	peer.is_held = true;
+
+	zassert_ok(bt_gatt_subscribe_async(conn, &own_params, &op.op));
+	test_settle();
+	peer_notify(CTLR_HANDLE(0), &value, sizeof(value));
+	test_settle();
+	zexpect_equal(notify_cnt, 1U);
+	zexpect_equal(op.count, 0U, "Completed with a request on its way");
+
+	peer_notify(CTLR_HANDLE(0), &value, sizeof(value));
+	test_settle();
+	zexpect_equal(notify_cnt, 1U, "Told although it has stopped");
+
+	zexpect_true(peer_respond(CTLR_HANDLE(0)));
+	test_settle();
+	zexpect_equal(op.count, 0U, "Completed before the peer was told");
+	zexpect_true(peer_respond(CTLR_HANDLE(0)));
+	zexpect_equal(test_op_wait(&op), -ECANCELED);
+	test_settle();
+	zexpect_equal(peer.ccc, 0U);
+	zexpect_equal(atomic_get(&peer.req_count), 2);
+	zexpect_equal(unsubscribed_cnt, 0U);
+	zexpect_equal(unexpected_cnt, 0U);
+	zexpect_true(own_params_are_poisoned(), "Written after the completion");
+
+	peer_notify(CTLR_HANDLE(0), &value, sizeof(value));
+	test_settle();
+	zexpect_equal(notify_cnt, 1U);
+}
+
+/* The same when the peer has refused the subscription, and when the connection goes */
+static ZTEST(async_gatt, test_stop_before_failure)
+{
+	const uint8_t value = 1U;
+	struct test_op op;
+
+	test_op_init(&op);
+	op.then = own_params_poison;
+	iter = BT_GATT_ITER_STOP;
+	peer.is_held = true;
+	peer.err = BT_ATT_ERR_AUTHORIZATION;
+
+	own_params = sub_params();
+	zassert_ok(bt_gatt_subscribe_async(conn, &own_params, &op.op));
+	test_settle();
+	peer_notify(CTLR_HANDLE(0), &value, sizeof(value));
+	test_settle();
+	zexpect_true(peer_respond(CTLR_HANDLE(0)));
+	zexpect_equal(test_op_wait(&op), -ECANCELED);
+	zexpect_equal(atomic_get(&peer.req_count), 1);
+	zexpect_true(own_params_are_poisoned());
+
+	own_params = sub_params();
+	zassert_ok(bt_gatt_subscribe_async(conn, &own_params, &op.op));
+	test_settle();
+	peer_notify(CTLR_HANDLE(0), &value, sizeof(value));
+	test_settle();
+	ctlr_disconn_complete(CTLR_HANDLE(0), BT_HCI_ERR_CONN_TIMEOUT);
+	zexpect_equal(test_op_wait(&op), -ENOTCONN);
+	test_settle();
+	zexpect_true(own_params_are_poisoned());
+	zexpect_equal(unsubscribed_cnt, 0U);
+}
+
+static void subscribed_func(struct bt_conn *c, uint8_t err, struct bt_gatt_subscribe_params *params)
+{
+}
+
+/* A subscribe of the synchronous function is on its way when the operation has its turn: as with
+ * bt_gatt_unsubscribe(), what counts is that there is no subscription in the end
+ */
+static ZTEST(async_gatt, test_unsubscribe_during_sync_subscribe)
+{
+	struct bt_gatt_subscribe_params params = sub_params();
+	struct test_op op;
+
+	test_op_init(&op);
+	params.subscribe = subscribed_func;
+	peer.is_held = true;
+
+	zassert_ok(bt_gatt_subscribe(conn, &params));
+	test_settle();
+	zassert_ok(bt_gatt_unsubscribe_async(conn, &params, &op.op));
+	test_settle();
+	zexpect_true(peer_respond(CTLR_HANDLE(0)));
+	test_settle();
+	zexpect_true(peer_respond(CTLR_HANDLE(0)));
+	zexpect_equal(test_op_wait(&op), 0);
+	zexpect_equal(peer.ccc, 0U);
+	zexpect_equal(unsubscribed_cnt, 1U);
+	zexpect_true(unsubscribed_seq < op.seq);
+}
+
 /* The parameters are those of an operation: every synchronous function refuses them, and changes
  * nothing. Here the request waits for the bearer, so there is something to change.
  */
 static ZTEST(async_gatt, test_params_of_operation)
 {
-	struct bt_gatt_read_params params = read_params();
+	struct bt_gatt_subscribe_params params = sub_params();
 	struct bt_gatt_read_params read = read_params();
+	const uint8_t value = 1U;
 	struct test_op first, op, second;
 
 	test_op_init(&first);
@@ -809,21 +1137,34 @@ static ZTEST(async_gatt, test_params_of_operation)
 	peer.is_held = true;
 
 	zassert_ok(bt_gatt_read_async(conn, &read, &first.op));
-	zassert_ok(bt_gatt_read_async(conn, &params, &op.op));
+	zassert_ok(bt_gatt_subscribe_async(conn, &params, &op.op));
 	test_settle();
 
+	zexpect_equal(bt_gatt_unsubscribe(conn, &params), -EBUSY);
+	zexpect_equal(bt_gatt_subscribe(conn, &params), -EBUSY);
+	zexpect_equal(bt_gatt_resubscribe(BT_ID_DEFAULT, bt_conn_get_dst(conn), &params), -EBUSY);
 	bt_gatt_cancel(conn, &params);
-	zexpect_equal(bt_gatt_read(conn, &params), -EBUSY);
+	zexpect_equal(params.value, BT_GATT_CCC_NOTIFY);
 
 	/* Nor can another operation have them */
-	zexpect_equal(bt_gatt_read_async(conn, &params, &second.op), -EBUSY);
+	zexpect_equal(bt_gatt_unsubscribe_async(conn, &params, &second.op), -EBUSY);
+	zexpect_equal(bt_gatt_read(conn, &read), -EBUSY);
+	zexpect_equal(bt_gatt_read_async(conn, &read, &second.op), -EBUSY);
 
 	peer.is_held = false;
 	zexpect_true(peer_respond(CTLR_HANDLE(0)));
 	zexpect_equal(test_op_wait(&first), 0);
 	zexpect_equal(test_op_wait(&op), 0);
+	test_settle();
+	zexpect_equal(peer.ccc, BT_GATT_CCC_NOTIFY);
 	zexpect_equal(second.count, 0U);
-	zexpect_equal(data_cnt, 2U);
+	zexpect_equal(unsubscribed_cnt, 0U);
+	peer_notify(CTLR_HANDLE(0), &value, sizeof(value));
+	test_settle();
+	zexpect_equal(notify_cnt, 1U);
+
+	zassert_ok(bt_gatt_unsubscribe_async(conn, &params, &op.op));
+	zexpect_equal(test_op_wait(&op), 0);
 }
 
 static uint8_t sync_read_func(struct bt_conn *c, uint8_t err, struct bt_gatt_read_params *params,
@@ -840,10 +1181,12 @@ static uint8_t sync_read_func(struct bt_conn *c, uint8_t err, struct bt_gatt_rea
 static ZTEST(async_gatt, test_params_of_sync_procedure)
 {
 	struct bt_gatt_read_params read = read_params();
+	struct bt_gatt_subscribe_params sub = sub_params();
 	struct test_op op;
 
 	test_op_init(&op);
 	read.func = sync_read_func;
+	sub.subscribe = NULL;
 	peer.is_held = true;
 
 	zassert_ok(bt_gatt_read(conn, &read));
@@ -853,6 +1196,18 @@ static ZTEST(async_gatt, test_params_of_sync_procedure)
 	zexpect_true(peer_respond(CTLR_HANDLE(0)));
 	test_settle();
 	zexpect_equal(data_cnt, 1U);
+
+	test_op_init(&op);
+	zassert_ok(bt_gatt_subscribe(conn, &sub));
+	zassert_ok(bt_gatt_subscribe_async(conn, &sub, &op.op));
+	zexpect_equal(test_op_wait(&op), -EALREADY);
+	peer.is_held = false;
+	zexpect_true(peer_respond(CTLR_HANDLE(0)));
+	test_settle();
+	zexpect_equal(peer.ccc, BT_GATT_CCC_NOTIFY);
+
+	zassert_ok(bt_gatt_unsubscribe_async(conn, &sub, &op.op));
+	zexpect_equal(test_op_wait(&op), 0);
 }
 
 static struct bt_gatt_discover_params chain_params;
@@ -1224,6 +1579,60 @@ static ZTEST(async_gatt, test_long_write_loses_bearer)
 	}
 }
 
+/* The subscriptions to a bonded peer outlive the connection, if they are not volatile */
+static ZTEST(async_gatt, test_bonded_peer_returns)
+{
+	struct bt_gatt_subscribe_params params = sub_params();
+	struct bt_gatt_subscribe_params volatile_params = sub_params();
+	const bt_addr_le_t addr = *bt_conn_get_dst(conn);
+	const uint8_t value = 1U;
+	struct test_op op;
+
+	test_op_init(&op);
+	zassert_not_null(bt_keys_get_type(BT_KEYS_LTK_P256, BT_ID_DEFAULT, &addr));
+	atomic_set_bit(volatile_params.flags, BT_GATT_SUBSCRIBE_FLAG_VOLATILE);
+
+	zassert_ok(bt_gatt_subscribe_async(conn, &params, &op.op));
+	zexpect_equal(test_op_wait(&op), 0);
+	zassert_ok(bt_gatt_subscribe_async(conn, &volatile_params, &op.op));
+	zexpect_equal(test_op_wait(&op), 0);
+
+	ctlr_disconn_complete(CTLR_HANDLE(0), BT_HCI_ERR_CONN_TIMEOUT);
+	test_settle();
+	zexpect_equal(unsubscribed_cnt, 1U);
+	(void)memset(&volatile_params, 0xa5, sizeof(volatile_params));
+	bt_conn_drop(&conn);
+
+	conn = test_connect(0U);
+	peer_notify(CTLR_HANDLE(0), &value, sizeof(value));
+	test_settle();
+	zexpect_equal(notify_cnt, 1U);
+	zassert_ok(bt_gatt_subscribe_async(conn, &params, &op.op));
+	zexpect_equal(test_op_wait(&op), -EALREADY);
+
+	zassert_ok(bt_unpair(BT_ID_DEFAULT, &addr));
+	zexpect_equal(unsubscribed_cnt, 2U);
+}
+
+/* bt_unpair() ends the subscription before the peer has responded, and tells that once */
+static ZTEST(async_gatt, test_unpair_during_subscribe)
+{
+	struct bt_gatt_subscribe_params params = sub_params();
+	struct test_op op;
+
+	test_op_init(&op);
+	ctlr_hold_disconn(true);
+	peer.is_held = true;
+
+	zassert_ok(bt_gatt_subscribe_async(conn, &params, &op.op));
+	test_settle();
+	zassert_ok(bt_unpair(BT_ID_DEFAULT, bt_conn_get_dst(conn)));
+	zexpect_equal(unsubscribed_cnt, 1U);
+	ctlr_disconn_complete(CTLR_HANDLE(0), BT_HCI_ERR_LOCALHOST_TERM_CONN);
+	zexpect_equal(test_op_wait(&op), -ENOTCONN);
+	zexpect_equal(unsubscribed_cnt, 1U);
+}
+
 ZTEST_SUITE(async_gatt, NULL, NULL, gatt_before, gatt_after, NULL);
 
 static uint8_t sync_long_value[LONG_LEN];
@@ -1276,4 +1685,46 @@ static ZTEST(async_gatt, test_long_write_during_sync)
 	zexpect_equal(test_op_wait(&op), 0);
 	test_settle();
 	zexpect_equal(written_cnt, CONFIG_BT_ATT_TX_COUNT);
+}
+
+/* The application has subscribed, and submits that once more with the same parameters. Before it is
+ * the turn of the operation, it stops the subscription in the callback for a notification.
+ */
+static ZTEST(async_gatt, test_stop_before_second_subscribe)
+{
+	/* One of the two lasts until the connection goes */
+	static struct bt_gatt_subscribe_params params, other_params;
+	const uint8_t value = 0x5aU;
+	struct test_op op, other_op;
+
+	test_op_init(&op);
+	test_op_init(&other_op);
+	params = sub_params();
+	/* The Host unsubscribes with the synchronous function, whose result nobody asks for */
+	params.subscribe = NULL;
+	other_params = sub_params();
+	zassert_ok(bt_gatt_subscribe_async(conn, &params, &op.op));
+	zexpect_equal(test_op_wait(&op), 0);
+
+	/* The one ahead of it is a subscription to something else, which waits for the peer */
+	peer.is_held = true;
+	other_params.value_handle = PEER_CHRC_HANDLE;
+	zassert_ok(bt_gatt_subscribe_async(conn, &other_params, &other_op.op));
+	zassert_ok(bt_gatt_subscribe_async(conn, &params, &op.op));
+	test_settle();
+
+	iter = BT_GATT_ITER_STOP;
+	peer_notify(CTLR_HANDLE(0), &value, sizeof(value));
+	test_settle();
+	zexpect_equal(notify_cnt, 1U);
+
+	peer.is_held = false;
+	zexpect_true(peer_respond(CTLR_HANDLE(0)));
+	zexpect_equal(test_op_wait(&op), -ECANCELED);
+	test_settle();
+	zexpect_equal(unsubscribed_cnt, 1U);
+
+	peer_notify(CTLR_HANDLE(0), &value, sizeof(value));
+	test_settle();
+	zexpect_equal(notify_cnt, 1U, "Told although it has stopped");
 }

@@ -36,6 +36,7 @@ static struct bt_conn *conns[CONFIG_BT_MAX_CONN];
 static struct {
 	struct bt_gatt_read_params read;
 	struct bt_gatt_write_params write;
+	struct bt_gatt_subscribe_params sub;
 	struct bt_gatt_discover_params discover;
 	struct bt_gatt_read_params last_read;
 } params[CONFIG_BT_MAX_CONN];
@@ -43,6 +44,7 @@ static struct {
 enum {
 	OP_READ,
 	OP_WRITE,
+	OP_SUBSCRIBE,
 	OP_DISCOVER,
 	OP_LAST_READ,
 	OP_DISCONNECT,
@@ -65,6 +67,12 @@ static uint8_t discover_func(struct bt_conn *conn, const struct bt_gatt_attr *at
 	return BT_GATT_ITER_CONTINUE;
 }
 
+static uint8_t notify_func(struct bt_conn *conn, struct bt_gatt_subscribe_params *p,
+			   const void *data, uint16_t len)
+{
+	return BT_GATT_ITER_CONTINUE;
+}
+
 /* Submits one operation of each kind on a connection, without waiting for any of them */
 static void submit_all(unsigned int idx, bool with_disconnect)
 {
@@ -77,6 +85,12 @@ static void submit_all(unsigned int idx, bool with_disconnect)
 		.handle = PEER_VAL_HANDLE,
 		.data = value,
 		.length = sizeof(value),
+	};
+	params[idx].sub = (struct bt_gatt_subscribe_params){
+		.notify = notify_func,
+		.value_handle = PEER_VAL_HANDLE,
+		.ccc_handle = PEER_CCC_HANDLE,
+		.value = BT_GATT_CCC_NOTIFY,
 	};
 	params[idx].discover = (struct bt_gatt_discover_params){
 		.func = discover_func,
@@ -92,6 +106,8 @@ static void submit_all(unsigned int idx, bool with_disconnect)
 
 	zassert_ok(bt_gatt_read_async(conns[idx], &params[idx].read, &ops[idx][OP_READ].op));
 	zassert_ok(bt_gatt_write_async(conns[idx], &params[idx].write, &ops[idx][OP_WRITE].op));
+	zassert_ok(bt_gatt_subscribe_async(conns[idx], &params[idx].sub,
+					   &ops[idx][OP_SUBSCRIBE].op));
 	zassert_ok(bt_gatt_discover_async(conns[idx], &params[idx].discover,
 					  &ops[idx][OP_DISCOVER].op));
 	zassert_ok(bt_gatt_read_async(conns[idx], &params[idx].last_read,
@@ -222,6 +238,11 @@ static ZTEST(async_hostile, test_disable_at_every_stage)
 
 		zassert_ok(bt_disable());
 		check_all(0U, false, -EHOSTDOWN, stage);
+
+		if (ops[0][OP_SUBSCRIBE].result == 0) {
+			/* The Host has the subscription until its callback has been told */
+			test_settle();
+		}
 
 		/* What the operations have used is gone */
 		(void)memset(ops, 0xa5, sizeof(ops));

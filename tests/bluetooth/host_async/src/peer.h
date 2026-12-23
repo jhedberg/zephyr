@@ -36,6 +36,8 @@ struct peer_state {
 	/* The value of the characteristic, zeroes and with the length of a short read at first */
 	uint8_t val[PEER_VAL_MAX];
 	size_t val_len;
+	/* What was written to the CCC descriptor last */
+	uint16_t ccc;
 	/* ATT_MTU that the peer supports */
 	uint16_t mtu;
 
@@ -69,6 +71,9 @@ extern struct peer_state peer;
  * none: a response that nobody has asked for would make the Host disconnect.
  */
 bool peer_respond(uint16_t handle);
+
+/* A notification of the characteristic */
+void peer_notify(uint16_t handle, const void *data, uint16_t len);
 
 void peer_reset(void);
 
