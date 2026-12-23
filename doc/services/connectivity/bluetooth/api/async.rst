@@ -94,6 +94,10 @@ change that, and neither does :c:func:`bt_async_cancel`, which only asks for an
 early end. An operation on the stack is therefore only for a function that waits
 until it has completed.
 
+What the parameters of a GATT procedure point to is borrowed as well. Macros such as
+:c:macro:`BT_UUID_HRS` make a UUID that is gone when the function returns that uses them:
+use a static :c:struct:`bt_uuid_16` instead.
+
 Order
 *****
 
@@ -155,6 +159,8 @@ API Reference
 *************
 
 .. doxygengroup:: bt_async
+
+.. doxygengroup:: bt_gatt_client_async
 
 The functions that scan, advertise and create connections are described with the
 synchronous ones, in :ref:`bt_gap` and :ref:`bluetooth_connection_mgmt`.
