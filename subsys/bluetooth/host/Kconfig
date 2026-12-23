@@ -96,6 +96,20 @@ config BT_TX_PROCESSOR_STACK_SIZE
 	  and how many host features are enabled. One might try to decrease it to save RAM,
 	  or increase it if there are stack overflows.
 
+config BT_ASYNC_API
+	bool "Asynchronous operations [EXPERIMENTAL]"
+	depends on BT_HCI_HOST && BT_CONN
+	select EXPERIMENTAL
+	help
+	  Provide the functions whose names end in _async, which start an
+	  operation of the Host and return without waiting for it. The
+	  operation is kept in memory of the application, which is told of its
+	  completion through a callback. They are alternatives to the
+	  synchronous functions.
+
+	  If the Controller stops responding, a synchronous function can
+	  return -ETIMEDOUT instead of raising an assertion.
+
 config BT_CONN_TX_NOTIFY_WQ
 	bool "Use a separate workqueue for connection TX notify processing [EXPERIMENTAL]"
 	depends on BT_CONN_TX

@@ -11,6 +11,7 @@
 
 #include <zephyr/autoconf.h>
 #include <zephyr/bluetooth/addr.h>
+#include <zephyr/bluetooth/async.h>
 #include <zephyr/bluetooth/bluetooth.h>
 #include <zephyr/bluetooth/conn.h>
 #include <zephyr/bluetooth/hci_types.h>
@@ -618,6 +619,25 @@ struct bt_dev {
 		/* Index into init_stages in hci_core.c */
 		uint8_t stage;
 	} enabling;
+
+#if defined(CONFIG_BT_ASYNC_API)
+	/* The asynchronous operations of the application, see async_internal.h */
+	struct {
+		/* Protects the members below except the work item, and the private members of the
+		 * operations
+		 */
+		struct k_spinlock	lock;
+		/* The operations that have been accepted and not handed back, in that order */
+		sys_slist_t		ops;
+		/* Whether operations are accepted, see async.c */
+		uint8_t			state;
+		/* A completion callback is being invoked */
+		bool			is_delivering;
+		/* Carries them out and hands them back, on the Bluetooth workqueue */
+		struct k_work		work;
+	} async;
+
+#endif /* CONFIG_BT_ASYNC_API */
 
 #if defined(CONFIG_BT_HCI_VS)
 	/* What bt_enable() finds out about the vendor HCI extensions of the

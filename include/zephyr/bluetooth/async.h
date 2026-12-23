@@ -1,0 +1,217 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 Silicon Laboratories Inc.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/**
+ * @file
+ * @brief Asynchronous Bluetooth operations
+ */
+
+#ifndef ZEPHYR_INCLUDE_BLUETOOTH_ASYNC_H_
+#define ZEPHYR_INCLUDE_BLUETOOTH_ASYNC_H_
+
+/**
+ * @brief Asynchronous Bluetooth operations
+ *
+ * @defgroup bt_async Asynchronous operations
+ * @ingroup bluetooth
+ * @since 4.6
+ * @version 0.1.0
+ *
+ * The functions of the Host whose names end in @c _async start an operation and return without
+ * waiting for it. They need @kconfig{CONFIG_BT_ASYNC_API}, and take a struct bt_async_op as their
+ * last argument, which the caller owns and in which the Host keeps all that the operation needs.
+ * The rules below are the same for all of them.
+ *
+ * <b>Submission.</b> Such a function may be called from any thread, which includes the callbacks
+ * of the Host, the completion callback of another operation and work items, but not from an
+ * interrupt handler. It neither waits nor allocates. It judges its arguments alone, and returns one
+ * of these values:
+ *
+ * - 0: The operation is accepted. It completes exactly once, whatever happens to it.
+ * - -EINVAL: An argument is invalid, or the @c done member of the operation is NULL.
+ * - -EBUSY: The operation is in progress.
+ * - -EHOSTDOWN: Bluetooth is not enabled, is being disabled, or the Controller has stopped
+ *   responding.
+ * - -ENOTSUP: The type of the object does not support the operation.
+ *
+ * A call that returns an error changes nothing, and no completion follows. What depends on the
+ * state of the Host, of an object or of the peer, such as a connection that is gone, is not judged
+ * by the call but when the turn of the operation has come, and is its result.
+ *
+ * <b>Order.</b> An operation that is accepted after a disconnect of the same connection waits until
+ * that has completed, and is judged by the state that it finds then, also if the disconnect has
+ * failed. Operations for different connections do not depend on each other.
+ *
+ * <b>Completion.</b> The result is 0 or a negative error number. The function tells which. These
+ * have the same meaning everywhere:
+ *
+ * - -ECANCELED: bt_async_cancel() has ended the operation. What it was for has not happened, and
+ *   will not.
+ * - -EINPROGRESS: bt_async_cancel() has ended the operation when what it was for could not be
+ *   stopped any more. That goes on without the operation.
+ * - -EHOSTDOWN: bt_disable() ended the operation, or the Controller has stopped responding. In the
+ *   second case nothing works before bt_disable() and bt_enable() have been called, and a
+ *   synchronous function that waits for a command in a thread of the application raises an
+ *   assertion, as it does without operations.
+ *
+ * The completion comes before the callbacks for what it leads to that the function names. Any other
+ * callback can come first.
+ *
+ * All operations of a connection complete before its bt_conn_cb.disconnected callback, also those
+ * that completion callbacks submit when it is gone: the application can release there the memory
+ * that they are in. That is not so for one that another thread submits at that time, such as a work
+ * item or the main thread, which can complete after the callback. An application that releases its
+ * operations in the callback makes sure that there is no such thread. As the Host waits for the
+ * last operation, a completion callback must not answer every completion, whatever the result is,
+ * with another operation for the connection.
+ *
+ * <b>Being told.</b> The completion callback of an operation, bt_async_op.done, is invoked as other
+ * callbacks of the Host are, see
+ * @rstref{Callback execution contexts <bluetooth_callback_contexts>}. What a completion callback
+ * can depend on, and what not, is described with @ref bt_async_done_t.
+ *
+ * <b>Lifetime.</b> From a call that returned 0 until the completion, the operation belongs to the
+ * Host: it must stay where it is and must not be changed. Nothing else ends this, neither a cancel
+ * nor a timeout of the caller. The operation belongs to the caller again when the completion
+ * callback is invoked, and the callback can submit it again or free it.
+ *
+ * <b>bt_disable().</b> No operation is accepted from the time that bt_disable() has started to
+ * tear down the Host. When it has returned with success, every operation has its result. Called
+ * from a thread of the application, it has also waited for the completion callbacks to return, so
+ * all operations belong to their owners, and the caller must not hold what the callbacks wait for.
+ * Called from a callback of the Host or from a work item, it may not be able to wait for them: an
+ * operation whose callback has not been invoked yet still belongs to the Host then.
+ *
+ * If bt_disable() fails before the Host has been torn down, for example because the Controller
+ * refuses to be reset, the operations stay in progress. It has discarded what the Host had received
+ * and not handled yet: an operation that was waiting for that only completes when bt_disable() is
+ * called again and succeeds. If bt_disable() fails because the HCI driver cannot be closed, which
+ * comes last, the operations have completed with -EHOSTDOWN, and none is accepted before
+ * bt_disable() and bt_enable() have succeeded.
+ * @{
+ */
+
+#include <stdint.h>
+
+#include <zephyr/kernel.h>
+#include <zephyr/sys/slist.h>
+#include <zephyr/sys/util.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Circular: bt_async_done_t takes a pointer to the operation, which has a bt_async_done_t */
+struct bt_async_op;
+
+/** @brief Completion callback of an asynchronous operation.
+ *
+ *  Invoked once for each time that the operation was accepted. The operation belongs to the caller
+ *  again: the callback can submit it again, submit others, or release the memory that it is in.
+ *  It can be invoked before the call that submitted the operation has returned.
+ *
+ *  It is a callback of the Host like the others, and may block under the conditions that
+ *  @rstref{Callback execution contexts <bluetooth_callback_contexts>} describes. It must not wait
+ *  for anything that takes another callback or completion of the Host.
+ *
+ *  Which thread invokes it is not part of the API and may change, and so its priority and its
+ *  stack. Nor does an application depend on the Host doing nothing else until the callback has
+ *  returned.
+ *
+ *  Completion callbacks are invoked one at a time. The next one waits until the callback has
+ *  returned, and so does every callback that comes after it in the order that @ref bt_async
+ *  describes.
+ *
+ *  @param op     The operation. CONTAINER_OF() finds the object that it is part of.
+ *  @param result Result of the operation: 0 or a negative error number.
+ */
+typedef void (*bt_async_done_t)(struct bt_async_op *op, int result);
+
+/** @cond INTERNAL_HIDDEN */
+/* The size, in words, of the arguments that a function keeps in the operation. The structures are
+ * in the source files of the functions.
+ */
+#define BT_PRIV_ASYNC_ARG_WORDS DIV_ROUND_UP(4, sizeof(uintptr_t))
+/** @endcond */
+
+/** @brief Asynchronous operation.
+ *
+ *  Its owner initializes it once, before the first use, with BT_ASYNC_OP_DEFINE(),
+ *  BT_ASYNC_OP_INIT() or bt_async_op_init(). The same operation can then be used again and again,
+ *  for different functions and objects, but only for one at a time. It must not be moved or copied
+ *  while it is in progress.
+ */
+struct bt_async_op {
+	/** Completion callback. Not to be changed while the operation is in progress. */
+	bt_async_done_t done;
+
+	/** @cond INTERNAL_HIDDEN */
+	struct {
+		sys_snode_t node;
+		const struct bt_async_proc *proc;
+		/* The connection that the operation is for, or NULL */
+		struct bt_conn *conn;
+		int16_t result;
+		uint8_t state;
+		uint8_t flags;
+		uintptr_t args[BT_PRIV_ASYNC_ARG_WORDS];
+	} _priv;
+	/** @endcond */
+};
+
+/** @brief Initializer of an asynchronous operation.
+ *
+ *  For one that is a part of a static object, for example.
+ *
+ *  @param _done Completion callback, a @ref bt_async_done_t.
+ */
+#define BT_ASYNC_OP_INIT(_done) { .done = (_done) }
+
+/** @brief Define and initialize an asynchronous operation.
+ *
+ *  @code{.c}
+ *  static BT_ASYNC_OP_DEFINE(op, op_done);
+ *  @endcode
+ *
+ *  @param _name Name of the struct bt_async_op.
+ *  @param _done Completion callback, a @ref bt_async_done_t.
+ */
+#define BT_ASYNC_OP_DEFINE(_name, _done) struct bt_async_op _name = BT_ASYNC_OP_INIT(_done)
+
+/** @brief Initialize an asynchronous operation.
+ *
+ *  For one that is a part of an object that the application allocates, for example. Not to be
+ *  called while the operation is in progress.
+ *
+ *  @param op   Operation.
+ *  @param done Completion callback.
+ */
+void bt_async_op_init(struct bt_async_op *op, bt_async_done_t done);
+
+/** @brief Cancel an asynchronous operation.
+ *
+ *  A request, which can come too late. The operation completes in either case, and its result
+ *  tells: -ECANCELED or -EINPROGRESS as described for all operations, or what it would have been
+ *  without the cancel. An operation that has not started is not started any more. For one that
+ *  has, the function that it was submitted with documents what a cancel does, and what the
+ *  operation can still wait for.
+ *
+ *  Nothing happens to an operation that is not in progress. The caller makes sure that the
+ *  operation has not been released, and that it has not been submitted again since the caller
+ *  decided to cancel it, as this call would then cancel the new one.
+ *
+ *  Can be called from any context.
+ *
+ *  @param op The operation.
+ */
+void bt_async_cancel(struct bt_async_op *op);
+
+#ifdef __cplusplus
+}
+#endif
+
+/** @} */
+
+#endif /* ZEPHYR_INCLUDE_BLUETOOTH_ASYNC_H_ */

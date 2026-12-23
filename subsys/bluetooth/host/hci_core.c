@@ -48,6 +48,7 @@
 
 #include "addr_internal.h"
 #include "adv.h"
+#include "async_internal.h"
 #include "classic/br.h"
 #include "common/hci_common_internal.h"
 #include "common/bt_str.h"
@@ -185,6 +186,9 @@ struct bt_dev bt_dev = {
 #endif
 	.hci = BT_HCI_DEV,
 	.lock = Z_MUTEX_INITIALIZER(bt_dev.lock),
+#if defined(CONFIG_BT_ASYNC_API)
+	.async.work = Z_WORK_INITIALIZER(bt_async_work_handler),
+#endif /* CONFIG_BT_ASYNC_API */
 };
 
 void bt_dev_lock(void)
@@ -1300,6 +1304,11 @@ static void cmd_deadline_expired(struct k_timer *timer)
 
 	k_spin_unlock(&bt_dev.cmd_lock, key);
 
+	if (IS_ENABLED(CONFIG_BT_ASYNC_API)) {
+		/* Before the operation that waits for the command goes on */
+		bt_async_down();
+	}
+
 	if (sent != NULL) {
 		opcode = cmd(sent)->opcode;
 		cmd_complete_local(sent, -ETIMEDOUT);
@@ -1985,7 +1994,9 @@ static bool close_silent_transport(void)
  * command of a synchronous sender was outstanding or still queued. The policy
  * is to assert, except for a Controller that has sent nothing during
  * bt_enable(): it may be missing rather than broken, and bt_enable() fails
- * instead.
+ * instead. With CONFIG_BT_ASYNC_API, a sender on the Bluetooth workqueue fails
+ * as well: that is where the operations of the application are carried out,
+ * which complete with an error.
  *
  * Return true if the sender is to fail with -ETIMEDOUT.
  */
@@ -2001,6 +2012,10 @@ static bool cmd_sync_gave_up(uint16_t opcode, int err)
 
 	if (close_silent_transport()) {
 		LOG_ERR("No response from the Controller, command opcode 0x%04x timeout", opcode);
+		return true;
+	}
+
+	if (IS_ENABLED(CONFIG_BT_ASYNC_API) && bt_is_work_thread()) {
 		return true;
 	}
 
@@ -7224,6 +7239,10 @@ void bt_finalize_init(int err)
 		 * ready, never in between.
 		 */
 		atomic_set_bit(bt_dev.flags, BT_DEV_READY);
+
+		if (IS_ENABLED(CONFIG_BT_ASYNC_API)) {
+			bt_async_open();
+		}
 	}
 
 	atomic_clear_bit(bt_dev.flags, BT_DEV_ENABLING);
@@ -7450,6 +7469,10 @@ int bt_disable(void)
 		return -ENOSYS;
 	}
 
+	if (IS_ENABLED(CONFIG_BT_ASYNC_API)) {
+		bt_async_close();
+	}
+
 	/* Clear BT_DEV_READY before disabling HCI link. It is not set if
 	 * bt_enable() failed after opening the transport, in which case a
 	 * failed disable must not set it either.
@@ -7517,12 +7540,22 @@ int bt_disable(void)
 				atomic_set_bit(bt_dev.flags, BT_DEV_READY);
 				/* Resume sending the data that was held back */
 				bt_tx_irq_raise();
+
+				if (IS_ENABLED(CONFIG_BT_ASYNC_API) &&
+				    !atomic_test_bit(bt_dev.flags, BT_DEV_CMD_FAILED)) {
+					bt_async_open();
+				}
 			}
 			atomic_clear_bit(bt_dev.flags, BT_DEV_DISABLING);
 			return err;
 		}
 
 		hci_reset_complete();
+	}
+
+	if (IS_ENABLED(CONFIG_BT_ASYNC_API)) {
+		/* There is no way back: the operations end with -EHOSTDOWN from here on */
+		bt_async_down();
 	}
 
 	/* Tear down the connections only after the controller has been reset:
@@ -7563,6 +7596,10 @@ int bt_disable(void)
 	/* The closed transport refuses the operations from here on */
 	cmd_ops_hold(false);
 	bt_dev_unlock();
+
+	if (IS_ENABLED(CONFIG_BT_ASYNC_API)) {
+		bt_async_abort_all();
+	}
 
 	err = bt_hci_close(bt_dev.hci);
 	if (err) {
