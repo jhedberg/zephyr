@@ -62,7 +62,10 @@ static atomic_t is_send_blocked;
 
 struct ctlr_cmd_script ctlr_script;
 
-static void *ctlr_evt_create(struct net_buf **buf, uint8_t evt, uint8_t len)
+ctlr_cmd_fn ctlr_on_cmd;
+static struct net_buf *held_rsp;
+
+void *ctlr_evt_create(struct net_buf **buf, uint8_t evt, uint8_t len)
 {
 	struct bt_hci_evt_hdr *hdr;
 
@@ -74,7 +77,7 @@ static void *ctlr_evt_create(struct net_buf **buf, uint8_t evt, uint8_t len)
 	return memset(net_buf_add(*buf, len), 0, len);
 }
 
-static void *ctlr_meta_create(struct net_buf **buf, uint8_t subevent, uint8_t len)
+void *ctlr_meta_create(struct net_buf **buf, uint8_t subevent, uint8_t len)
 {
 	struct bt_hci_evt_le_meta_event *meta;
 
@@ -84,7 +87,7 @@ static void *ctlr_meta_create(struct net_buf **buf, uint8_t subevent, uint8_t le
 	return &meta[1];
 }
 
-static void ctlr_evt_send(struct net_buf *evt)
+void ctlr_evt_send(struct net_buf *evt)
 {
 	k_fifo_put(&rx_fifo, evt);
 }
@@ -170,6 +173,37 @@ static void rp_fill(uint16_t opcode, uint8_t *rp)
 	}
 }
 
+/* The model of a suite says what becomes of the command */
+static int cmd_model(uint16_t opcode, const struct net_buf *cmd)
+{
+	struct net_buf *evt;
+	struct ctlr_rsp rsp = {
+		.rp = cmd_complete(&evt, opcode),
+	};
+	int err;
+
+	rp_fill(opcode, rsp.rp);
+	err = ctlr_on_cmd(opcode, cmd->data, (uint8_t)cmd->len, &rsp);
+	rsp.rp[0] = rsp.status;
+
+	if (err != 0) {
+		net_buf_unref(evt);
+	} else if (rsp.is_held) {
+		held_rsp = evt;
+	} else {
+		ctlr_evt_send(evt);
+	}
+
+	return err;
+}
+
+void ctlr_release(void)
+{
+	if (held_rsp != NULL) {
+		ctlr_evt_send(net_buf_take(&held_rsp));
+	}
+}
+
 /* Returns an error if the driver does not send the command */
 static int cmd_handle(struct net_buf *cmd)
 {
@@ -203,6 +237,10 @@ static int cmd_handle(struct net_buf *cmd)
 	if (opcode == BT_HCI_OP_HOST_NUM_COMPLETED_PACKETS) {
 		/* Has no response */
 		return 0;
+	}
+
+	if (ctlr_on_cmd != NULL) {
+		return cmd_model(opcode, cmd);
 	}
 
 	if (opcode == BT_HCI_OP_DISCONNECT) {
@@ -271,6 +309,7 @@ static int driver_close(const struct device *hci)
 
 	/* Nothing of an earlier session reaches the next one */
 	net_buf_fifo_purge(&rx_fifo);
+	net_buf_drop(&held_rsp);
 
 	return 0;
 }

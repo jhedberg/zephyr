@@ -12,6 +12,7 @@
 
 #include <zephyr/autoconf.h>
 #include <zephyr/bluetooth/addr.h>
+#include <zephyr/net_buf.h>
 #include <zephyr/sys/atomic.h>
 
 /* A Controller for the Host under test. What it sends reaches the Host from the receive thread
@@ -45,6 +46,31 @@ extern struct ctlr_cmd_script ctlr_script;
 
 /* Responds to the scripted command, which the Controller has got */
 void ctlr_script_respond(void);
+
+/* The response to a command */
+struct ctlr_rsp {
+	/* The status, a success if it is not changed */
+	uint8_t status;
+	/* The return parameters, which begin with the status: as without a model at first */
+	uint8_t *rp;
+	/* The response waits for ctlr_release() */
+	bool is_held;
+};
+
+/* The model that a suite has of what the commands are about: called in the thread that sends, for
+ * each command that the test does not script. Returns an error for one that the driver does not
+ * send.
+ */
+typedef int (*ctlr_cmd_fn)(uint16_t opcode, const uint8_t *param, uint8_t len,
+			   struct ctlr_rsp *rsp);
+extern ctlr_cmd_fn ctlr_on_cmd;
+
+void ctlr_release(void);
+
+/* For the events of a model: creates one, returns its parameters, which are zeroes, and sends it */
+void *ctlr_evt_create(struct net_buf **buf, uint8_t evt, uint8_t len);
+void *ctlr_meta_create(struct net_buf **buf, uint8_t subevent, uint8_t len);
+void ctlr_evt_send(struct net_buf *evt);
 
 /* An LE Connection Complete event of a connection in the peripheral role */
 void ctlr_le_conn_complete(uint16_t handle, const bt_addr_le_t *peer);

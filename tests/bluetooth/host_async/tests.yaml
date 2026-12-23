@@ -15,6 +15,13 @@ common:
 
 tests:
   bluetooth.host_async: {}
+  # Mesh does not compile for 64 bits
+  bluetooth.host_async.mesh:
+    platform_exclude: native_sim/native/64
+    extra_configs:
+      - CONFIG_BT_OBSERVER=y
+      - CONFIG_BT_MESH=y
+      - CONFIG_BT_EXT_ADV=n
   bluetooth.host_async.build.central:
     build_only: true
     extra_configs:

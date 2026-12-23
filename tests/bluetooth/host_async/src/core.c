@@ -577,4 +577,24 @@ static ZTEST(async_core, test_failed_disable)
 	zexpect_equal(test_op_wait(&queued), 0);
 }
 
+/* Mesh does not know that the scanner can be refused */
+static ZTEST(async_core, test_mesh)
+{
+	struct test_op op;
+
+	Z_TEST_SKIP_IFNDEF(CONFIG_BT_MESH);
+
+	test_op_init(&op);
+	zexpect_equal(bt_le_scan_start_async(BT_DEV_DEFAULT, BT_LE_SCAN_PASSIVE, &op.op), -ENOTSUP);
+	zexpect_equal(bt_le_scan_stop_async(BT_DEV_DEFAULT, &op.op), -ENOTSUP);
+	zexpect_ok(bt_le_scan_start(BT_LE_SCAN_PASSIVE, NULL));
+}
+
+static ZTEST(async_core, test_dev_default)
+{
+	static struct bt_dev *const dev = BT_DEV_DEFAULT;
+
+	zexpect_equal(dev, &bt_dev);
+}
+
 ZTEST_SUITE(async_core, NULL, NULL, core_before, test_after, NULL);

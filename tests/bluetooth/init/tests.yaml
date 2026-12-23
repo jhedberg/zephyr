@@ -46,6 +46,10 @@ tests:
   bluetooth.init.test_6:
     extra_args: CONF_FILE=prj_6.conf
     platform_allow: qemu_cortex_m3
+  bluetooth.init.test_async_observer:
+    # Asynchronous operations without connections
+    extra_args: CONF_FILE=prj_async_observer.conf
+    platform_allow: qemu_cortex_m3
   bluetooth.init.test_ctlr:
     extra_args: CONF_FILE=prj_ctlr.conf
     platform_allow:

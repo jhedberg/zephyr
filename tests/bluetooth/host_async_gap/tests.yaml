@@ -1,0 +1,27 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Silicon Laboratories Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+common:
+  extra_args:
+    - EXTRA_DTC_OVERLAY_FILE="../host_async/test.overlay"
+  platform_allow:
+    - native_sim
+    - native_sim/native/64
+  integration_platforms:
+    - native_sim
+  tags:
+    - bluetooth
+    - host
+
+tests:
+  bluetooth.host_async_gap: {}
+  bluetooth.host_async_gap.ext_adv:
+    extra_configs:
+      - CONFIG_BT_EXT_ADV=y
+      - CONFIG_BT_EXT_ADV_MAX_ADV_SET=3
+  bluetooth.host_async_gap.ctlr_rand:
+    # The random numbers for an address are another command
+    extra_configs:
+      - CONFIG_BT_EXT_ADV=y
+      - CONFIG_BT_EXT_ADV_MAX_ADV_SET=3
+      - CONFIG_BT_HOST_CRYPTO_PRNG=n
