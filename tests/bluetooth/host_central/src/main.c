@@ -60,6 +60,9 @@ static struct test_cmd {
 
 static bool is_scanning;
 
+/* That of the event which tells that a connection is down */
+static uint8_t disconn_status;
+
 static void *evt_create(struct net_buf **buf, uint8_t evt, uint8_t len)
 {
 	struct bt_hci_evt_hdr *hdr;
@@ -70,6 +73,18 @@ static void *evt_create(struct net_buf **buf, uint8_t evt, uint8_t len)
 	hdr->len = len;
 
 	return memset(net_buf_add(*buf, len), 0, len);
+}
+
+static void disconn_complete_send(void)
+{
+	struct bt_hci_evt_disconn_complete *evt;
+	struct net_buf *buf;
+
+	evt = evt_create(&buf, BT_HCI_EVT_DISCONN_COMPLETE, sizeof(*evt));
+	evt->status = disconn_status;
+	evt->handle = sys_cpu_to_le16(TEST_CONN_HANDLE);
+	evt->reason = BT_HCI_ERR_LOCALHOST_TERM_CONN;
+	bt_hci_recv(hci_dev, buf);
 }
 
 static int cmd_handle(struct net_buf *cmd)
@@ -149,6 +164,10 @@ static int cmd_handle(struct net_buf *cmd)
 
 	bt_hci_recv(hci_dev, buf);
 
+	if (opcode == BT_HCI_OP_DISCONNECT) {
+		disconn_complete_send();
+	}
+
 	return 0;
 }
 
@@ -216,6 +235,7 @@ static void conn_complete_send(uint8_t status)
 }
 
 static K_SEM_DEFINE(connected_sem, 0, 1);
+static K_SEM_DEFINE(disconnected_sem, 0, 1);
 static uint8_t connected_err;
 static struct bt_conn *conn;
 
@@ -227,8 +247,16 @@ static void connected(struct bt_conn *c, uint8_t err)
 	k_sem_give(&connected_sem);
 }
 
+static void disconnected(struct bt_conn *c, uint8_t reason)
+{
+	ARGS_UNUSED(c, reason);
+
+	k_sem_give(&disconnected_sem);
+}
+
 BT_CONN_CB_DEFINE(conn_callbacks) = {
 	.connected = connected,
+	.disconnected = disconnected,
 };
 
 static void before(void *fixture)
@@ -241,7 +269,9 @@ static void before(void *fixture)
 	};
 	cancel_cmd = (struct test_cmd){ .opcode = BT_HCI_OP_LE_CREATE_CONN_CANCEL };
 	is_scanning = false;
+	disconn_status = BT_HCI_ERR_SUCCESS;
 	k_sem_reset(&connected_sem);
+	k_sem_reset(&disconnected_sem);
 
 	zassert_ok(bt_enable(NULL));
 	zassert_ok(bt_le_set_rpa_timeout(RPA_TIMEOUT_S));
@@ -452,4 +482,29 @@ static ZTEST(host_central, test_second_creation)
 	conn_complete_send(BT_HCI_ERR_SUCCESS);
 	zassert_ok(k_sem_take(&connected_sem, TEST_TIMEOUT), "Not connected");
 	zassert_equal(connected_err, 0U, "Told error 0x%02x", connected_err);
+}
+
+static void connect(void)
+{
+	zassert_ok(create(0U));
+	conn_complete_send(BT_HCI_ERR_SUCCESS);
+	zassert_ok(k_sem_take(&connected_sem, TEST_TIMEOUT), "Not connected");
+	zassert_equal(connected_err, 0U, "Told error 0x%02x", connected_err);
+}
+
+/* A connection that the controller fails to end stays up, and can be disconnected again */
+static ZTEST(host_central, test_disconnect_fails)
+{
+	struct bt_conn_info info;
+
+	connect();
+	disconn_status = BT_HCI_ERR_UNSPECIFIED;
+	zassert_ok(bt_conn_disconnect(conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN));
+	k_sleep(K_TICKS(1));
+	zassert_ok(bt_conn_get_info(conn, &info));
+	zassert_equal(info.state, BT_CONN_STATE_CONNECTED);
+
+	disconn_status = BT_HCI_ERR_SUCCESS;
+	zassert_ok(bt_conn_disconnect(conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN));
+	zassert_ok(k_sem_take(&disconnected_sem, TEST_TIMEOUT), "Not disconnected");
 }
