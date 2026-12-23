@@ -586,9 +586,19 @@ static int set_data_add_complete(uint8_t *set_data, uint8_t set_data_len_max,
 	return 0;
 }
 
-static int hci_set_ad(uint16_t hci_op, const struct bt_ad *ad, size_t ad_len)
+static int adv_data_add(struct net_buf *buf, const struct bt_ad *ad, size_t ad_len)
 {
 	struct bt_hci_cp_le_set_adv_data *set_data;
+
+	set_data = net_buf_add(buf, sizeof(*set_data));
+	(void)memset(set_data, 0, sizeof(*set_data));
+
+	return set_data_add_complete(set_data->data, BT_GAP_ADV_MAX_ADV_DATA_LEN, ad, ad_len,
+				     &set_data->len);
+}
+
+static int hci_set_ad(uint16_t hci_op, const struct bt_ad *ad, size_t ad_len)
+{
 	struct net_buf *buf;
 	int err;
 
@@ -597,11 +607,7 @@ static int hci_set_ad(uint16_t hci_op, const struct bt_ad *ad, size_t ad_len)
 		return -ENOBUFS;
 	}
 
-	set_data = net_buf_add(buf, sizeof(*set_data));
-	(void)memset(set_data, 0, sizeof(*set_data));
-
-	err = set_data_add_complete(set_data->data, BT_GAP_ADV_MAX_ADV_DATA_LEN,
-				    ad, ad_len, &set_data->len);
+	err = adv_data_add(buf, ad, ad_len);
 	if (err) {
 		net_buf_unref(buf);
 		return err;
@@ -1099,18 +1105,9 @@ static void le_adv_stop_free_conn(const struct bt_le_ext_adv *adv, uint8_t statu
 	}
 }
 
-static int adv_start_legacy(struct bt_le_ext_adv *adv,
-			   const struct bt_le_adv_param *param,
-			   const struct bt_data *ad, size_t ad_len,
-			   const struct bt_data *sd, size_t sd_len)
+/* What keeps an advertiser from being started with these parameters */
+static int adv_start_check(const struct bt_le_ext_adv *adv, const struct bt_le_adv_param *param)
 {
-	struct bt_hci_cp_le_set_adv_param set_param;
-	struct bt_conn *conn = NULL;
-	struct net_buf *buf;
-	bool dir_adv = (param->peer != NULL), scannable = false;
-
-	int err;
-
 	if (!atomic_test_bit(bt_dev.flags, BT_DEV_READY)) {
 		return -EAGAIN;
 	}
@@ -1127,12 +1124,95 @@ static int adv_start_legacy(struct bt_le_ext_adv *adv,
 		return -ENOTSUP;
 	}
 
-	if (!bt_id_adv_random_addr_check(param)) {
+	if (!(IS_ENABLED(CONFIG_BT_EXT_ADV) && BT_DEV_FEAT_LE_EXT_ADV(bt_dev.le.features)) &&
+	    !bt_id_adv_random_addr_check(param)) {
 		return -EINVAL;
 	}
 
-	if (atomic_test_bit(adv->flags, BT_ADV_ENABLED)) {
-		return -EALREADY;
+	return atomic_test_bit(adv->flags, BT_ADV_ENABLED) ? -EALREADY : 0;
+}
+
+static void adv_target_addr_set(struct bt_le_ext_adv *adv, const struct bt_le_adv_param *param)
+{
+	bt_addr_le_copy(&adv->target_addr, (param->peer != NULL) ? param->peer : BT_ADDR_LE_ANY);
+}
+
+/* Whether the advertiser is scannable with these parameters and the legacy commands */
+static bool adv_param_scannable(const struct bt_le_adv_param *param, bool has_scan_data)
+{
+	if (param->options & BT_LE_ADV_OPT_CONN) {
+		return param->peer == NULL;
+	}
+
+	return (param->options & BT_LE_ADV_OPT_SCANNABLE) || has_scan_data;
+}
+
+/* The legacy command that sets the parameters */
+static void adv_param_add(struct net_buf *buf, const struct bt_le_adv_param *param,
+			  bool has_scan_data, uint8_t own_addr_type)
+{
+	struct bt_hci_cp_le_set_adv_param *set_param;
+
+	set_param = net_buf_add(buf, sizeof(*set_param));
+	(void)memset(set_param, 0, sizeof(*set_param));
+
+	set_param->min_interval = sys_cpu_to_le16(param->interval_min);
+	set_param->max_interval = sys_cpu_to_le16(param->interval_max);
+	set_param->channel_map  = get_adv_channel_map(param->options);
+	set_param->filter_policy = get_filter_policy(param->options);
+	set_param->own_addr_type = own_addr_type;
+
+	if (param->options & BT_LE_ADV_OPT_CONN) {
+		if (param->peer != NULL) {
+			if (param->options & BT_LE_ADV_OPT_DIR_MODE_LOW_DUTY) {
+				set_param->type = BT_HCI_ADV_DIRECT_IND_LOW_DUTY;
+			} else {
+				set_param->type = BT_HCI_ADV_DIRECT_IND;
+			}
+
+			bt_addr_le_copy(&set_param->direct_addr, param->peer);
+		} else {
+			set_param->type = BT_HCI_ADV_IND;
+		}
+	} else if (adv_param_scannable(param, has_scan_data)) {
+		set_param->type = BT_HCI_ADV_SCAN_IND;
+	} else {
+		set_param->type = BT_HCI_ADV_NONCONN_IND;
+	}
+}
+
+/* The advertiser has the parameters */
+static void adv_param_applied(struct bt_le_ext_adv *adv, const struct bt_le_adv_param *param,
+			      bool has_scan_data)
+{
+#if defined(CONFIG_BT_EXT_ADV)
+	adv->sid = BT_GAP_SID_INVALID;
+#endif /* CONFIG_BT_EXT_ADV */
+
+	adv->options = param->options;
+
+	atomic_set_bit_to(adv->flags, BT_ADV_CONNECTABLE, param->options & BT_LE_ADV_OPT_CONN);
+
+	atomic_set_bit_to(adv->flags, BT_ADV_SCANNABLE, adv_param_scannable(param, has_scan_data));
+
+	atomic_set_bit_to(adv->flags, BT_ADV_USE_IDENTITY,
+			  param->options & BT_LE_ADV_OPT_USE_IDENTITY);
+}
+
+static int adv_start_legacy(struct bt_le_ext_adv *adv,
+			   const struct bt_le_adv_param *param,
+			   const struct bt_data *ad, size_t ad_len,
+			   const struct bt_data *sd, size_t sd_len)
+{
+	bool dir_adv = (param->peer != NULL);
+	struct bt_conn *conn = NULL;
+	uint8_t own_addr_type;
+	struct net_buf *buf;
+	int err;
+
+	err = adv_start_check(adv, param);
+	if (err != 0) {
+		return err;
 	}
 
 	/* Add any IRK keys that are still pending (e.g. loaded from settings
@@ -1142,66 +1222,35 @@ static int adv_start_legacy(struct bt_le_ext_adv *adv,
 		bt_id_pending_keys_update();
 	}
 
-	(void)memset(&set_param, 0, sizeof(set_param));
-
-	set_param.min_interval = sys_cpu_to_le16(param->interval_min);
-	set_param.max_interval = sys_cpu_to_le16(param->interval_max);
-	set_param.channel_map  = get_adv_channel_map(param->options);
-	set_param.filter_policy = get_filter_policy(param->options);
-
 	atomic_clear_bit(bt_dev.flags, BT_DEV_RPA_VALID);
 
 	adv->id = param->id;
 	bt_dev.adv_conn_id = adv->id;
 
-	err = bt_id_set_adv_own_addr(adv, param->options, dir_adv,
-				     &set_param.own_addr_type);
+	err = bt_id_set_adv_own_addr(adv, param->options, dir_adv, &own_addr_type);
 	if (err) {
 		return err;
 	}
 
-	if (dir_adv) {
-		bt_addr_le_copy(&adv->target_addr, param->peer);
-	} else {
-		bt_addr_le_copy(&adv->target_addr, BT_ADDR_LE_ANY);
-	}
-
-	if (param->options & BT_LE_ADV_OPT_CONN) {
-		if (dir_adv) {
-			if (param->options & BT_LE_ADV_OPT_DIR_MODE_LOW_DUTY) {
-				set_param.type = BT_HCI_ADV_DIRECT_IND_LOW_DUTY;
-			} else {
-				set_param.type = BT_HCI_ADV_DIRECT_IND;
-			}
-
-			bt_addr_le_copy(&set_param.direct_addr, param->peer);
-		} else {
-			scannable = true;
-			set_param.type = BT_HCI_ADV_IND;
-		}
-	} else if ((param->options & BT_LE_ADV_OPT_SCANNABLE) || sd) {
-		scannable = true;
-		set_param.type = BT_HCI_ADV_SCAN_IND;
-	} else {
-		set_param.type = BT_HCI_ADV_NONCONN_IND;
-	}
+	adv_target_addr_set(adv, param);
 
 	buf = bt_hci_cmd_alloc(K_FOREVER);
 	if (!buf) {
 		return -ENOBUFS;
 	}
 
-	net_buf_add_mem(buf, &set_param, sizeof(set_param));
+	adv_param_add(buf, param, sd != NULL, own_addr_type);
 
 	err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_SET_ADV_PARAM, net_buf_take_plain(&buf), NULL);
 	if (err) {
 		return err;
 	}
 
-	bt_id_save_adv_addr(adv, set_param.own_addr_type);
+	bt_id_save_adv_addr(adv, own_addr_type);
 
 	if (!dir_adv) {
-		err = le_adv_update(adv, ad, ad_len, sd, sd_len, false, scannable);
+		err = le_adv_update(adv, ad, ad_len, sd, sd_len, false,
+				    adv_param_scannable(param, sd != NULL));
 		if (err) {
 			return err;
 		}
@@ -1239,25 +1288,9 @@ static int adv_start_legacy(struct bt_le_ext_adv *adv,
 		bt_conn_unref(conn);
 	}
 
-#if defined(CONFIG_BT_EXT_ADV)
-	adv->sid = BT_GAP_SID_INVALID;
-#endif /* CONFIG_BT_EXT_ADV */
-
-	adv->options = param->options;
-
-	atomic_set_bit_to(adv->flags, BT_ADV_CONNECTABLE, param->options & BT_LE_ADV_OPT_CONN);
-
-	atomic_set_bit_to(adv->flags, BT_ADV_SCANNABLE, scannable);
-
-	atomic_set_bit_to(adv->flags, BT_ADV_USE_IDENTITY,
-			  param->options & BT_LE_ADV_OPT_USE_IDENTITY);
+	adv_param_applied(adv, param, sd != NULL);
 
 	return 0;
-}
-
-static void adv_target_addr_set(struct bt_le_ext_adv *adv, const struct bt_le_adv_param *param)
-{
-	bt_addr_le_copy(&adv->target_addr, (param->peer != NULL) ? param->peer : BT_ADDR_LE_ANY);
 }
 
 static bool valid_adv_tx_power(const struct bt_le_adv_param *param)
@@ -1499,24 +1532,9 @@ static int adv_start_ext(struct bt_le_ext_adv *adv,
 	struct bt_conn *conn = NULL;
 	int err;
 
-	if (!atomic_test_bit(bt_dev.flags, BT_DEV_READY)) {
-		return -EAGAIN;
-	}
-
-	if (!bt_dev_le_supported()) {
-		return -ENOTSUP;
-	}
-
-	if (!valid_adv_param(param)) {
-		return -EINVAL;
-	}
-
-	if (!adv_peer_addr_res_ok(param)) {
-		return -ENOTSUP;
-	}
-
-	if (atomic_test_bit(adv->flags, BT_ADV_ENABLED)) {
-		return -EALREADY;
+	err = adv_start_check(adv, param);
+	if (err != 0) {
+		return err;
 	}
 
 	if (IS_ENABLED(CONFIG_BT_SMP) && atomic_test_bit(bt_dev.flags, BT_DEV_ID_PENDING)) {
