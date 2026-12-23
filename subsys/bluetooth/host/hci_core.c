@@ -2047,6 +2047,13 @@ static int cmd_status_to_errno(uint8_t status)
 	}
 }
 
+#if defined(CONFIG_BT_ASYNC_API)
+int bt_hci_status_to_errno(uint8_t status)
+{
+	return cmd_status_to_errno(status);
+}
+#endif /* CONFIG_BT_ASYNC_API */
+
 /* What a caller that has waited for a command returns: result is the status of
  * the controller, or a negative error number for a command that got none.
  */

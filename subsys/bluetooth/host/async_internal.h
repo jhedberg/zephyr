@@ -24,6 +24,7 @@
 #include <stddef.h>
 
 #include <zephyr/bluetooth/async.h>
+#include <zephyr/bluetooth/conn.h>
 #include <zephyr/kernel.h>
 #include <zephyr/sys/util.h>
 #include <zephyr/toolchain.h>
@@ -64,11 +65,28 @@ struct bt_async_proc {
 int bt_async_submit(struct bt_async_op *op, const struct bt_async_proc *proc, const void *args,
 		    size_t args_len);
 
+/* The same for an operation for a connection, with a reference to that until it is handed back */
+int bt_async_conn_submit(struct bt_conn *conn, struct bt_async_op *op,
+			 const struct bt_async_proc *proc, const void *args, size_t args_len);
+
 /* Completes an operation that has started, from any context. Only the first call after a start
  * counts. The operation must be known to be in progress, as it is on the Bluetooth workqueue until
  * bt_async_deliver() is called: elsewhere it is not to be touched after this.
  */
 void bt_async_complete(struct bt_async_op *op, int result);
+
+/* Completes the operations for the connection that have started with proc. Called in any thread. */
+void bt_async_conn_complete(struct bt_conn *conn, const struct bt_async_proc *proc, int result);
+
+/* The first of them, or NULL. The operation is valid on the Bluetooth workqueue. */
+struct bt_async_op *bt_async_conn_find(struct bt_conn *conn, const struct bt_async_proc *proc);
+
+/* Completes all operations for a connection that is gone, with success, and hands them back, with
+ * those that their completion callbacks submit. There is none left then, unless another thread
+ * goes on to submit some. Called on the Bluetooth workqueue before the callback that tells of the
+ * disconnection.
+ */
+void bt_async_conn_end_all(struct bt_conn *conn);
 
 /* Hands back all operations that have completed, on the Bluetooth workqueue. Called before the
  * callback of an event that the application is to be told after them. They would be handed back by

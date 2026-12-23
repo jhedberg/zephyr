@@ -15,7 +15,7 @@
  * @brief Connection management
  * @defgroup bt_conn Connection management
  * @since 1.0
- * @version 2.1.1
+ * @version 2.2.0
  * @ingroup bluetooth
  * @{
  */
@@ -24,6 +24,7 @@
 #include <stdint.h>
 
 #include <zephyr/bluetooth/addr.h>
+#include <zephyr/bluetooth/async.h>
 #include <zephyr/bluetooth/bluetooth.h>
 #include <zephyr/bluetooth/direction.h>
 #include <zephyr/bluetooth/gap.h>
@@ -1836,6 +1837,52 @@ int bt_conn_le_set_default_phy(uint8_t pref_tx_phy, uint8_t pref_rx_phy);
  *  @return Zero on success or (negative) error code on failure.
  */
 int bt_conn_disconnect(struct bt_conn *conn, uint8_t reason);
+
+/** @brief Disconnect a connection, and be told when it is down or why it is not.
+ *
+ *  An asynchronous operation, see @ref bt_async for what all of them have in common. Needs
+ *  @kconfig{CONFIG_BT_ASYNC_API}. This is for an ACL connection that is established.
+ *
+ *  Unlike bt_conn_disconnect(), which only requests that, the operation completes when the
+ *  connection is down. If the peer does not respond, this can take as long as the supervision
+ *  timeout of the connection. The result is one of these, or another one that is common to all
+ *  operations:
+ *
+ *  - 0: The connection is down, whatever has ended it, or was so already.
+ *  - -EIO, -EACCES, -ENOBUFS or another error: The controller refused the request, or did not get
+ *    it. The connection stays up.
+ *  - -EAGAIN: The connection is not established yet. bt_conn_disconnect() ends its creation.
+ *  - -EINPROGRESS: The operation was cancelled when the controller had accepted the request. The
+ *    connection goes down without it, and only the callback tells when. Nothing tells of the rare
+ *    case that the controller fails to disconnect it after all.
+ *
+ *  The @ref bt_conn_cb.disconnected callback, which tells the reason, comes after the completion.
+ *  The callbacks for what the connection was used for come before it: those of its L2CAP channels,
+ *  of the GATT procedures that are pending, and of its isochronous and SCO channels.
+ *
+ *  From the start of the operation until it completes, other functions for the connection return
+ *  -ENOTCONN, also if the controller then refuses the request.
+ *
+ *  A cancel is in time until the request is started, which only waits for another disconnect of the
+ *  same connection. After that, it only ends the operation, as soon as the controller has responded
+ *  to the request: that is what limits the wait after a cancel.
+ *
+ *  The connection object is free for another connection when the callback has returned and the
+ *  application has released its references, which is not so yet in the completion callback. If all
+ *  objects are in use, start the next connection in @ref bt_conn_cb.recycled.
+ *
+ *  @param conn   Connection to disconnect. The operation holds a reference to it.
+ *  @param reason Reason for the disconnection, as for bt_conn_disconnect().
+ *  @param op     Operation to use, with its completion callback.
+ *
+ *  @retval 0          The operation is accepted, and completes once.
+ *  @retval -EINVAL    No @p conn, invalid @p reason, or @p op->done is NULL.
+ *  @retval -ENOTSUP   Not an ACL connection.
+ *  @retval -EBUSY     @p op is in progress.
+ *  @retval -EHOSTDOWN Bluetooth is not enabled, is being disabled, or the controller has stopped
+ *                     responding.
+ */
+int bt_conn_disconnect_async(struct bt_conn *conn, uint8_t reason, struct bt_async_op *op);
 
 enum {
 	/** Convenience value when no options are specified. */

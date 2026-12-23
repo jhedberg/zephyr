@@ -382,6 +382,8 @@ int bt_enable(bt_ready_cb_t cb);
  *
  * Close and release HCI resources. Result is architecture dependent.
  *
+ * What becomes of asynchronous operations is described in @ref bt_async.
+ *
  * If the HCI driver fails to close its transport, the error is returned with
  * Bluetooth left not ready, as the Host has torn down its state, connections
  * included, by then. bt_disable() can be called again.

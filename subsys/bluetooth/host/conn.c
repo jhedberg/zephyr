@@ -42,6 +42,7 @@
 #include <zephyr/toolchain.h>
 
 #include "addr_internal.h"
+#include "async_internal.h"
 #include "adv.h"
 #include "att_internal.h"
 #include "buf_view.h"
@@ -2542,6 +2543,106 @@ static int disconnect_encode(struct net_buf *buf, struct bt_hci_cmd_op *op)
 	return 0;
 }
 
+#if defined(CONFIG_BT_ASYNC_API)
+struct disconnect_async_args {
+	uint8_t reason;
+	/* The application does not wait for the end any more, once it is certain */
+	bool is_cancelled;
+};
+
+BT_ASYNC_ARGS_CHECK(struct disconnect_async_args);
+
+static int disconnect_async_start(struct bt_async_op *op)
+{
+	struct bt_conn *conn = op->_priv.conn;
+	const uint8_t reason = BT_ASYNC_ARGS(op, const struct disconnect_async_args)->reason;
+	int err;
+
+	switch (conn->state) {
+	case BT_CONN_CONNECTED:
+		err = bt_conn_disconnect(conn, reason);
+
+		/* -ENOTCONN: it is going down without this */
+		return (err == 0 || err == -ENOTCONN) ? BT_ASYNC_PENDING : err;
+	case BT_CONN_DISCONNECTING:
+	case BT_CONN_DISCONNECT_COMPLETE:
+		/* On its way down. If that is for a disconnect that the controller refuses yet,
+		 * this operation is told as well.
+		 */
+		return BT_ASYNC_PENDING;
+	case BT_CONN_DISCONNECTED:
+		return 0;
+	default:
+		/* Not established yet */
+		return -EAGAIN;
+	}
+}
+
+static void disconnect_async_abort(struct bt_async_op *op, int err)
+{
+	if (err != -ECANCELED) {
+		return;
+	}
+
+	if (atomic_test_bit(op->_priv.conn->flags, BT_CONN_DISCONNECT_ACCEPTED)) {
+		bt_async_complete(op, -EINPROGRESS);
+	} else {
+		/* The controller can still refuse, whoever has sent the command or is just about
+		 * to: see disconnect_async_accepted()
+		 */
+		BT_ASYNC_ARGS(op, struct disconnect_async_args)->is_cancelled = true;
+	}
+}
+
+static const struct bt_async_proc disconnect_async_proc = {
+	.start = disconnect_async_start,
+	.abort = disconnect_async_abort,
+};
+
+/* From here on the connection goes down, whatever happens */
+static void disconnect_async_accepted(struct bt_conn *conn)
+{
+	struct bt_async_op *op = bt_async_conn_find(conn, &disconnect_async_proc);
+
+	atomic_set_bit(conn->flags, BT_CONN_DISCONNECT_ACCEPTED);
+
+	if (op != NULL && BT_ASYNC_ARGS(op, struct disconnect_async_args)->is_cancelled) {
+		bt_async_complete(op, -EINPROGRESS);
+	}
+}
+
+/* The connection stays up. Called in any thread. */
+static void disconnect_async_failed(struct bt_conn *conn, int err)
+{
+	atomic_clear_bit(conn->flags, BT_CONN_DISCONNECT_ACCEPTED);
+	bt_async_conn_complete(conn, &disconnect_async_proc, err);
+}
+
+int bt_conn_disconnect_async(struct bt_conn *conn, uint8_t reason, struct bt_async_op *op)
+{
+	const struct disconnect_async_args args = {
+		.reason = reason,
+	};
+
+	if (conn == NULL) {
+		return -EINVAL;
+	}
+
+	if (!bt_conn_is_le(conn) && !bt_conn_is_br(conn)) {
+		return -ENOTSUP;
+	}
+
+	if (!disconnect_reason_valid(reason)) {
+		return -EINVAL;
+	}
+
+	return bt_async_conn_submit(conn, op, &disconnect_async_proc, &args, sizeof(args));
+}
+#else
+#define disconnect_async_accepted(_conn)
+#define disconnect_async_failed(_conn, _err)
+#endif /* CONFIG_BT_ASYNC_API */
+
 void bt_conn_disconnect_failed(struct bt_conn *conn, int err)
 {
 	/* The link is still up, unless a disconnection has happened in the
@@ -2566,6 +2667,11 @@ void bt_conn_disconnect_failed(struct bt_conn *conn, int err)
 	}
 
 	LOG_WRN("Unable to disconnect %p (%d)", conn, err);
+
+	if (IS_ENABLED(CONFIG_BT_ASYNC_API)) {
+		disconnect_async_failed(conn, (err > 0) ? bt_hci_status_to_errno((uint8_t)err)
+							: err);
+	}
 }
 
 /* Handle the result of the HCI Disconnect command. On success there is
@@ -2575,6 +2681,10 @@ static void disconnect_done(struct bt_hci_cmd_op *op, int result)
 {
 	/* Takes over the operation's reference, which is released below */
 	struct bt_conn *conn = conn_hci_take(op);
+
+	if (IS_ENABLED(CONFIG_BT_ASYNC_API) && result == 0) {
+		disconnect_async_accepted(conn);
+	}
 
 	/* Apply the policy of a synchronous Disconnect to the negative
 	 * results, such as a controller that has stopped responding. Keep
@@ -2667,6 +2777,10 @@ static int conn_disconnect(struct bt_conn *conn, uint8_t reason)
 	 */
 	if (!conn_state_swap(conn, BT_CONN_DISCONNECTING, BT_CONN_CONNECTED)) {
 		err = -ENOTCONN;
+	} else if (IS_ENABLED(CONFIG_BT_ASYNC_API)) {
+		disconnect_async_failed(conn, err);
+	} else {
+		/* Only the caller is told */
 	}
 
 	return err;
@@ -3075,6 +3189,11 @@ static void deferred_work(struct k_work *work)
 		}
 #endif /* CONFIG_BT_CLASSIC */
 		bt_l2cap_disconnected(conn);
+
+		if (IS_ENABLED(CONFIG_BT_ASYNC_API)) {
+			bt_async_conn_end_all(conn);
+		}
+
 		notify_disconnected(conn);
 
 		/* The application can keep this object, while the keys can be cleared and their

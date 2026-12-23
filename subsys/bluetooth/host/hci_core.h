@@ -727,6 +727,11 @@ static inline bool bt_dev_le_supported(void)
 	return !IS_ENABLED(CONFIG_BT_CLASSIC) || BT_FEAT_LE(bt_dev.features);
 }
 
+#if defined(CONFIG_BT_ASYNC_API)
+/* What a synchronous command returns for a status of the controller */
+int bt_hci_status_to_errno(uint8_t status);
+#endif /* CONFIG_BT_ASYNC_API */
+
 /* Assert that the current thread holds the host lock. k_mutex resets the
  * owner on the final unlock, so the owner check alone is exact.
  */

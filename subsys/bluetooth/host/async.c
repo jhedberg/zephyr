@@ -18,6 +18,7 @@
 #include <zephyr/sys/util.h>
 
 #include "async_internal.h"
+#include "conn_internal.h"
 #include "hci_core.h"
 
 LOG_MODULE_REGISTER(bt_async, CONFIG_BT_LOG_LEVEL);
@@ -91,8 +92,9 @@ static void op_set_done(struct bt_async_op *op, int result)
 	op->_priv.state = OP_DONE;
 }
 
-int bt_async_submit(struct bt_async_op *op, const struct bt_async_proc *proc, const void *args,
-		    size_t args_len)
+/* conn is the connection that the operation is for, or NULL */
+static int op_submit(struct bt_conn *conn, struct bt_async_op *op, const struct bt_async_proc *proc,
+		     const void *args, size_t args_len)
 {
 	k_spinlock_key_t key;
 	int err = 0;
@@ -112,6 +114,7 @@ int bt_async_submit(struct bt_async_op *op, const struct bt_async_proc *proc, co
 		err = -EHOSTDOWN;
 	} else {
 		op->_priv.proc = proc;
+		op->_priv.conn = conn;
 		op->_priv.flags = 0U;
 		op->_priv.state = OP_QUEUED;
 		if (args_len > 0U) {
@@ -129,6 +132,12 @@ int bt_async_submit(struct bt_async_op *op, const struct bt_async_proc *proc, co
 	}
 
 	return err;
+}
+
+int bt_async_submit(struct bt_async_op *op, const struct bt_async_proc *proc, const void *args,
+		    size_t args_len)
+{
+	return op_submit(NULL, op, proc, args, args_len);
 }
 
 void bt_async_complete(struct bt_async_op *op, int result)
@@ -169,6 +178,108 @@ void bt_async_cancel(struct bt_async_op *op)
 	}
 }
 
+int bt_async_conn_submit(struct bt_conn *conn, struct bt_async_op *op,
+			 const struct bt_async_proc *proc, const void *args, size_t args_len)
+{
+	int err;
+
+	if (bt_conn_ref(conn) == NULL) {
+		/* The caller has no reference to it */
+		return -EINVAL;
+	}
+
+	err = op_submit(conn, op, proc, args, args_len);
+	if (err != 0) {
+		bt_conn_unref(conn);
+	}
+
+	return err;
+}
+
+/* The first operation for the connection that has started with proc and has not completed, or NULL.
+ * Called with the lock held.
+ */
+static struct bt_async_op *conn_op_find(struct bt_conn *conn, const struct bt_async_proc *proc)
+{
+	sys_snode_t *node;
+
+	SYS_SLIST_FOR_EACH_NODE(&bt_dev.async.ops, node) {
+		struct bt_async_op *op = op_of(node);
+
+		if (op->_priv.state == OP_ACTIVE && op->_priv.conn == conn &&
+		    op->_priv.proc == proc) {
+			return op;
+		}
+	}
+
+	return NULL;
+}
+
+void bt_async_conn_complete(struct bt_conn *conn, const struct bt_async_proc *proc, int result)
+{
+	struct bt_async_op *op;
+	k_spinlock_key_t key;
+
+	key = k_spin_lock(&bt_dev.async.lock);
+
+	while ((op = conn_op_find(conn, proc)) != NULL) {
+		op_set_done(op, result);
+	}
+
+	k_spin_unlock(&bt_dev.async.lock, key);
+
+	work_submit();
+}
+
+struct bt_async_op *bt_async_conn_find(struct bt_conn *conn, const struct bt_async_proc *proc)
+{
+	struct bt_async_op *op;
+	k_spinlock_key_t key;
+
+	key = k_spin_lock(&bt_dev.async.lock);
+	op = conn_op_find(conn, proc);
+	k_spin_unlock(&bt_dev.async.lock, key);
+
+	return op;
+}
+
+/* Completes all operations for a connection that is gone, which is what they were for. Returns
+ * whether there were any.
+ */
+static bool conn_ops_end(struct bt_conn *conn)
+{
+	bool has_ops = false;
+	k_spinlock_key_t key;
+	sys_snode_t *node;
+
+	key = k_spin_lock(&bt_dev.async.lock);
+
+	SYS_SLIST_FOR_EACH_NODE(&bt_dev.async.ops, node) {
+		struct bt_async_op *op = op_of(node);
+
+		if (op->_priv.conn == conn && op->_priv.state != OP_DONE) {
+			op_set_done(op, 0);
+			has_ops = true;
+		}
+	}
+
+	k_spin_unlock(&bt_dev.async.lock, key);
+
+	return has_ops;
+}
+
+void bt_async_conn_end_all(struct bt_conn *conn)
+{
+	(void)conn_ops_end(conn);
+
+	/* The completion callbacks can submit others for the connection, also those of operations
+	 * that had completed before this
+	 */
+	do {
+		bt_async_deliver();
+	} while (conn_ops_end(conn));
+}
+
 void bt_async_deliver(void)
 {
 	struct bt_async_op *op;
@@ -184,6 +295,7 @@ void bt_async_deliver(void)
 
 	while ((op = op_find(OP_DONE, 0U)) != NULL) {
 		const bt_async_done_t done = op->done;
+		struct bt_conn *conn = op->_priv.conn;
 		const int result = op->_priv.result;
 
 		(void)sys_slist_find_and_remove(&bt_dev.async.ops, &op->_priv.node);
@@ -192,6 +304,10 @@ void bt_async_deliver(void)
 		bt_dev.async.is_delivering = true;
 
 		k_spin_unlock(&bt_dev.async.lock, key);
+
+		if (conn != NULL) {
+			bt_conn_unref(conn);
+		}
 
 		done(op, result);
 
@@ -251,20 +367,47 @@ static void ops_abort_all(void)
 	ops_abort(-EHOSTDOWN);
 }
 
+/* Whether another operation for the same connection is in progress: those behind it are judged by
+ * what it has left. Called with the lock held.
+ */
+static bool op_is_held(const struct bt_async_op *op)
+{
+	sys_snode_t *node;
+
+	SYS_SLIST_FOR_EACH_NODE(&bt_dev.async.ops, node) {
+		const struct bt_async_op *other = op_of(node);
+
+		if (op->_priv.conn != NULL && other->_priv.conn == op->_priv.conn &&
+		    other->_priv.state == OP_ACTIVE) {
+			return true;
+		}
+	}
+
+	return false;
+}
+
+/* Whether the operation has its turn. There is none while bt_disable() is under way, or after the
+ * controller was lost. Called with the lock held.
+ */
+static bool op_can_start(const struct bt_async_op *op)
+{
+	return op->_priv.state == OP_QUEUED && bt_dev.async.state == ASYNC_OPEN && !op_is_held(op);
+}
+
 static struct bt_async_op *op_start_next(void)
 {
 	struct bt_async_op *op = NULL;
 	k_spinlock_key_t key;
+	sys_snode_t *node;
 
 	key = k_spin_lock(&bt_dev.async.lock);
 
-	/* None starts while bt_disable() is under way, or after the controller was lost */
-	if (bt_dev.async.state == ASYNC_OPEN) {
-		op = op_find(OP_QUEUED, 0U);
-	}
-
-	if (op != NULL) {
-		op->_priv.state = OP_ACTIVE;
+	SYS_SLIST_FOR_EACH_NODE(&bt_dev.async.ops, node) {
+		if (op_can_start(op_of(node))) {
+			op = op_of(node);
+			op->_priv.state = OP_ACTIVE;
+			break;
+		}
 	}
 
 	k_spin_unlock(&bt_dev.async.lock, key);

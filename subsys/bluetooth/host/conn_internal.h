@@ -106,6 +106,10 @@ enum {
 	BT_CONN_CTE_REQ_ENABLED,              /* CTE request procedure is enabled */
 	BT_CONN_CTE_RSP_ENABLED,              /* CTE response procedure is enabled */
 
+#if defined(CONFIG_BT_ASYNC_API)
+	BT_CONN_DISCONNECT_ACCEPTED,          /* The controller takes the connection down */
+#endif /* CONFIG_BT_ASYNC_API */
+
 	/* Total number of flags - must be at the end of the enum */
 	BT_CONN_NUM_FLAGS,
 };
