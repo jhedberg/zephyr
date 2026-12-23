@@ -604,11 +604,11 @@ static int hci_set_ad(uint16_t hci_op, const struct bt_ad *ad, size_t ad_len)
 	return bt_hci_cmd_send_sync(hci_op, net_buf_take_plain(&buf), NULL);
 }
 
-static int hci_set_adv_ext_complete(struct bt_le_ext_adv *adv, uint16_t hci_op,
-				    size_t total_data_len, const struct bt_ad *ad, size_t ad_len)
+/* All of the data in one command */
+static int ext_adv_data_add(struct net_buf *buf, const struct bt_le_ext_adv *adv,
+			    size_t total_data_len, const struct bt_ad *ad, size_t ad_len)
 {
 	struct bt_hci_cp_le_set_ext_adv_data *set_data;
-	struct net_buf *buf;
 	size_t cmd_size;
 	int err;
 
@@ -620,18 +620,12 @@ static int hci_set_adv_ext_complete(struct bt_le_ext_adv *adv, uint16_t hci_op,
 
 	cmd_size = sizeof(*set_data) + total_data_len;
 
-	buf = bt_hci_cmd_alloc(K_FOREVER);
-	if (!buf) {
-		return -ENOBUFS;
-	}
-
 	set_data = net_buf_add(buf, cmd_size);
 	(void)memset(set_data, 0, cmd_size);
 
 	err = set_data_add_complete(set_data->data, total_data_len,
 				    ad, ad_len, &set_data->len);
 	if (err) {
-		net_buf_unref(buf);
 		return err;
 	}
 
@@ -639,7 +633,51 @@ static int hci_set_adv_ext_complete(struct bt_le_ext_adv *adv, uint16_t hci_op,
 	set_data->op = BT_HCI_LE_EXT_ADV_OP_COMPLETE_DATA;
 	set_data->frag_pref = BT_HCI_LE_EXT_ADV_FRAG_DISABLED;
 
+	return 0;
+}
+
+static int hci_set_adv_ext_complete(struct bt_le_ext_adv *adv, uint16_t hci_op,
+				    size_t total_data_len, const struct bt_ad *ad, size_t ad_len)
+{
+	struct net_buf *buf;
+	int err;
+
+	buf = bt_hci_cmd_alloc(K_FOREVER);
+	if (!buf) {
+		return -ENOBUFS;
+	}
+
+	err = ext_adv_data_add(buf, adv, total_data_len, ad, ad_len);
+	if (err) {
+		net_buf_unref(buf);
+		return err;
+	}
+
 	return bt_hci_cmd_send_sync(hci_op, net_buf_take_plain(&buf), NULL);
+}
+
+/* The next part of data that takes several commands */
+static void ext_adv_fragment_add(struct net_buf *buf, const struct bt_le_ext_adv *adv,
+				 struct ad_stream *stream, bool is_first)
+{
+	const size_t data_len = MIN(BT_HCI_LE_EXT_ADV_FRAG_MAX_LEN, stream->remaining_size);
+	struct bt_hci_cp_le_set_ext_adv_data *set_data;
+
+	set_data = net_buf_add(buf, sizeof(*set_data) + data_len);
+
+	set_data->handle = adv->handle;
+	set_data->frag_pref = BT_HCI_LE_EXT_ADV_FRAG_ENABLED;
+	set_data->len = ad_stream_read(stream, set_data->data, data_len);
+
+	if (is_first && ad_stream_is_empty(stream)) {
+		set_data->op = BT_HCI_LE_EXT_ADV_OP_COMPLETE_DATA;
+	} else if (is_first) {
+		set_data->op = BT_HCI_LE_EXT_ADV_OP_FIRST_FRAG;
+	} else if (ad_stream_is_empty(stream)) {
+		set_data->op = BT_HCI_LE_EXT_ADV_OP_LAST_FRAG;
+	} else {
+		set_data->op = BT_HCI_LE_EXT_ADV_OP_INTERM_FRAG;
+	}
 }
 
 static int hci_set_adv_ext_fragmented(struct bt_le_ext_adv *adv, uint16_t hci_op,
@@ -655,31 +693,14 @@ static int hci_set_adv_ext_fragmented(struct bt_le_ext_adv *adv, uint16_t hci_op
 	}
 
 	while (!ad_stream_is_empty(&stream)) {
-		struct bt_hci_cp_le_set_ext_adv_data *set_data;
 		struct net_buf *buf;
-		const size_t data_len = MIN(BT_HCI_LE_EXT_ADV_FRAG_MAX_LEN, stream.remaining_size);
-		const size_t cmd_size = sizeof(*set_data) + data_len;
 
 		buf = bt_hci_cmd_alloc(K_FOREVER);
 		if (!buf) {
 			return -ENOBUFS;
 		}
 
-		set_data = net_buf_add(buf, cmd_size);
-
-		set_data->handle = adv->handle;
-		set_data->frag_pref = BT_HCI_LE_EXT_ADV_FRAG_ENABLED;
-		set_data->len = ad_stream_read(&stream, set_data->data, data_len);
-
-		if (is_first_iteration && ad_stream_is_empty(&stream)) {
-			set_data->op = BT_HCI_LE_EXT_ADV_OP_COMPLETE_DATA;
-		} else if (is_first_iteration) {
-			set_data->op = BT_HCI_LE_EXT_ADV_OP_FIRST_FRAG;
-		} else if (ad_stream_is_empty(&stream)) {
-			set_data->op = BT_HCI_LE_EXT_ADV_OP_LAST_FRAG;
-		} else {
-			set_data->op = BT_HCI_LE_EXT_ADV_OP_INTERM_FRAG;
-		}
+		ext_adv_fragment_add(buf, adv, &stream, is_first_iteration);
 
 		err = bt_hci_cmd_send_sync(hci_op, net_buf_take_plain(&buf), NULL);
 		if (err) {
@@ -692,8 +713,9 @@ static int hci_set_adv_ext_fragmented(struct bt_le_ext_adv *adv, uint16_t hci_op
 	return 0;
 }
 
-static int hci_set_ad_ext(struct bt_le_ext_adv *adv, uint16_t hci_op,
-			  const struct bt_ad *ad, size_t ad_len)
+/* Whether the set can have the data now. Returns the length of that. */
+static int ext_adv_data_check(const struct bt_le_ext_adv *adv, const struct bt_ad *ad,
+			      size_t ad_len, size_t *len)
 {
 	size_t total_len_bytes = 0;
 
@@ -715,6 +737,22 @@ static int hci_set_ad_ext(struct bt_le_ext_adv *adv, uint16_t hci_op,
 		LOG_WRN("adv or scan rsp data too large (%zu > max %u)", total_len_bytes,
 			bt_dev.le.max_adv_data_len);
 		return -EDOM;
+	}
+
+	*len = total_len_bytes;
+
+	return 0;
+}
+
+static int hci_set_ad_ext(struct bt_le_ext_adv *adv, uint16_t hci_op,
+			  const struct bt_ad *ad, size_t ad_len)
+{
+	size_t total_len_bytes;
+	int err;
+
+	err = ext_adv_data_check(adv, ad, ad_len, &total_len_bytes);
+	if (err != 0) {
+		return err;
 	}
 
 	if (total_len_bytes <= BT_HCI_LE_EXT_ADV_FRAG_MAX_LEN) {
@@ -1211,53 +1249,54 @@ static int adv_start_legacy(struct bt_le_ext_adv *adv,
 	return 0;
 }
 
-static int le_ext_adv_param_set(struct bt_le_ext_adv *adv,
-				const struct bt_le_adv_param *param,
-				bool  has_scan_data)
+static void adv_target_addr_set(struct bt_le_ext_adv *adv, const struct bt_le_adv_param *param)
 {
+	bt_addr_le_copy(&adv->target_addr, (param->peer != NULL) ? param->peer : BT_ADDR_LE_ANY);
+}
+
+static bool valid_adv_tx_power(const struct bt_le_adv_param *param)
+{
+	return (param->options & BT_LE_ADV_OPT_TX_POWER) == 0U ||
+	       IN_RANGE(param->tx_power, BT_HCI_LE_ADV_TX_POWER_MIN, BT_HCI_LE_ADV_TX_POWER_MAX);
+}
+
+static uint16_t ext_adv_param_opcode(void)
+{
+	return (IS_ENABLED(CONFIG_BT_EXT_ADV_CODING_SELECTION) &&
+		BT_FEAT_LE_ADV_CODING_SEL(bt_dev.le.features))
+		       ? BT_HCI_OP_LE_SET_EXT_ADV_PARAM_V2
+		       : BT_HCI_OP_LE_SET_EXT_ADV_PARAM;
+}
+
+/* Whether an advertising set is scannable with these parameters */
+static bool ext_adv_param_scannable(const struct bt_le_adv_param *param, bool has_scan_data)
+{
+	if ((param->options & BT_LE_ADV_OPT_SCANNABLE) || has_scan_data) {
+		return true;
+	}
+
+	/* When using non-extended adv packets then undirected
+	 * advertising has to be scannable as well.
+	 * We didn't require this option to be set before, so
+	 * it is implicitly set instead in this case.
+	 */
+	return (param->options & BT_LE_ADV_OPT_CONN) && param->peer == NULL &&
+	       !(param->options & BT_LE_ADV_OPT_EXT_ADV);
+}
+
+/* The command that sets the parameters */
+static void ext_adv_param_add(struct net_buf *buf, const struct bt_le_ext_adv *adv,
+			      const struct bt_le_adv_param *param, bool has_scan_data,
+			      uint8_t own_addr_type)
+{
+	const uint16_t opcode = ext_adv_param_opcode();
+	const uint16_t size = (opcode == BT_HCI_OP_LE_SET_EXT_ADV_PARAM_V2)
+				      ? sizeof(struct bt_hci_cp_le_set_ext_adv_param_v2)
+				      : sizeof(struct bt_hci_cp_le_set_ext_adv_param);
 	const bool is_ext_adv = (param->options & BT_LE_ADV_OPT_EXT_ADV) != 0U;
 	struct bt_hci_cp_le_set_ext_adv_param_v2 *cp;
-
-	uint16_t opcode;
-	uint16_t size;
-	bool dir_adv = param->peer != NULL, scannable;
-	struct net_buf *buf, *rsp;
-	uint8_t own_addr_type;
-	int err;
+	const bool dir_adv = param->peer != NULL;
 	uint16_t props = 0;
-
-	if ((param->options & BT_LE_ADV_OPT_TX_POWER) != 0U) {
-		if (!IN_RANGE(param->tx_power, BT_HCI_LE_ADV_TX_POWER_MIN,
-			      BT_HCI_LE_ADV_TX_POWER_MAX)) {
-			return -EINVAL;
-		}
-	}
-
-	err = bt_id_set_adv_own_addr(adv, param->options, dir_adv,
-				     &own_addr_type);
-	if (err) {
-		return err;
-	}
-
-	if (dir_adv) {
-		bt_addr_le_copy(&adv->target_addr, param->peer);
-	} else {
-		bt_addr_le_copy(&adv->target_addr, BT_ADDR_LE_ANY);
-	}
-
-	if (IS_ENABLED(CONFIG_BT_EXT_ADV_CODING_SELECTION) &&
-	    BT_FEAT_LE_ADV_CODING_SEL(bt_dev.le.features)) {
-		opcode = BT_HCI_OP_LE_SET_EXT_ADV_PARAM_V2;
-		size = sizeof(struct bt_hci_cp_le_set_ext_adv_param_v2);
-	} else {
-		opcode = BT_HCI_OP_LE_SET_EXT_ADV_PARAM;
-		size = sizeof(struct bt_hci_cp_le_set_ext_adv_param);
-	}
-
-	buf = bt_hci_cmd_alloc(K_FOREVER);
-	if (!buf) {
-		return -ENOBUFS;
-	}
 
 	cp = net_buf_add(buf, size);
 	(void)memset(cp, 0, size);
@@ -1329,21 +1368,11 @@ static int le_ext_adv_param_set(struct bt_le_ext_adv *adv,
 
 	if (param->options & BT_LE_ADV_OPT_CONN) {
 		props |= BT_HCI_LE_ADV_PROP_CONN;
-		if (!dir_adv && !is_ext_adv) {
-			/* When using non-extended adv packets then undirected
-			 * advertising has to be scannable as well.
-			 * We didn't require this option to be set before, so
-			 * it is implicitly set instead in this case.
-			 */
-			props |= BT_HCI_LE_ADV_PROP_SCAN;
-		}
 	}
 
-	if ((param->options & BT_LE_ADV_OPT_SCANNABLE) || has_scan_data) {
+	if (ext_adv_param_scannable(param, has_scan_data)) {
 		props |= BT_HCI_LE_ADV_PROP_SCAN;
 	}
-
-	scannable = !!(props & BT_HCI_LE_ADV_PROP_SCAN);
 
 	if (dir_adv) {
 		props |= BT_HCI_LE_ADV_PROP_DIRECT;
@@ -1364,8 +1393,67 @@ static int le_ext_adv_param_set(struct bt_le_ext_adv *adv,
 	cp->sec_adv_max_skip = param->secondary_max_skip;
 
 	cp->props = sys_cpu_to_le16(props);
+}
 
-	err = bt_hci_cmd_send_sync(opcode, net_buf_take_plain(&buf), &rsp);
+/* The set has the parameters, and its address */
+static void ext_adv_param_applied(struct bt_le_ext_adv *adv, const struct bt_le_adv_param *param,
+				  bool has_scan_data, uint8_t own_addr_type)
+{
+	const bool is_ext_adv = (param->options & BT_LE_ADV_OPT_EXT_ADV) != 0U;
+
+	adv->options = param->options;
+#if defined(CONFIG_BT_EXT_ADV)
+	/* Only set SID for extended advertising sets, else set BT_GAP_SID_INVALID for legacy adv */
+	if (is_ext_adv) {
+		adv->sid = param->sid;
+	} else {
+		adv->sid = BT_GAP_SID_INVALID;
+	}
+#endif /* CONFIG_BT_EXT_ADV */
+
+	bt_id_save_adv_addr(adv, own_addr_type);
+
+	atomic_set_bit_to(adv->flags, BT_ADV_CONNECTABLE, param->options & BT_LE_ADV_OPT_CONN);
+
+	atomic_set_bit_to(adv->flags, BT_ADV_SCANNABLE,
+			  ext_adv_param_scannable(param, has_scan_data));
+
+	atomic_set_bit_to(adv->flags, BT_ADV_USE_IDENTITY,
+			  param->options & BT_LE_ADV_OPT_USE_IDENTITY);
+
+	atomic_set_bit_to(adv->flags, BT_ADV_EXT_ADV, is_ext_adv);
+
+	atomic_set_bit_to(adv->flags, BT_ADV_RANDOM_ADDR_UPDATED,
+			  own_addr_type == BT_HCI_OWN_ADDR_RANDOM);
+}
+
+static int le_ext_adv_param_set(struct bt_le_ext_adv *adv,
+				const struct bt_le_adv_param *param,
+				bool  has_scan_data)
+{
+	struct net_buf *buf, *rsp;
+	uint8_t own_addr_type;
+	int err;
+
+	if (!valid_adv_tx_power(param)) {
+		return -EINVAL;
+	}
+
+	err = bt_id_set_adv_own_addr(adv, param->options, param->peer != NULL, &own_addr_type);
+	if (err) {
+		return err;
+	}
+
+	adv_target_addr_set(adv, param);
+
+	buf = bt_hci_cmd_alloc(K_FOREVER);
+	if (!buf) {
+		return -ENOBUFS;
+	}
+
+	ext_adv_param_add(buf, adv, param, has_scan_data, own_addr_type);
+
+	err = bt_hci_cmd_send_sync(ext_adv_param_opcode(), net_buf_take_plain(&buf), &rsp);
 	if (err) {
 		return err;
 	}
@@ -1387,29 +1475,7 @@ static int le_ext_adv_param_set(struct bt_le_ext_adv *adv,
 		}
 	}
 
-	adv->options = param->options;
-#if defined(CONFIG_BT_EXT_ADV)
-	/* Only set SID for extended advertising sets, else set BT_GAP_SID_INVALID for legacy adv */
-	if (is_ext_adv) {
-		adv->sid = param->sid;
-	} else {
-		adv->sid = BT_GAP_SID_INVALID;
-	}
-#endif /* CONFIG_BT_EXT_ADV */
-
-	bt_id_save_adv_addr(adv, own_addr_type);
-
-	atomic_set_bit_to(adv->flags, BT_ADV_CONNECTABLE, param->options & BT_LE_ADV_OPT_CONN);
-
-	atomic_set_bit_to(adv->flags, BT_ADV_SCANNABLE, scannable);
-
-	atomic_set_bit_to(adv->flags, BT_ADV_USE_IDENTITY,
-			  param->options & BT_LE_ADV_OPT_USE_IDENTITY);
-
-	atomic_set_bit_to(adv->flags, BT_ADV_EXT_ADV, is_ext_adv);
-
-	atomic_set_bit_to(adv->flags, BT_ADV_RANDOM_ADDR_UPDATED,
-			  own_addr_type == BT_HCI_OWN_ADDR_RANDOM);
+	ext_adv_param_applied(adv, param, has_scan_data, own_addr_type);
 
 	return 0;
 }
@@ -1687,12 +1753,11 @@ static bool adv_decision_supported(const struct bt_le_adv_param *param)
 	       (param->options & ADV_OPT_DECISION_ALL) == 0U || bt_le_decision_supported();
 }
 
-int bt_le_ext_adv_create(const struct bt_le_adv_param *param,
-			 const struct bt_le_ext_adv_cb *cb,
-			 struct bt_le_ext_adv **out_adv)
+/* A set that the controller does not know yet */
+static int ext_adv_new(const struct bt_le_adv_param *param, const struct bt_le_ext_adv_cb *cb,
+		       struct bt_le_ext_adv **out_adv)
 {
 	struct bt_le_ext_adv *adv;
-	int err;
 
 	if (!atomic_test_bit(bt_dev.flags, BT_DEV_READY)) {
 		return -EAGAIN;
@@ -1723,6 +1788,22 @@ int bt_le_ext_adv_create(const struct bt_le_adv_param *param,
 
 	adv->id = param->id;
 	adv->cb = cb;
+	*out_adv = adv;
+
+	return 0;
+}
+
+int bt_le_ext_adv_create(const struct bt_le_adv_param *param,
+			 const struct bt_le_ext_adv_cb *cb,
+			 struct bt_le_ext_adv **out_adv)
+{
+	struct bt_le_ext_adv *adv;
+	int err;
+
+	err = ext_adv_new(param, cb, (out_adv != NULL) ? &adv : NULL);
+	if (err != 0) {
+		return err;
+	}
 
 	err = le_ext_adv_param_set(adv, param, false);
 	if (err) {
@@ -1741,15 +1822,9 @@ static bool adv_is_started(const struct bt_le_ext_adv *adv)
 		ADV_STARTED_MASK) != 0UL;
 }
 
-int bt_le_ext_adv_update_param(struct bt_le_ext_adv *adv,
-			       const struct bt_le_adv_param *param)
+static int ext_adv_update_param_check(const struct bt_le_ext_adv *adv,
+				      const struct bt_le_adv_param *param)
 {
-	if (adv == NULL) {
-		LOG_DBG("adv is NULL");
-
-		return -EINVAL;
-	}
-
 	if (!valid_adv_ext_param(param)) {
 		return -EINVAL;
 	}
@@ -1771,8 +1846,23 @@ int bt_le_ext_adv_update_param(struct bt_le_ext_adv *adv,
 		}
 	}
 
-	if (adv_is_started(adv)) {
+	return adv_is_started(adv) ? -EINVAL : 0;
+}
+
+int bt_le_ext_adv_update_param(struct bt_le_ext_adv *adv,
+			       const struct bt_le_adv_param *param)
+{
+	int err;
+
+	if (adv == NULL) {
+		LOG_DBG("adv is NULL");
+
 		return -EINVAL;
+	}
+
+	err = ext_adv_update_param_check(adv, param);
+	if (err != 0) {
+		return err;
 	}
 
 	if (param->id != adv->id) {

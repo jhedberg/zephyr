@@ -2080,6 +2080,15 @@ int bt_setup_random_id_addr(void)
 	return bt_id_create(NULL, NULL);
 }
 
+/* The random address that a role needs */
+enum role_addr {
+	/* The one that the Controller has, or none */
+	ROLE_ADDR_KEEP,
+	/* An RPA, or an NRPA without privacy */
+	ROLE_ADDR_PRIVATE,
+	/* The identity address */
+	ROLE_ADDR_IDENTITY,
+};
 #if defined(CONFIG_BT_ASYNC_API) && defined(CONFIG_BT_OBSERVER)
 static bool scan_addr_refusal_is_ignored(void);
 
@@ -2404,16 +2413,6 @@ static bool is_legacy_adv_using_public_addr(void)
 	       adv->adv_addr.type == BT_ADDR_LE_PUBLIC;
 }
 
-/* The random address that a role needs */
-enum role_addr {
-	/* The one that the Controller has, or none */
-	ROLE_ADDR_KEEP,
-	/* An RPA, or an NRPA without privacy */
-	ROLE_ADDR_PRIVATE,
-	/* The identity address */
-	ROLE_ADDR_IDENTITY,
-};
-
 /* The address that the scanner is to have. Returns the own address type for its parameters. */
 static uint8_t scan_own_addr(enum role_addr *addr)
 {
@@ -2531,18 +2530,23 @@ int bt_id_set_scan_own_addr(uint8_t *own_addr_type)
 }
 #endif /* defined(CONFIG_BT_OBSERVER) */
 
-int bt_id_set_adv_own_addr(struct bt_le_ext_adv *adv, uint32_t options,
-			   bool dir_adv, uint8_t *own_addr_type)
+/* Without extended advertising, the advertiser has the random address of the scanner */
+static bool adv_shares_addr(void)
 {
-	const bt_addr_le_t *id_addr;
-	int err = 0;
+	return !(IS_ENABLED(CONFIG_BT_EXT_ADV) && BT_DEV_FEAT_LE_EXT_ADV(bt_dev.le.features));
+}
 
-	if (adv == NULL || own_addr_type == NULL) {
-		return -EINVAL;
-	}
+/* The address that an advertiser has with these options, and which one of its random addresses it
+ * needs for that
+ */
+static int adv_own_addr(const struct bt_le_ext_adv *adv, uint32_t options, bool dir_adv,
+			bool is_scanning, uint8_t *own_addr_type, enum role_addr *addr)
+{
+	const bool is_conn = (options & BT_LE_ADV_OPT_CONN) != 0U;
+	const uint8_t id_addr_type = bt_dev.id_addr[adv->id].type;
 
-	/* Set which local identity address we're advertising with */
-	id_addr = &bt_dev.id_addr[adv->id];
+	*addr = ROLE_ADDR_PRIVATE;
+	*own_addr_type = BT_HCI_OWN_ADDR_RANDOM;
 
 	/* Short-circuit to force NRPA usage */
 	if (options & BT_LE_ADV_OPT_USE_NRPA) {
@@ -2552,120 +2556,90 @@ int bt_id_set_adv_own_addr(struct bt_le_ext_adv *adv, uint32_t options,
 			return -EINVAL;
 		}
 
-		err = bt_id_set_adv_private_addr(adv, options);
-		if (err) {
-			return err;
+		return 0;
+	}
+
+	if (is_conn && dir_adv && (options & BT_LE_ADV_OPT_DIR_ADDR_RPA) &&
+	    !BT_FEAT_LE_PRIVACY(bt_dev.le.features)) {
+		return -ENOTSUP;
+	}
+
+	if ((options & BT_LE_ADV_OPT_USE_IDENTITY) || (is_conn && !IS_ENABLED(CONFIG_BT_PRIVACY))) {
+		/*
+		 * If Static Random address is used as Identity
+		 * address we need to restore it before advertising
+		 * is enabled. Otherwise NRPA used for active scan
+		 * could be used for advertising.
+		 */
+		if (id_addr_type == BT_ADDR_LE_RANDOM) {
+			*addr = ROLE_ADDR_IDENTITY;
+		} else {
+			*addr = ROLE_ADDR_KEEP;
+			*own_addr_type = BT_HCI_OWN_ADDR_PUBLIC;
 		}
-		*own_addr_type = BT_HCI_OWN_ADDR_RANDOM;
+
+		if (dir_adv && (options & BT_LE_ADV_OPT_DIR_ADDR_RPA)) {
+			*own_addr_type |= BT_HCI_OWN_ADDR_RPA_MASK;
+		}
 
 		return 0;
 	}
 
-	if (options & BT_LE_ADV_OPT_CONN) {
-		if (dir_adv && (options & BT_LE_ADV_OPT_DIR_ADDR_RPA) &&
-		    !BT_FEAT_LE_PRIVACY(bt_dev.le.features)) {
-			return -ENOTSUP;
+	if (is_conn) {
+		if (dir_adv && (options & BT_LE_ADV_OPT_DIR_ADDR_RPA)) {
+			*own_addr_type = BT_HCI_OWN_ADDR_RPA_OR_RANDOM;
 		}
-
-		if (IS_ENABLED(CONFIG_BT_PRIVACY) &&
-		    !(options & BT_LE_ADV_OPT_USE_IDENTITY)) {
-			err = bt_id_set_adv_private_addr(adv, options);
-			if (err) {
-				return err;
-			}
-
-			if (dir_adv && (options & BT_LE_ADV_OPT_DIR_ADDR_RPA)) {
-				*own_addr_type = BT_HCI_OWN_ADDR_RPA_OR_RANDOM;
-			} else {
-				*own_addr_type = BT_HCI_OWN_ADDR_RANDOM;
-			}
-		} else {
-			/*
-			 * If Static Random address is used as Identity
-			 * address we need to restore it before advertising
-			 * is enabled. Otherwise NRPA used for active scan
-			 * could be used for advertising.
-			 */
-			if (id_addr->type == BT_ADDR_LE_RANDOM) {
-				err = bt_id_set_adv_random_addr(adv, &id_addr->a);
-				if (err) {
-					return err;
-				}
-
-				*own_addr_type = BT_HCI_OWN_ADDR_RANDOM;
-			} else if (id_addr->type == BT_ADDR_LE_PUBLIC) {
-				*own_addr_type = BT_HCI_OWN_ADDR_PUBLIC;
-			}
-
-			if (dir_adv && (options & BT_LE_ADV_OPT_DIR_ADDR_RPA)) {
-				*own_addr_type |= BT_HCI_OWN_ADDR_RPA_MASK;
-			}
+	} else if (IS_ENABLED(CONFIG_BT_OBSERVER) && IS_ENABLED(CONFIG_BT_SCAN_WITH_IDENTITY) &&
+		   adv_shares_addr() && is_scanning) {
+		/* If we are scanning with the identity address, it does
+		 * not make sense to set an NRPA.
+		 */
+		*addr = ROLE_ADDR_KEEP;
+		if (id_addr_type == BT_ADDR_LE_PUBLIC) {
+			*own_addr_type = BT_HCI_OWN_ADDR_PUBLIC;
 		}
 	} else {
-		if (options & BT_LE_ADV_OPT_USE_IDENTITY) {
-			if (id_addr->type == BT_ADDR_LE_RANDOM) {
-				err = bt_id_set_adv_random_addr(adv, &id_addr->a);
-				if (err) {
-					return err;
-				}
+		/* A private address */
+	}
 
-				*own_addr_type = BT_HCI_OWN_ADDR_RANDOM;
-			} else if (id_addr->type == BT_ADDR_LE_PUBLIC) {
-				*own_addr_type = BT_HCI_OWN_ADDR_PUBLIC;
-			}
+	return 0;
+}
 
-			if (options & BT_LE_ADV_OPT_DIR_ADDR_RPA) {
-				*own_addr_type |= BT_HCI_OWN_ADDR_RPA_MASK;
-			}
-		} else if (!(IS_ENABLED(CONFIG_BT_EXT_ADV) &&
-			     BT_DEV_FEAT_LE_EXT_ADV(bt_dev.le.features))) {
-			/* In case advertising set random address is not
-			 * available we must handle the shared random address
-			 * problem.
-			 */
+int bt_id_set_adv_own_addr(struct bt_le_ext_adv *adv, uint32_t options,
+			   bool dir_adv, uint8_t *own_addr_type)
+{
+	/* Read once, as the scanner can start in another thread */
+	const bool is_scanning = atomic_test_bit(bt_dev.flags, BT_DEV_SCANNING);
+	enum role_addr addr;
+	int err;
+
+	if (adv == NULL || own_addr_type == NULL) {
+		return -EINVAL;
+	}
+
+	err = adv_own_addr(adv, options, dir_adv, is_scanning, own_addr_type, &addr);
+	if (err != 0) {
+		return err;
+	}
+
+	if (addr == ROLE_ADDR_IDENTITY) {
+		return bt_id_set_adv_random_addr(adv, &bt_dev.id_addr[adv->id].a);
+	}
+
+	if (addr == ROLE_ADDR_PRIVATE) {
 #if defined(CONFIG_BT_OBSERVER)
-			bool scan_disabled = false;
-			bool dev_scanning = atomic_test_bit(bt_dev.flags,
-							    BT_DEV_SCANNING);
-
-			/* If active scan with NRPA is ongoing refresh NRPA */
-			if (!IS_ENABLED(CONFIG_BT_PRIVACY) &&
-			    !IS_ENABLED(CONFIG_BT_SCAN_WITH_IDENTITY) &&
-			    dev_scanning) {
-				err = bt_le_scan_set_enable(BT_HCI_LE_SCAN_DISABLE);
-				scan_disabled = err == 0;
-			}
-
-			/* If we are scanning with the identity address, it does
-			 * not make sense to set an NRPA.
-			 */
-			if (!IS_ENABLED(CONFIG_BT_SCAN_WITH_IDENTITY) ||
-			    !dev_scanning) {
-				err = bt_id_set_adv_private_addr(adv, options);
-				*own_addr_type = BT_HCI_OWN_ADDR_RANDOM;
-			} else {
-				if (id_addr->type == BT_ADDR_LE_RANDOM) {
-					*own_addr_type = BT_HCI_OWN_ADDR_RANDOM;
-				} else if (id_addr->type == BT_ADDR_LE_PUBLIC) {
-					*own_addr_type = BT_HCI_OWN_ADDR_PUBLIC;
-				}
-			}
-
-			if (scan_disabled) {
-				bt_le_scan_set_enable(BT_HCI_LE_SCAN_ENABLE);
-			}
-#else
+		/* If active scan with NRPA is ongoing refresh NRPA */
+		if (!(options & (BT_LE_ADV_OPT_CONN | BT_LE_ADV_OPT_USE_NRPA)) &&
+		    adv_shares_addr() && !IS_ENABLED(CONFIG_BT_PRIVACY) && is_scanning &&
+		    bt_le_scan_set_enable(BT_HCI_LE_SCAN_DISABLE) == 0) {
 			err = bt_id_set_adv_private_addr(adv, options);
-			*own_addr_type = BT_HCI_OWN_ADDR_RANDOM;
-#endif /* defined(CONFIG_BT_OBSERVER) */
-		} else {
-			err = bt_id_set_adv_private_addr(adv, options);
-			*own_addr_type = BT_HCI_OWN_ADDR_RANDOM;
-		}
+			bt_le_scan_set_enable(BT_HCI_LE_SCAN_ENABLE);
 
-		if (err) {
 			return err;
 		}
+#endif /* defined(CONFIG_BT_OBSERVER) */
+
+		return bt_id_set_adv_private_addr(adv, options);
 	}
 
 	return 0;
