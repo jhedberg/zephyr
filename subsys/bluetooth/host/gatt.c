@@ -3244,6 +3244,9 @@ enum gatt_async_kind {
 	GATT_ASYNC_READ,
 	GATT_ASYNC_DISCOVER,
 	GATT_ASYNC_EXCHANGE_MTU,
+	/* In one request, whatever the ATT_MTU is, and one that may take several */
+	GATT_ASYNC_WRITE,
+	GATT_ASYNC_WRITE_LONG,
 };
 
 struct gatt_async_args {
@@ -3265,12 +3268,16 @@ BT_ASYNC_ARGS_CHECK(struct gatt_async_args);
 /* bt_async_op._priv.step of these operations */
 /* The request has replaced the kind in struct gatt_async_args */
 #define GATT_ASYNC_STARTED BIT(0)
-/* A read has got a value */
+/* A read has got a value, or the peer has a part of a long write */
 #define GATT_ASYNC_PARTLY  BIT(1)
 /* The operation has no request. It waits for the end of the MTU exchange that is going on. Changes
  * with the host lock held.
  */
 #define GATT_ASYNC_JOINED  BIT(2)
+/* The operation has the queue of the peer for prepared writes, see BT_CONN_GATT_LONG_WRITE. The
+ * next one that may need it waits.
+ */
+#define GATT_ASYNC_LONG    BIT(3)
 
 static void gatt_async_abort(struct bt_async_op *op, int err);
 static const struct bt_async_proc gatt_async_proc;
@@ -3310,6 +3317,10 @@ static bool gatt_async_has(const void *params)
 /* The parameters are the application's after this */
 static void gatt_async_end(struct bt_async_op *op, int err)
 {
+	if ((op->_priv.step & GATT_ASYNC_LONG) != 0U) {
+		atomic_clear_bit(op->_priv.conn->flags, BT_CONN_GATT_LONG_WRITE);
+	}
+
 	if (err == -ECONNRESET && !bt_att_conn_stays(op->_priv.conn)) {
 		err = -ENOTCONN;
 	}
@@ -3328,8 +3339,10 @@ static int gatt_async_req_send(struct bt_async_op *op, bt_att_func_t func,
 	/* A procedure sends one request after the other */
 	__ASSERT_NO_MSG(req->func == NULL);
 
-	/* Between two requests of a procedure */
-	if (bt_async_is_cancelled(op)) {
+	/* Between two requests of a procedure. An Execute Write Request is what ends one that
+	 * has been cancelled.
+	 */
+	if (bt_async_is_cancelled(op) && att_op != BT_ATT_OP_EXEC_WRITE_REQ) {
 		return -ECANCELED;
 	}
 
@@ -3351,6 +3364,27 @@ static int gatt_async_req_send(struct bt_async_op *op, bt_att_func_t func,
 	return err;
 }
 
+/* Send the request of a synchronous procedure. The first part of a write in parts is what takes the
+ * queue of the peer: an asynchronous write may have got it before, see gatt_async_write().
+ */
+static int gatt_sync_req_send(struct bt_conn *conn, struct bt_att_req *req, uint8_t op)
+{
+	int err;
+
+	bt_dev_lock();
+
+	if (op == BT_ATT_OP_PREPARE_WRITE_REQ &&
+	    atomic_test_bit(conn->flags, BT_CONN_GATT_LONG_WRITE)) {
+		err = -EBUSY;
+	} else {
+		err = bt_att_req_send(conn, req);
+	}
+
+	bt_dev_unlock();
+
+	return err;
+}
+
 /* The procedures, for the synchronous functions and for the operations. The public functions refuse
  * parameters that an operation has.
  */
@@ -3358,10 +3392,13 @@ static int BT_ASYNC_INNER(bt_gatt_discover)(struct bt_conn *conn,
 					    struct bt_gatt_discover_params *params);
 static int BT_ASYNC_INNER(bt_gatt_read)(struct bt_conn *conn,
 					struct bt_gatt_read_params *params);
+static int BT_ASYNC_INNER(bt_gatt_write)(struct bt_conn *conn,
+					 struct bt_gatt_write_params *params);
 #else
 /* A procedure that is not asynchronous. These and the ones below are macros so that they leave
  * nothing behind.
  */
+#define gatt_sync_req_send(_conn, _req, _op) bt_att_req_send(_conn, _req)
 #define gatt_async_op(_conn, _params) ((struct bt_async_op *)NULL)
 #define gatt_async_end(_op, _err)
 #define gatt_async_has(_params) false
@@ -3410,7 +3447,7 @@ static int gatt_req_send(struct bt_conn *conn, bt_att_func_t func, void *params,
 		return err;
 	}
 
-	err = bt_att_req_send(conn, req);
+	err = gatt_sync_req_send(conn, req, op);
 	if (err) {
 		bt_att_req_free(req);
 	}
@@ -6329,6 +6366,30 @@ BT_ASYNC_INNER_FN(bt_gatt_read)(struct bt_conn *conn, struct bt_gatt_read_params
 			     BT_ATT_CHAN_OPT(params));
 }
 
+#if defined(CONFIG_BT_ASYNC_API)
+static bool gatt_async_write_undo(struct bt_conn *conn, struct bt_gatt_write_params *params,
+				  int err);
+
+/* A write has come to its end, see gatt_read_end() */
+static void gatt_write_end(struct bt_conn *conn, struct bt_gatt_write_params *params, int err,
+			   uint8_t att_err)
+{
+	struct bt_async_op *op = gatt_async_op(conn, params);
+
+	if (op != NULL && err == -ECONNRESET && (op->_priv.step & GATT_ASYNC_LONG) != 0U) {
+		/* The peer may not have got the request to execute it */
+		(void)gatt_async_write_undo(conn, params, err);
+	} else if (op != NULL) {
+		gatt_async_end(op, err);
+	} else {
+		params->func(conn, att_err, params);
+	}
+}
+#else
+#define gatt_write_end(_conn, _params, _err, _att_err)                                             \
+	((_params)->func((_conn), (_att_err), (_params)))
+#endif /* CONFIG_BT_ASYNC_API */
+
 static void gatt_write_rsp(struct bt_conn *conn, int err, const void *pdu,
 			   uint16_t length, void *user_data)
 {
@@ -6336,7 +6397,7 @@ static void gatt_write_rsp(struct bt_conn *conn, int err, const void *pdu,
 
 	LOG_DBG("err %d", err);
 
-	params->func(conn, att_err_from_int(err), params);
+	gatt_write_end(conn, params, err, att_err_from_int(err));
 }
 
 int bt_gatt_write_without_response_cb(struct bt_conn *conn, uint16_t handle,
@@ -6416,12 +6477,38 @@ static int gatt_cancel_encode(struct net_buf *buf, size_t len, void *user_data)
 	return 0;
 }
 
+#if defined(CONFIG_BT_ASYNC_API)
+/* The peer has dropped the parts of an asynchronous write, or the connection has gone, which has
+ * the same effect. Returns false if the write is not an asynchronous one.
+ */
+static bool gatt_async_write_undone(struct bt_conn *conn, struct bt_gatt_write_params *params,
+				    int err)
+{
+	struct bt_async_op *op = gatt_async_op(conn, params);
+
+	if (op == NULL) {
+		return false;
+	}
+
+	/* See gatt_async_write_undo() */
+	gatt_async_end(op, (err < 0) ? err : op->_priv.result);
+
+	return true;
+}
+#else
+#define gatt_async_write_undone(_conn, _params, _err) false
+#endif /* CONFIG_BT_ASYNC_API */
+
 static void gatt_cancel_all_writes_rsp(struct bt_conn *conn, int err, const void *pdu,
 				       uint16_t length, void *user_data)
 {
 	struct bt_gatt_write_params *params = user_data;
 
 	LOG_DBG("err %d", err);
+
+	if (gatt_async_write_undone(conn, params, err)) {
+		return;
+	}
 
 	/* The write was cancelled because the response did not match the request */
 	params->func(conn, BT_ATT_ERR_INVALID_PDU, params);
@@ -6432,11 +6519,67 @@ static int gatt_cancel_all_writes(struct bt_conn *conn,
 {
 	LOG_DBG("");
 
+	/* The bearer that the parts of an operation were sent on may be gone */
 	return gatt_req_send(conn, gatt_cancel_all_writes_rsp, params, gatt_cancel_encode,
 			     BT_ATT_OP_EXEC_WRITE_REQ,
 			     sizeof(struct bt_att_exec_write_req),
-			     BT_ATT_CHAN_OPT(params));
+			     (gatt_async_op(conn, params) != NULL) ? BT_ATT_CHAN_OPT_NONE
+								   : BT_ATT_CHAN_OPT(params));
 }
+
+#if defined(CONFIG_BT_ASYNC_API)
+/* End an asynchronous write in parts that cannot go on, with err. The peer keeps the parts that it
+ * has got until it is told to write or to drop them, and would write them along with the next such
+ * write. Returns false if the write is not an asynchronous one.
+ */
+static bool gatt_async_write_undo(struct bt_conn *conn, struct bt_gatt_write_params *params,
+				  int err)
+{
+	struct bt_async_op *op = gatt_async_op(conn, params);
+	bool is_peer_gone;
+
+	if (op == NULL) {
+		return false;
+	}
+
+	/* If only the bearer has gone, the peer is told on another one, and whether it has got the
+	 * request that was on its way is open
+	 */
+	is_peer_gone = err == -EHOSTDOWN || err == -ETIMEDOUT || !bt_att_conn_stays(conn);
+
+	if (((op->_priv.step & GATT_ASYNC_PARTLY) != 0U || err == -ECONNRESET) && !is_peer_gone) {
+		op->_priv.result = (int16_t)err;
+		if (gatt_cancel_all_writes(conn, params) == 0) {
+			return true;
+		}
+	}
+
+	gatt_async_end(op, err);
+
+	return true;
+}
+
+/* The peer has a part of an asynchronous write. Returns false if the application has cancelled the
+ * write, which is then on its way to its end.
+ */
+static bool gatt_async_write_prepared(struct bt_conn *conn, struct bt_gatt_write_params *params)
+{
+	struct bt_async_op *op = gatt_async_op(conn, params);
+
+	if (op != NULL) {
+		op->_priv.step |= GATT_ASYNC_PARTLY;
+		if (bt_async_is_cancelled(op)) {
+			(void)gatt_async_write_undo(conn, params, -ECANCELED);
+			return false;
+		}
+	}
+
+	return true;
+}
+#else
+#define gatt_async_write_undo(_conn, _params, _err) false
+#define gatt_async_write_prepared(_conn, _params) true
+#endif /* CONFIG_BT_ASYNC_API */
 
 static void gatt_prepare_write_rsp(struct bt_conn *conn, int err,
 				   const void *pdu, uint16_t length,
@@ -6451,12 +6594,23 @@ static void gatt_prepare_write_rsp(struct bt_conn *conn, int err,
 
 	/* Don't continue in case of error */
 	if (err) {
-		params->func(conn, att_err_from_int(err), params);
+		if (!gatt_async_write_undo(conn, params, err)) {
+			params->func(conn, att_err_from_int(err), params);
+		}
+
+		return;
+	}
+
+	if (!gatt_async_write_prepared(conn, params)) {
 		return;
 	}
 
 	if (length < sizeof(*rsp)) {
 		LOG_WRN("Parse err");
+		if (gatt_async_write_undo(conn, params, -EBADMSG)) {
+			return;
+		}
+
 		goto fail;
 	}
 
@@ -6465,6 +6619,10 @@ static void gatt_prepare_write_rsp(struct bt_conn *conn, int err,
 	len = length - sizeof(*rsp);
 	if (len > params->length) {
 		LOG_ERR("Incorrect length, canceling write");
+		if (gatt_async_write_undo(conn, params, -EBADMSG)) {
+			return;
+		}
+
 		if (gatt_cancel_all_writes(conn, params)) {
 			goto fail;
 		}
@@ -6475,6 +6633,10 @@ static void gatt_prepare_write_rsp(struct bt_conn *conn, int err,
 	data_valid = memcmp(params->data, rsp->value, len) == 0;
 	if (params->offset != rsp->offset || !data_valid) {
 		LOG_ERR("Incorrect offset or data in response, canceling write");
+		if (gatt_async_write_undo(conn, params, -EBADMSG)) {
+			return;
+		}
+
 		if (gatt_cancel_all_writes(conn, params)) {
 			goto fail;
 		}
@@ -6489,7 +6651,8 @@ static void gatt_prepare_write_rsp(struct bt_conn *conn, int err,
 
 	/* If there is no more data execute */
 	if (!params->length) {
-		if (gatt_exec_write(conn, params)) {
+		err = gatt_exec_write(conn, params);
+		if (err) {
 			goto fail;
 		}
 
@@ -6497,12 +6660,17 @@ static void gatt_prepare_write_rsp(struct bt_conn *conn, int err,
 	}
 
 	/* Write next chunk */
-	if (!bt_gatt_write(conn, params)) {
+	err = BT_ASYNC_INNER(bt_gatt_write)(conn, params);
+	if (!err) {
 		/* Success */
 		return;
 	}
 
 fail:
+	if (gatt_async_write_undo(conn, params, err)) {
+		return;
+	}
+
 	/* Notify application that the write operation has failed */
 	params->func(conn, BT_ATT_ERR_UNLIKELY, params);
 }
@@ -6571,12 +6739,13 @@ static int gatt_write_encode(struct net_buf *buf, size_t len, void *user_data)
 	return 0;
 }
 
-int bt_gatt_write(struct bt_conn *conn, struct bt_gatt_write_params *params)
+BT_ASYNC_INNER_FN(bt_gatt_write)(struct bt_conn *conn, struct bt_gatt_write_params *params)
 {
 	size_t len;
 
 	__ASSERT(conn, "invalid parameters\n");
-	__ASSERT(params && params->func, "invalid parameters\n");
+	__ASSERT(params && (IS_ENABLED(CONFIG_BT_ASYNC_API) || params->func),
+		 "invalid parameters\n");
 	__ASSERT(params->handle, "invalid parameters\n");
 
 	if (conn->state != BT_CONN_CONNECTED) {
@@ -6595,6 +6764,17 @@ int bt_gatt_write(struct bt_conn *conn, struct bt_gatt_write_params *params)
 	return gatt_req_send(conn, gatt_write_rsp, params, gatt_write_encode,
 			     BT_ATT_OP_WRITE_REQ, len, BT_ATT_CHAN_OPT(params));
 }
+
+#if defined(CONFIG_BT_ASYNC_API)
+/* Whether gatt_write() prepares the write in parts. The peer has one queue for them and executes
+ * all that is in it, so an operation has that to itself.
+ */
+static bool gatt_write_is_long(struct bt_conn *conn, const struct bt_gatt_write_params *params)
+{
+	return params->offset > 0U ||
+	       sizeof(struct bt_att_write_req) + params->length > bt_att_get_mtu(conn) - 1;
+}
+#endif /* CONFIG_BT_ASYNC_API */
 
 static void gatt_write_ccc_rsp(struct bt_conn *conn, int err,
 			       const void *pdu, uint16_t length,
@@ -7014,6 +7194,34 @@ static int gatt_async_exchange_mtu(struct bt_conn *conn, struct bt_async_op *op)
 	return err;
 }
 
+/* A write in parts gets the queue of the peer to itself, unless a synchronous one is using it */
+static int gatt_async_write(struct bt_conn *conn, struct bt_gatt_write_params *params,
+			    struct bt_async_op *op)
+{
+	const bool is_long = gatt_write_is_long(conn, params);
+	bool is_busy;
+
+	if (is_long) {
+		bt_dev_lock();
+
+		is_busy = bt_att_is_op_pending(conn, BT_ATT_OP_PREPARE_WRITE_REQ) ||
+			  bt_att_is_op_pending(conn, BT_ATT_OP_EXEC_WRITE_REQ);
+		if (!is_busy) {
+			op->_priv.step |= GATT_ASYNC_LONG;
+			atomic_set_bit(conn->flags, BT_CONN_GATT_LONG_WRITE);
+		}
+
+		bt_dev_unlock();
+
+		if (is_busy) {
+			return -EBUSY;
+		}
+	}
+
+	return is_long ? gatt_prepare_write(conn, params)
+		       : BT_ASYNC_INNER(bt_gatt_write)(conn, params);
+}
+
 /* A synchronous procedure has a request with the parameters */
 static bool gatt_params_have_req(struct bt_conn *conn, const void *params)
 {
@@ -7064,6 +7272,10 @@ static int gatt_async_start(struct bt_async_op *op)
 		case GATT_ASYNC_READ:
 			err = BT_ASYNC_INNER(bt_gatt_read)(conn, params);
 			break;
+		case GATT_ASYNC_WRITE:
+		case GATT_ASYNC_WRITE_LONG:
+			err = gatt_async_write(conn, params, op);
+			break;
 		default:
 			err = -EINVAL;
 			break;
@@ -7075,6 +7287,21 @@ static int gatt_async_start(struct bt_async_op *op)
 	}
 
 	return BT_ASYNC_PENDING;
+}
+
+/* The request changes something when the peer has got it. All others only read. */
+static bool gatt_async_has_effect(const struct bt_att_req *req)
+{
+	return req->att_op == BT_ATT_OP_WRITE_REQ || req->att_op == BT_ATT_OP_PREPARE_WRITE_REQ ||
+	       req->att_op == BT_ATT_OP_MTU_REQ;
+}
+
+/* The peer has the parts of a write, and drops them only when it is told so: if this request does
+ * not, it writes them
+ */
+static bool gatt_async_must_be_sent(const struct bt_att_req *req)
+{
+	return req->att_op == BT_ATT_OP_EXEC_WRITE_REQ;
 }
 
 static void gatt_async_abort(struct bt_async_op *op, int err)
@@ -7100,9 +7327,13 @@ static void gatt_async_abort(struct bt_async_op *op, int err)
 		return;
 	}
 
-	/* -ECANCELED says that the operation has had no effect. All other requests only read. */
+	if (err == -ECANCELED && gatt_async_must_be_sent(req)) {
+		return;
+	}
+
+	/* -ECANCELED says that the operation has had no effect */
 	if (!bt_att_async_req_cancel(conn, req,
-				     err == -ECANCELED && req->att_op == BT_ATT_OP_MTU_REQ)) {
+				     err == -ECANCELED && gatt_async_has_effect(req))) {
 		return;
 	}
 
@@ -7112,9 +7343,19 @@ static void gatt_async_abort(struct bt_async_op *op, int err)
 	func(conn, err, NULL, 0U, req->user_data);
 }
 
+/* The requests of several procedures wait in the queue of ATT, but only one write at a time can
+ * have the queue of the peer
+ */
+static bool gatt_async_holds(const struct bt_async_op *op, const struct bt_async_op *next)
+{
+	return (op->_priv.step & GATT_ASYNC_LONG) != 0U &&
+	       BT_ASYNC_ARGS(next, const struct gatt_async_args)->kind == GATT_ASYNC_WRITE_LONG;
+}
+
 static const struct bt_async_proc gatt_async_proc = {
 	.start = gatt_async_start,
 	.abort = gatt_async_abort,
+	.holds = gatt_async_holds,
 };
 
 /* The synchronous functions, next to operations */
@@ -7134,6 +7375,17 @@ int bt_gatt_read(struct bt_conn *conn, struct bt_gatt_read_params *params)
 	}
 
 	return BT_ASYNC_INNER(bt_gatt_read)(conn, params);
+}
+
+int bt_gatt_write(struct bt_conn *conn, struct bt_gatt_write_params *params)
+{
+	__ASSERT(params && params->func, "invalid parameters\n");
+
+	if (gatt_async_has(params)) {
+		return -EBUSY;
+	}
+
+	return BT_ASYNC_INNER(bt_gatt_write)(conn, params);
 }
 
 static int gatt_async_submit(struct bt_conn *conn, void *params, enum gatt_async_kind kind,
@@ -7186,6 +7438,24 @@ int bt_gatt_read_async(struct bt_conn *conn, struct bt_gatt_read_params *params,
 	}
 
 	return gatt_async_submit(conn, params, GATT_ASYNC_READ, op);
+}
+
+int bt_gatt_write_async(struct bt_conn *conn, struct bt_gatt_write_params *params,
+			struct bt_async_op *op)
+{
+	if (params == NULL || params->handle == 0U ||
+	    (params->data == NULL && params->length > 0U)) {
+		return -EINVAL;
+	}
+
+	return gatt_async_submit(conn, params,
+				 (params->offset > 0U ||
+				  params->length > BT_ATT_DEFAULT_LE_MTU -
+							   sizeof(struct bt_att_hdr) -
+							   sizeof(struct bt_att_write_req))
+					 ? GATT_ASYNC_WRITE_LONG
+					 : GATT_ASYNC_WRITE,
+				 op);
 }
 #endif /* CONFIG_BT_ASYNC_API */
 

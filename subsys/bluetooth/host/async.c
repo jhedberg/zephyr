@@ -418,8 +418,8 @@ void bt_async_conn_end_all(struct bt_conn *conn)
 	} while (conn_ops_end(conn));
 }
 
-/* Whether an operation that is to end the connection of this one is in progress. Called with the
- * lock held.
+/* Whether an operation in progress for the same connection does not let this one start: one that is
+ * to end the connection, or that the function says so of. Called with the lock held.
  */
 static bool op_is_held(const struct bt_async_op *op)
 {
@@ -427,9 +427,14 @@ static bool op_is_held(const struct bt_async_op *op)
 
 	SYS_SLIST_FOR_EACH_NODE(&bt_dev.async.ops, node) {
 		const struct bt_async_op *other = op_of(node);
+		const struct bt_async_proc *proc = other->_priv.proc;
 
-		if (other->_priv.state == OP_ACTIVE && other->_priv.conn == op->_priv.conn &&
-		    other->_priv.proc->ends_conn) {
+		if (other->_priv.state != OP_ACTIVE || other->_priv.conn != op->_priv.conn) {
+			continue;
+		}
+
+		if (proc->ends_conn ||
+		    (proc == op->_priv.proc && proc->holds != NULL && proc->holds(other, op))) {
 			return true;
 		}
 	}

@@ -2596,6 +2596,9 @@ struct bt_gatt_write_params {
  *  Allow a pending request to resolve before retrying, or call this function
  *  from a separate thread to get blocking behavior. Queue size is controlled
  *  by @kconfig{CONFIG_BT_ATT_TX_COUNT}.
+ *
+ *  @retval -EBUSY An asynchronous operation has @p params, or is writing a value that takes several
+ *  requests, as this one does, see @ref bt_async.
  */
 int bt_gatt_write(struct bt_conn *conn, struct bt_gatt_write_params *params);
 
@@ -2886,9 +2889,11 @@ int bt_gatt_unsubscribe(struct bt_conn *conn,
  * @kconfig{CONFIG_BT_ASYNC_API}, and complete when the procedure has ended, see @ref bt_async for
  * what all asynchronous operations have in common. In contrast to the synchronous functions, they
  * can be called from any thread without waiting for a request or a buffer. The operation is told
- * the result of the procedure, and the callback in the parameters is only told data:
- * @c func is not invoked for the end of the procedure or for an error. When it returns
- * @ref BT_GATT_ITER_STOP, the operation completes with 0.
+ * the result of the procedure, and the callbacks in the parameters are only told data:
+ *
+ * - A @c func of a discovery or a read is not invoked for the end of the procedure or for an error.
+ *   When it returns @ref BT_GATT_ITER_STOP, the operation completes with 0.
+ * - The @c func of a write is not invoked, and may be NULL.
  *
  * The parameters, and what they point to, are borrowed until the operation has completed, and the
  * Host changes some of them, as the synchronous functions do. The callback for data may change them
@@ -2911,13 +2916,16 @@ int bt_gatt_unsubscribe(struct bt_conn *conn,
  *   BR/EDR, and the connection is still up. The peer may have done what it was asked for.
  * - -EMSGSIZE: No ATT bearer of the connection can carry the request.
  * - -EBUSY: A synchronous procedure is using the parameters, or two threads gave them to two
- *   operations at the same time. That is only noticed for the same connection.
+ *   operations at the same time. That is only noticed for the same connection. Or a synchronous
+ *   write that takes several requests is going on and this one takes several as well.
  * - Another negative error number that the synchronous function returns.
  *
  * A cancel ends a discovery or a read at once, also when a part of the data has been delivered
  * already. One in a callback for data takes effect when that has been invoked for the rest of the
- * same response. It ends an MTU exchange before the request has been sent. The result is -ECANCELED
- * then. After that the exchange goes on to its end, and the peer has 30 seconds for the response.
+ * same response. It ends a write or an MTU exchange before the request has been sent, and a write
+ * that takes several requests until the last of them. The result is -ECANCELED then, and the peer
+ * has not been changed. In all other cases the procedure goes on to its end, and the peer has 30
+ * seconds for the response to each of its requests.
  * @{
  */
 
@@ -2989,6 +2997,31 @@ int bt_gatt_discover_async(struct bt_conn *conn, struct bt_gatt_discover_params 
  */
 int bt_gatt_read_async(struct bt_conn *conn, struct bt_gatt_read_params *params,
 		       struct bt_async_op *op);
+
+/** @brief Write Attribute Value by handle, asynchronously.
+ *
+ *  Completes with 0 when the peer has written the value. A value that does not fit into one request
+ *  is sent in several parts, which the peer writes at the end. If that fails or is cancelled in
+ *  between, and the connection stays, the peer is told to drop the parts that it has got, before
+ *  the operation completes. As the peer has one place for them, an operation that may write in
+ *  parts waits for one that does on the same connection.
+ *
+ *  @param conn   Connection object. The operation holds a reference to it.
+ *  @param params Write parameters, borrowed until the operation has completed, as is the data. A
+ *                write in several parts changes the data pointer, the length and the offset: set
+ *                them again before the next use.
+ *  @param op     Operation to use.
+ *
+ *  @retval 0          The operation is accepted, and completes once.
+ *  @retval -EINVAL    The parameters have no handle, or a length without data, or @p op has no
+ *                     completion callback.
+ *  @retval -ENOTSUP   @p conn is of a type without attributes.
+ *  @retval -EBUSY     @p op is in progress, or an operation that is has @p params.
+ *  @retval -EHOSTDOWN Bluetooth is not enabled, is being disabled, or the controller has stopped
+ *                     responding.
+ */
+int bt_gatt_write_async(struct bt_conn *conn, struct bt_gatt_write_params *params,
+			struct bt_async_op *op);
 
 /** @} */
 

@@ -76,6 +76,8 @@
  *
  * While an operation has borrowed the parameters of a GATT procedure, all other functions refuse
  * them with -EBUSY. An operation completes with -EBUSY if a synchronous procedure is using them.
+ * The same holds for a synchronous write and an operation that writes, on one connection and in
+ * several parts each: the later one is refused, or completes, with -EBUSY.
  *
  * <b>Completion.</b> The result is 0 or a negative error number. The function tells which. The
  * requests of a GATT client can also complete with the error that the peer responded with, a

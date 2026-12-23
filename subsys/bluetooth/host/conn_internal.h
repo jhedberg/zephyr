@@ -108,6 +108,7 @@ enum {
 
 #if defined(CONFIG_BT_ASYNC_API)
 	BT_CONN_DISCONNECT_ACCEPTED,          /* The controller takes the connection down */
+	BT_CONN_GATT_LONG_WRITE,              /* An asynchronous write has the peer's queue */
 #endif /* CONFIG_BT_ASYNC_API */
 
 	/* Total number of flags - must be at the end of the enum */

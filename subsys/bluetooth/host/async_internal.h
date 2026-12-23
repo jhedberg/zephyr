@@ -63,6 +63,11 @@ struct bt_async_proc {
 	 */
 	bool ends_conn;
 
+	/* Whether an operation in progress keeps another one with the same description, for the
+	 * same connection, from starting. NULL if none does. Called under a spinlock.
+	 */
+	bool (*holds)(const struct bt_async_op *op, const struct bt_async_op *next);
+
 	/* What an operation that is not for a connection changes, see bt_async_sync_begin(), or
 	 * NULL. Called under a spinlock.
 	 */
