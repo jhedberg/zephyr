@@ -344,4 +344,26 @@ static ZTEST(gap_async_rpa, test_rotation_asked_for_during_create)
 	zexpect_ok(oob_get());
 }
 
+/* A set that is started, stopped and deleted while the rotation has it paused */
+static ZTEST(gap_async_rpa, test_set_while_paused)
+{
+	struct bt_le_ext_adv *adv = NULL;
+
+	zassert_ok(bt_le_ext_adv_create_async(BT_DEV_DEFAULT, BT_LE_EXT_ADV_NCONN, NULL, &adv,
+					      &op.op));
+	zassert_ok(test_op_wait(&op));
+	zassert_ok(bt_le_ext_adv_start_async(adv, NULL, &op.op));
+	zassert_ok(test_op_wait(&op));
+	(void)events_get();
+
+	ctlr_hold("A0:0");
+	rotate();
+	ctlr_held_wait();
+	zassert_ok(bt_le_ext_adv_stop_async(adv, &stop_op.op));
+	zassert_ok(bt_le_ext_adv_delete_async(adv, &op.op));
+	EXPECT_EVENTS("");
+	ctlr_release();
+	EXPECT_EVENTS("stop=0 op=0");
+	zexpect_false(ctlr.adv[0].exists);
+}
 #endif /* CONFIG_BT_EXT_ADV */

@@ -29,6 +29,7 @@ tests:
       - CONFIG_BT_EXT_ADV_MAX_ADV_SET=3
       - CONFIG_BT_PRIVACY=y
       - CONFIG_BT_RPA_TIMEOUT_DYNAMIC=y
+      - CONFIG_BT_DECISION_BASED_ADV_FILTERING=y
   bluetooth.host_async_gap.ctlr_rand:
     # The random numbers for an address are another command
     extra_configs:

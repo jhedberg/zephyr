@@ -30,6 +30,8 @@ struct ctlr_state {
 	struct {
 		bool exists;
 		bool enabled;
+		uint16_t duration;
+		uint8_t max_events;
 		bt_addr_t addr;
 		/* Advertising data, with all fragments */
 		struct {
@@ -67,7 +69,7 @@ void ctlr_le_reset(void);
 const char *ctlr_log(void);
 
 /* The parameters of the last command with this name but for the handle, or NULL if there was none.
- * Kept for S1, SP, I and AP.
+ * Kept for S1, SP, I, AP and A1.
  */
 const void *ctlr_param(const char *name);
 
@@ -98,5 +100,8 @@ void ctlr_initiator_end(uint8_t status);
 
 /* That connection is down */
 void ctlr_disconnect(void);
+
+/* The time for a set has passed */
+void ctlr_adv_timeout(uint8_t handle);
 
 #endif /* TESTS_BLUETOOTH_HOST_ASYNC_GAP_SRC_CTLR_LE_H_ */

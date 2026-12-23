@@ -127,13 +127,17 @@ CALL(set_data_long, bt_le_ext_adv_set_data(set, ad_long, 2U, NULL, 0U),
 	bt_le_ext_adv_set_data_async(set, ad_long, 2U, NULL, 0U, op))
 CALL(set_data_scan, bt_le_ext_adv_set_data(set, NULL, 0U, ad, 1U),
 	bt_le_ext_adv_set_data_async(set, NULL, 0U, ad, 1U, op))
+CALL(set_start, bt_le_ext_adv_start(set, NULL), bt_le_ext_adv_start_async(set, NULL, op))
+CALL(set_create_nconn, bt_le_ext_adv_create(BT_LE_EXT_ADV_NCONN, NULL, &set),
+	bt_le_ext_adv_create_async(BT_DEV_DEFAULT, BT_LE_EXT_ADV_NCONN, NULL, &set, op))
+CALL(set_stop, bt_le_ext_adv_stop(set), bt_le_ext_adv_stop_async(set, op))
 CALL(set_delete, bt_le_ext_adv_delete(set), bt_le_ext_adv_delete_async(set, op))
 
 static void set_create_and_start(int *ret)
 {
 	set_create(ret);
 	if (*ret == 0) {
-		*ret = bt_le_ext_adv_start(set, NULL);
+		set_start(ret);
 	}
 }
 
@@ -262,6 +266,14 @@ static const struct equiv_case cases[] = {
 	CASE(set_create_and_start, set_data_long),
 	CASES_CMD(set_create, set_data, "AD:0"),
 	CASES_CMD(set_create, set_data_long, "AD:0"),
+	CASE(set_create, set_start),
+	CASE(set_create_and_start, set_start),
+	CASES_CMD(set_create, set_start, "A1:0"),
+	CASE(NULL, set_create_nconn),
+	CASE(set_create_nconn, set_start),
+	CASE(set_create, set_stop),
+	CASE(set_create_and_start, set_stop),
+	CASES_CMD(set_create_and_start, set_stop, "A0:0"),
 	CASE(set_create, set_delete),
 	CASE(set_create_and_start, set_delete),
 	CASES_CMD(set_create, set_delete, "AX:0"),
@@ -301,7 +313,7 @@ static void hash_add(uint32_t *hash, const void *data, size_t len)
 
 static uint32_t ctlr_hash(void)
 {
-	static const char *const names[] = {"SP", "S1", "I", "AP"};
+	static const char *const names[] = {"SP", "S1", "I", "AP", "A1"};
 	uint32_t hash = 0U;
 
 	ARRAY_FOR_EACH(names, i) {

@@ -55,6 +55,7 @@ static struct {
 	{.name = "SP"},
 	{.name = "I"},
 	{.name = "AP"},
+	{.name = "A1"},
 };
 
 static void param_record(const char *name, const uint8_t *val, uint8_t len)
@@ -349,6 +350,8 @@ static uint8_t set_apply(uint16_t opcode, const uint8_t *param)
 		}
 
 		ctlr.adv[set].enabled = (enable->enable != 0U);
+		ctlr.adv[set].duration = sys_le16_to_cpu(enable->s[0].duration);
+		ctlr.adv[set].max_events = enable->s[0].max_ext_adv_evts;
 		return BT_HCI_ERR_SUCCESS;
 	}
 	}
@@ -444,6 +447,8 @@ static void rp_fill(uint16_t opcode, uint8_t *rp)
 		features[BT_LE_FEAT_BIT_PRIVACY / 8U] |= BIT(BT_LE_FEAT_BIT_PRIVACY % 8U);
 		if (IS_ENABLED(CONFIG_BT_EXT_ADV)) {
 			features[BT_LE_FEAT_BIT_EXT_ADV / 8U] |= BIT(BT_LE_FEAT_BIT_EXT_ADV % 8U);
+			features[BT_LE_FEAT_BIT_DECISION_ADV_FILTER / 8U] |=
+				BIT(BT_LE_FEAT_BIT_DECISION_ADV_FILTER % 8U);
 		}
 		break;
 	}
@@ -561,4 +566,16 @@ void ctlr_initiator_end(uint8_t status)
 void ctlr_disconnect(void)
 {
 	ctlr_disconn_complete(CTLR_HANDLE(0), BT_HCI_ERR_REMOTE_USER_TERM_CONN);
+}
+
+void ctlr_adv_timeout(uint8_t handle)
+{
+	struct bt_hci_evt_le_adv_set_terminated *terminated;
+	struct net_buf *evt;
+
+	ctlr.adv[handle].enabled = false;
+	terminated = ctlr_meta_create(&evt, BT_HCI_EVT_LE_ADV_SET_TERMINATED, sizeof(*terminated));
+	terminated->status = BT_HCI_ERR_ADV_TIMEOUT;
+	terminated->adv_handle = handle;
+	ctlr_evt_send(evt);
 }
