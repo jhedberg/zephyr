@@ -2069,6 +2069,7 @@ struct bt_conn_le_create_param {
  *  @param[out] conn         Valid connection object on success.
  *
  *  @return Zero on success or (negative) error code on failure.
+ *  @retval -EBUSY An asynchronous operation that scans is being carried out, see @ref bt_async.
  */
 int bt_conn_le_create(const bt_addr_le_t *peer,
 		      const struct bt_conn_le_create_param *create_param,
@@ -2106,6 +2107,7 @@ struct bt_conn_le_create_synced_param {
  *  @param[out] conn         Valid connection object on success.
  *
  *  @return Zero on success or (negative) error code on failure.
+ *  @retval -EBUSY As for bt_conn_le_create().
  */
 int bt_conn_le_create_synced(const struct bt_le_ext_adv *adv,
 			     const struct bt_conn_le_create_synced_param *synced_param,
@@ -2136,6 +2138,7 @@ int bt_conn_le_create_synced(const struct bt_le_ext_adv *adv,
  *  @retval -ENOTSUP If the Controller does not support LE, or if a BT_CONN_LE_OPT_DECISIONS*
  *                   option is set and the Controller does not support Decision-Based
  *                   Advertising Filtering.
+ *  @retval -EBUSY As for bt_conn_le_create().
  */
 int bt_conn_le_create_auto(const struct bt_conn_le_create_param *create_param,
 			   const struct bt_le_conn_param *conn_param);
@@ -2143,6 +2146,7 @@ int bt_conn_le_create_auto(const struct bt_conn_le_create_param *create_param,
 /** @brief Stop automatic connect creation.
  *
  *  @return Zero on success or (negative) error code on failure.
+ *  @retval -EBUSY As for bt_conn_le_create().
  */
 int bt_conn_create_auto_stop(void);
 

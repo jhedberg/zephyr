@@ -2185,6 +2185,284 @@ int bt_le_scan_stop(void)
 
 	return (err != 0) ? err : bt_async_sync_end(BT_ASYNC_INNER(bt_le_scan_stop)());
 }
+
+static const void *scan_async_object(const struct bt_async_op *op)
+{
+	ARG_UNUSED(op);
+
+	return BT_ASYNC_SCANNER;
+}
+
+/* The scanner in the commands of an operation, in place of scan_update() and what calls that */
+static const struct bt_hci_cmd_state_set bt_le_scan_async_stopped = {bt_dev.flags, BT_DEV_SCANNING,
+								     false};
+static const struct bt_hci_cmd_state_set bt_le_scan_async_started = {bt_dev.flags, BT_DEV_SCANNING,
+								     true};
+
+/* The encoders of the steps. The one that enables the scanner is the same as the one that disables
+ * it.
+ */
+static bool wants_filter_dup(void)
+{
+	return bt_dev.gap_async.step == BT_GAP_ASYNC_SCAN_START &&
+	       (bt_dev.gap_async.scan_param.options & BT_LE_SCAN_OPT_FILTER_DUPLICATE) != 0U;
+}
+
+#if defined(CONFIG_BT_EXT_ADV)
+static int ext_scan_enable_encode(struct net_buf *buf, struct bt_hci_cmd_op *op)
+{
+	const bool enable = bt_dev.gap_async.step == BT_GAP_ASYNC_SCAN_START;
+
+	ARG_UNUSED(op);
+	ext_scan_enable_add(buf, enable, wants_filter_dup(),
+			    enable ? bt_dev.gap_async.scan_param.timeout : 0U);
+
+	return 0;
+}
+
+static int ext_scan_param_encode(struct net_buf *buf, struct bt_hci_cmd_op *op)
+{
+	ARG_UNUSED(op);
+	ext_scan_param_add(buf, &bt_dev.gap_async.scan_param, bt_dev.gap_async.own_addr_type);
+
+	return 0;
+}
+#endif /* CONFIG_BT_EXT_ADV */
+
+static int bt_le_scan_async_enable_encode(struct net_buf *buf, struct bt_hci_cmd_op *op)
+{
+	ARG_UNUSED(op);
+	scan_enable_add(buf, bt_dev.gap_async.step == BT_GAP_ASYNC_SCAN_START, wants_filter_dup());
+
+	return 0;
+}
+
+static int legacy_scan_param_encode(struct net_buf *buf, struct bt_hci_cmd_op *op)
+{
+	ARG_UNUSED(op);
+	scan_param_add(buf, &bt_dev.gap_async.scan_param, bt_dev.gap_async.own_addr_type);
+
+	return 0;
+}
+
+/* The scanner runs with the parameters that it was given. They only count while it runs. */
+static int bt_le_scan_async_start_rsp(struct bt_hci_cmd_op *op, struct net_buf *rp)
+{
+	ARGS_UNUSED(op, rp);
+
+	(void)memcpy(&scan_state.used_scan_param, &bt_dev.gap_async.scan_param,
+		     sizeof(scan_state.used_scan_param));
+
+	return 0;
+}
+
+/* One for each set of commands. The enable command is the last one, so that the operation completes
+ * with the response to it, before the first report.
+ */
+#define SCAN_ASYNC_STEPS(_opcode_param, _param, _opcode_enable, _enable)                           \
+	{                                                                                          \
+		.opcode = _opcode_enable,                                                          \
+		.plan = BT_GAP_ASYNC_SCAN_STOP,                                                    \
+		.encode = _enable,                                                                 \
+		.state = &bt_le_scan_async_stopped,                                                \
+	},                                                                                         \
+	BT_ID_ASYNC_ADDR_STEP,                                                                     \
+	{                                                                                          \
+		.opcode = _opcode_param,                                                           \
+		.plan = BT_GAP_ASYNC_SCAN_START,                                                   \
+		.encode = _param,                                                                  \
+	},                                                                                         \
+	{                                                                                          \
+		.opcode = _opcode_enable,                                                          \
+		.plan = BT_GAP_ASYNC_SCAN_START,                                                   \
+		.encode = _enable,                                                                 \
+		.state = &bt_le_scan_async_started,                                                \
+		.rsp = bt_le_scan_async_start_rsp,                                                 \
+	},
+
+#if defined(CONFIG_BT_EXT_ADV)
+static const struct bt_hci_cmd_step ext_scan_steps[] = {
+	SCAN_ASYNC_STEPS(BT_HCI_OP_LE_SET_EXT_SCAN_PARAM, ext_scan_param_encode,
+			 BT_HCI_OP_LE_SET_EXT_SCAN_ENABLE, ext_scan_enable_encode)
+};
+
+static const struct bt_hci_cmd_seq ext_scan_seq = BT_GAP_ASYNC_SEQ_INIT(ext_scan_steps);
+#endif /* CONFIG_BT_EXT_ADV */
+
+static const struct bt_hci_cmd_step legacy_scan_steps[] = {
+	SCAN_ASYNC_STEPS(BT_HCI_OP_LE_SET_SCAN_PARAM, legacy_scan_param_encode,
+			 BT_HCI_OP_LE_SET_SCAN_ENABLE, bt_le_scan_async_enable_encode)
+};
+
+static const struct bt_hci_cmd_seq legacy_scan_seq = BT_GAP_ASYNC_SEQ_INIT(legacy_scan_steps);
+
+static int scan_async_send(struct bt_async_op *op, bt_gap_async_next_t next)
+{
+#if defined(CONFIG_BT_EXT_ADV)
+	if (BT_DEV_FEAT_LE_EXT_ADV(bt_dev.le.features)) {
+		return bt_gap_async_send(op, &ext_scan_seq, next);
+	}
+#endif /* CONFIG_BT_EXT_ADV */
+
+	return bt_gap_async_send(op, &legacy_scan_seq, next);
+}
+
+/* Plans what has the scanner run as its users want, as scan_update() does. Returns 1 if there is
+ * something to send, 0 if it does so already, or an error.
+ */
+static int scan_async_plan(uint32_t steps)
+{
+	struct bt_le_scan_param *param = &bt_dev.gap_async.scan_param;
+	enum scan_action action;
+	int err;
+
+	select_scan_params(param);
+	action = get_scan_action(param);
+	if (action == SCAN_ACTION_NONE) {
+		return 0;
+	}
+
+	bt_dev.gap_async.steps = steps;
+
+	if (action != SCAN_ACTION_START) {
+		bt_dev.gap_async.steps |= BT_GAP_ASYNC_SCAN_STOP;
+	}
+
+	if (action != SCAN_ACTION_STOP) {
+		if (IS_ENABLED(CONFIG_BT_EXT_ADV) && BT_DEV_FEAT_LE_EXT_ADV(bt_dev.le.features) &&
+		    param->timeout > 0U) {
+			scan_limited_set();
+		}
+
+		err = bt_id_async_scan_own_addr(&bt_dev.gap_async.own_addr_type);
+		if (err != 0) {
+			return err;
+		}
+
+		bt_dev.gap_async.steps |= BT_GAP_ASYNC_SCAN_START;
+	}
+
+	return 1;
+}
+
+static int scan_start_next(struct bt_async_op *op, int err)
+{
+	if (err == 0) {
+		return 0;
+	}
+
+	/* As bt_le_scan_user_add() */
+	atomic_clear_bit(scan_state.scan_flags, BT_LE_SCAN_USER_EXPLICIT_SCAN);
+	atomic_clear_bit(bt_dev.flags, BT_DEV_SCAN_LIMITED);
+
+	if (err != -EHOSTDOWN) {
+		/* It may have been stopped for this. If somebody else needs it, it is started
+		 * again, after the operation when this comes in the middle of that.
+		 */
+		(void)scan_update();
+	}
+
+	return err;
+}
+
+BT_ASYNC_ARGS_CHECK(struct bt_le_scan_param);
+
+static int scan_start_async(struct bt_async_op *op)
+{
+	const struct bt_le_scan_param *param = BT_ASYNC_ARGS(op, const struct bt_le_scan_param);
+	int err;
+
+	err = scan_start_check(param);
+	if (err == 0) {
+		err = scan_check_if_state_allowed(BT_LE_SCAN_USER_EXPLICIT_SCAN);
+	}
+
+	if (err != 0) {
+		return err;
+	}
+
+	if (IS_ENABLED(CONFIG_BT_SMP)) {
+		/* Before anything is sent, as it is put off after that */
+		bt_id_pending_keys_update();
+	}
+
+	(void)memcpy(&scan_state.explicit_scan_param, param, sizeof(*param));
+	scan_dev_found_cb = NULL;
+	atomic_set_bit(scan_state.scan_flags, BT_LE_SCAN_USER_EXPLICIT_SCAN);
+
+	err = scan_async_plan(BT_GAP_ASYNC_CAN_CANCEL);
+
+	return (err > 0) ? scan_async_send(op, scan_start_next) : scan_start_next(op, err);
+}
+
+int bt_priv_le_scan_start_async(const struct bt_le_scan_param *param, struct bt_async_op *op)
+{
+	static const struct bt_async_proc proc = {
+		.start = scan_start_async,
+		.abort = bt_gap_async_abort,
+		.object = scan_async_object,
+		.sets_addr = true,
+	};
+
+	if (IS_ENABLED(CONFIG_BT_PRIVACY)) {
+		return -ENOTSUP;
+	}
+
+	if (param == NULL || !valid_le_scan_param(param)) {
+		return -EINVAL;
+	}
+
+	return bt_async_submit(op, &proc, param, sizeof(*param));
+}
+
+static int scan_stop_async(struct bt_async_op *op)
+{
+	bool is_limited;
+	int err;
+
+	bt_scan_softreset();
+
+	is_limited = IS_ENABLED(CONFIG_BT_EXT_ADV) &&
+		     atomic_test_and_clear_bit(bt_dev.flags, BT_DEV_SCAN_LIMITED);
+	if (is_limited) {
+		atomic_clear_bit(bt_dev.flags, BT_DEV_RPA_VALID);
+	}
+
+	atomic_clear_bit(scan_state.scan_flags, BT_LE_SCAN_USER_EXPLICIT_SCAN);
+
+	err = scan_async_plan(0U);
+	if (err > 0) {
+		err = scan_async_send(op, NULL);
+	} else if (err == 0) {
+		/* What it has reported may still have to be handled */
+		err = bt_gap_async_wait(op, NULL);
+	} else {
+		/* It goes on */
+	}
+
+	if (IS_ENABLED(CONFIG_BT_SMP) && is_limited) {
+		/* Done when the scanner has stopped */
+		bt_id_pending_keys_update();
+	}
+
+	return err;
+}
+
+int bt_priv_le_scan_stop_async(struct bt_async_op *op)
+{
+	static const struct bt_async_proc proc = {
+		.start = scan_stop_async,
+		.abort = bt_gap_async_abort,
+		.object = scan_async_object,
+		.sets_addr = true,
+	};
+
+	if (IS_ENABLED(CONFIG_BT_PRIVACY)) {
+		return -ENOTSUP;
+	}
+
+	return bt_async_submit(op, &proc, NULL, 0U);
+}
 #endif /* CONFIG_BT_ASYNC_API */
 
 int bt_le_scan_cb_register(struct bt_le_scan_cb *cb)

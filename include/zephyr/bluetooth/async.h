@@ -34,15 +34,36 @@
  * - -EBUSY: The operation is in progress.
  * - -EHOSTDOWN: Bluetooth is not enabled, is being disabled, or the Controller has stopped
  *   responding.
- * - -ENOTSUP: The type of the object does not support the operation.
+ * - -ENOTSUP: The type of the object does not support the operation, or the build does not: with
+ *   @kconfig{CONFIG_BT_MESH}, operations that scan are not available.
  *
  * A call that returns an error changes nothing, and no completion follows. What depends on the
  * state of the Host, of an object or of the peer, such as a connection that is gone, is not judged
  * by the call but when the turn of the operation has come, and is its result.
  *
- * <b>Order.</b> An operation that is accepted after a disconnect of the same connection waits until
- * that has completed, and is judged by the state that it finds then, also if the disconnect has
- * failed. Operations for different connections do not depend on each other.
+ * <b>Order.</b> Operations that scan are carried out one after the other, in the order in which
+ * they were accepted. One that needs what another one leaves behind can be submitted right after
+ * it: it is judged by the state that it finds, also if the first one has failed.
+ *
+ * An operation that is accepted after a disconnect of the same connection waits until that has
+ * completed, and is judged in the same way. Operations for different connections do not depend on
+ * each other.
+ *
+ * <b>Synchronous functions.</b> They do not wait for operations that have not started, but do not
+ * get into the middle of one that scans either: bt_le_scan_start(), bt_le_scan_stop() and the
+ * functions that create a connection return -EBUSY then. So do bt_le_adv_start() and
+ * bt_le_adv_stop() without extended advertising, as the scanner and the advertiser have one random
+ * address in common. That also holds in the callbacks of the Host, which are invoked while the
+ * operation is carried out, but not in the completion callback of the operation itself. A callback
+ * that takes long makes that time longer. A later version may wait in place of returning -EBUSY, so
+ * the caller must not hold what a callback of the Host waits for.
+ *
+ * In the same way, an operation that scans does not start while another thread is in the middle of
+ * one of these functions, and what the Host does by itself with the scanner and the initiator is
+ * put off for both: for example, the connection to a peer that the scanner has found is created
+ * afterwards. The functions for periodic advertising and synchronization, for the identities and
+ * for the Filter Accept List are not kept apart from operations: their commands can mix, as those
+ * of two synchronous functions in two threads.
  *
  * <b>Completion.</b> The result is 0 or a negative error number. The function tells which. These
  * have the same meaning everywhere:
@@ -58,6 +79,12 @@
  *
  * The completion comes before the callbacks for what it leads to that the function names. Any other
  * callback can come first.
+ *
+ * An operation that scans does not complete before the callbacks for all that the Host has received
+ * before the last response of the Controller have returned. So no report of a scanner that it has
+ * stopped comes later. That takes an HCI driver that passes on events and responses in the order in
+ * which the Controller sent them. With one that hands over responses first, as for a Controller in
+ * the same image, something of the old run can still come after the next one has started.
  *
  * All operations of a connection complete before its bt_conn_cb.disconnected callback, also those
  * that completion callbacks submit when it is gone: the application can release there the memory
@@ -78,6 +105,21 @@
  * nor a timeout of the caller. The operation belongs to the caller again when the completion
  * callback is invoked, and the callback can submit it again or free it. With
  * @ref BT_ASYNC_WAITABLE, this is so when bt_async_wait() has returned 0.
+ *
+ * <b>Reception.</b> The Host goes on to handle events and data while the commands of an operation
+ * are on their way, so the operation does not need buffers for what comes in meanwhile. In some
+ * cases the Host waits for the response to a command all the same. If a bond has been added or
+ * removed that the Controller could not be told of at that time, the next operation that starts to
+ * scan does that first. Without @kconfig{CONFIG_BT_HOST_CRYPTO_PRNG}, the random numbers for a new
+ * private address come from the Controller. And a scanner that was stopped for an operation which
+ * then failed or was cancelled is started again if the Host still needs it. A synchronous function
+ * that is called in a callback of the Host waits there too. The HCI driver then has to be able to
+ * pass on the response although what came before it has not been handled. If it receives everything
+ * in one thread, which waits when there is no free buffer, that takes enough buffers for what the
+ * peers can send in the meantime (@kconfig{CONFIG_BT_BUF_ACL_RX_COUNT_EXTRA},
+ * @kconfig{CONFIG_BT_BUF_EVT_RX_COUNT}), or flow control from the Controller to the Host
+ * (@kconfig{CONFIG_BT_HCI_ACL_FLOW_CONTROL}). If a response does not get through within ten
+ * seconds, the Host takes the Controller for one that has stopped responding.
  *
  * <b>bt_disable().</b> No operation is accepted from the time that bt_disable() has started to
  * tear down the Host. When it has returned with success, every operation has its result. Called
@@ -139,7 +181,7 @@ typedef void (*bt_async_done_t)(struct bt_async_op *op, int result);
 /* The size, in words, of the arguments that a function keeps in the operation. The structures are
  * in the source files of the functions.
  */
-#define BT_PRIV_ASYNC_ARG_WORDS DIV_ROUND_UP(4, sizeof(uintptr_t))
+#define BT_PRIV_ASYNC_ARG_WORDS DIV_ROUND_UP(12, sizeof(uintptr_t))
 /** @endcond */
 
 /** @cond INTERNAL_HIDDEN */
@@ -202,8 +244,10 @@ struct bt_async_op {
 	struct {
 		sys_snode_t node;
 		const struct bt_async_proc *proc;
+#if defined(CONFIG_BT_CONN)
 		/* The connection that the operation is for, or NULL */
 		struct bt_conn *conn;
+#endif /* CONFIG_BT_CONN */
 		int16_t result;
 		uint8_t state;
 		uint8_t flags;

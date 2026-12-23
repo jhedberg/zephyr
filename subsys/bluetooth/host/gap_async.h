@@ -101,4 +101,7 @@ int bt_id_async_addr_rsp(struct bt_hci_cmd_op *op, struct net_buf *rp);
 		.rsp = bt_id_async_addr_rsp,                                                       \
 	}
 
+/* Plans the address for the scanner, as bt_id_set_scan_own_addr() */
+int bt_id_async_scan_own_addr(uint8_t *own_addr_type);
+
 #endif /* ZEPHYR_SUBSYS_BLUETOOTH_HOST_GAP_ASYNC_H_ */

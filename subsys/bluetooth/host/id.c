@@ -2037,10 +2037,20 @@ int bt_setup_random_id_addr(void)
 	return bt_id_create(NULL, NULL);
 }
 
-#if defined(CONFIG_BT_ASYNC_API)
+#if defined(CONFIG_BT_ASYNC_API) && defined(CONFIG_BT_OBSERVER)
 /* The random address in the commands of an operation, see gap_async.h. In place of
  * set_random_address() and what calls that.
  */
+static void async_addr_plan(const bt_addr_t *addr)
+{
+	bt_addr_copy(&bt_dev.gap_async.addr, addr);
+	bt_dev.gap_async.steps |= BT_GAP_ASYNC_ADDR;
+
+	if (IS_ENABLED(CONFIG_BT_LOG_SNIFFER_INFO)) {
+		LOG_INF("Random address: %s", bt_addr_str(addr));
+	}
+}
+
 int bt_id_async_addr_encode(struct net_buf *buf, struct bt_hci_cmd_op *op)
 {
 	ARG_UNUSED(op);
@@ -2063,7 +2073,7 @@ int bt_id_async_addr_rsp(struct bt_hci_cmd_op *op, struct net_buf *rp)
 
 	return 0;
 }
-#endif /* CONFIG_BT_ASYNC_API */
+#endif /* CONFIG_BT_ASYNC_API && CONFIG_BT_OBSERVER */
 
 /* The scanner and the initiator share the random address with a legacy
  * advertiser, which can hold an NRPA there.
@@ -2297,6 +2307,36 @@ static uint8_t scan_own_addr(enum role_addr *addr)
 
 	return BT_HCI_OWN_ADDR_PUBLIC;
 }
+
+#if defined(CONFIG_BT_ASYNC_API)
+int bt_id_async_scan_own_addr(uint8_t *own_addr_type)
+{
+	enum role_addr addr;
+	bt_addr_t nrpa;
+	int err;
+
+	*own_addr_type = scan_own_addr(&addr);
+
+	switch (addr) {
+	case ROLE_ADDR_PRIVATE:
+		/* As bt_id_set_private_addr() */
+		err = bt_rand(nrpa.val, sizeof(nrpa.val));
+		if (err != 0) {
+			return err;
+		}
+
+		BT_ADDR_SET_NRPA(&nrpa);
+		async_addr_plan(&nrpa);
+		return 0;
+	case ROLE_ADDR_IDENTITY:
+		async_addr_plan(&bt_dev.id_addr[BT_ID_DEFAULT].a);
+		return 0;
+	default:
+		/* That of another role */
+		return 0;
+	}
+}
+#endif /* CONFIG_BT_ASYNC_API */
 
 /* Whether the scanner can do with the address that the Controller keeps because a role has it */
 static bool scan_addr_refusal_is_ignored(void)

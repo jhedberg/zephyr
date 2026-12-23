@@ -160,7 +160,11 @@ static int op_submit(struct bt_conn *conn, struct bt_async_op *op, const struct 
 		err = -EHOSTDOWN;
 	} else {
 		op->_priv.proc = proc;
+#if defined(CONFIG_BT_CONN)
 		op->_priv.conn = conn;
+#else
+		ARG_UNUSED(conn);
+#endif /* CONFIG_BT_CONN */
 		/* A result that nobody has asked for is gone */
 		op->_priv.flags = 0U;
 		op->_priv.state = OP_QUEUED;
@@ -184,6 +188,11 @@ static int op_submit(struct bt_conn *conn, struct bt_async_op *op, const struct 
 int bt_async_submit(struct bt_async_op *op, const struct bt_async_proc *proc, const void *args,
 		    size_t args_len)
 {
+	if (IS_ENABLED(CONFIG_BT_MESH) && proc->object != NULL) {
+		/* It does not know that the scanner or the advertiser can be refused with -EBUSY */
+		return -ENOTSUP;
+	}
+
 	return op_submit(NULL, op, proc, args, args_len);
 }
 
@@ -228,6 +237,12 @@ void bt_async_cancel(struct bt_async_op *op)
 	if (is_in_progress) {
 		work_submit();
 	}
+}
+
+#if defined(CONFIG_BT_CONN)
+static struct bt_conn *op_conn(const struct bt_async_op *op)
+{
+	return op->_priv.conn;
 }
 
 int bt_async_conn_submit(struct bt_conn *conn, struct bt_async_op *op,
@@ -332,6 +347,29 @@ void bt_async_conn_end_all(struct bt_conn *conn)
 	} while (conn_ops_end(conn));
 }
 
+/* Whether another operation for the same connection is in progress: those behind it are judged by
+ * what it has left. Called with the lock held.
+ */
+static bool op_is_held(const struct bt_async_op *op)
+{
+	sys_snode_t *node;
+
+	SYS_SLIST_FOR_EACH_NODE(&bt_dev.async.ops, node) {
+		const struct bt_async_op *other = op_of(node);
+
+		if (other->_priv.conn == op->_priv.conn && other->_priv.state == OP_ACTIVE) {
+			return true;
+		}
+	}
+
+	return false;
+}
+
+#else
+#define op_conn(_op)    ((struct bt_conn *)NULL)
+#define op_is_held(_op) false
+#endif /* CONFIG_BT_CONN */
+
 /* Wakes the threads in bt_async_wait(), each of which looks at its own operation */
 static void waiters_wake(void)
 {
@@ -358,7 +396,7 @@ static void ops_deliver(bool only_waiters)
 
 	while ((op = op_find_done(only_waiters)) != NULL) {
 		const bt_async_done_t done = op->done;
-		struct bt_conn *conn = op->_priv.conn;
+		struct bt_conn *conn = op_conn(op);
 		const int result = op->_priv.result;
 		const bool has_waiter = op_has_waiter(op);
 
@@ -367,7 +405,7 @@ static void ops_deliver(bool only_waiters)
 
 		k_spin_unlock(&bt_dev.async.lock, key);
 
-		if (conn != NULL) {
+		if (IS_ENABLED(CONFIG_BT_CONN) && conn != NULL) {
 			bt_conn_unref(conn);
 		}
 
@@ -444,24 +482,6 @@ static void ops_abort_all(void)
 	k_spin_unlock(&bt_dev.async.lock, key);
 
 	ops_abort(-EHOSTDOWN);
-}
-
-/* Whether another operation for the same connection is in progress: those behind it are judged by
- * what it has left. Called with the lock held.
- */
-static bool op_is_held(const struct bt_async_op *op)
-{
-	sys_snode_t *node;
-
-	SYS_SLIST_FOR_EACH_NODE(&bt_dev.async.ops, node) {
-		const struct bt_async_op *other = op_of(node);
-
-		if (other->_priv.conn == op->_priv.conn && other->_priv.state == OP_ACTIVE) {
-			return true;
-		}
-	}
-
-	return false;
 }
 
 /* Whether it has the random address that is not that of an advertising set */
@@ -576,9 +596,9 @@ static bool op_can_start(const struct bt_async_op *op)
 		return false;
 	}
 
-	return (op->_priv.conn != NULL) ? !op_is_held(op)
-					: bt_dev.async.sync_cnt == 0U && !bt_dev.async.has_cmds &&
-						  bt_dev.async.deferred == 0U;
+	return (op_conn(op) != NULL) ? !op_is_held(op)
+				     : bt_dev.async.sync_cnt == 0U && !bt_dev.async.has_cmds &&
+					       bt_dev.async.deferred == 0U;
 }
 
 /* What the operation changes is its own until start_ended(). Called with the lock held. */
@@ -695,7 +715,7 @@ static bool op_run_next(void)
 	result = op->_priv.proc->start(op);
 
 	key = k_spin_lock(&bt_dev.async.lock);
-	if (op->_priv.conn == NULL && !bt_dev.async.has_cmds) {
+	if (op_conn(op) == NULL && !bt_dev.async.has_cmds) {
 		start_ended();
 	}
 	k_spin_unlock(&bt_dev.async.lock, key);

@@ -27,10 +27,12 @@
  * @{
  */
 
+#include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
 
+#include <zephyr/bluetooth/async.h>
 #include <zephyr/bluetooth/gap.h>
 #include <zephyr/bluetooth/addr.h>
 #include <zephyr/bluetooth/crypto.h>
@@ -60,7 +62,7 @@ extern "C" {
  *
  * @defgroup bt_gap Generic Access Profile (GAP)
  * @since 1.0
- * @version 1.2.0
+ * @version 1.3.0
  * @ingroup bluetooth
  * @{
  */
@@ -1420,6 +1422,8 @@ struct bt_le_per_adv_param {
  *                       This error code is only guaranteed when using Zephyr
  *                       controller, for other controllers code returned in
  *                       this case may be -EIO.
+ * @retval -EBUSY Without extended advertising, an asynchronous operation that scans is being
+ *                carried out, see @ref bt_async.
  */
 int bt_le_adv_start(const struct bt_le_adv_param *param,
 		    const struct bt_data *ad, size_t ad_len,
@@ -1448,6 +1452,8 @@ int bt_le_adv_update_data(const struct bt_data *ad, size_t ad_len,
  * Stops ongoing advertising.
  *
  * @return Zero on success or (negative) error code otherwise.
+ * @retval -EBUSY As for bt_le_adv_start(), unless the build has @kconfig{CONFIG_BT_PRIVACY} or
+ *                @kconfig{CONFIG_BT_SCAN_WITH_IDENTITY}.
  */
 int bt_le_adv_stop(void);
 
@@ -2265,6 +2271,9 @@ struct bt_le_per_adv_sync *bt_le_per_adv_sync_lookup_addr(const bt_addr_le_t *ad
  * finds it or @ref bt_le_per_adv_sync_delete is called. It is thus suggested to implement a timeout
  * when using this, if it is expected to find the advertiser within a reasonable timeframe.
  *
+ * If an asynchronous operation that scans is being carried out, the Host only starts the scanner
+ * for this afterwards. The function has returned by then, and does not tell if that fails.
+ *
  * @param[in]  param     Periodic advertising sync parameters.
  * @param[out] out_sync  Periodic advertising sync object on.
  *
@@ -2889,7 +2898,8 @@ BUILD_ASSERT(BT_GAP_SCAN_FAST_WINDOW == BT_GAP_SCAN_FAST_INTERVAL_MIN,
  *
  * @return Zero on success or error code otherwise, positive in case of
  *         protocol error or negative (POSIX) in case of stack internal error.
- * @retval -EBUSY if the scanner is already being started in a different thread.
+ * @retval -EBUSY if the scanner is already being started in a different thread, or an asynchronous
+ *         operation that scans is being carried out, see @ref bt_async.
  * @retval -EINVAL if @ref BT_LE_SCAN_OPT_EXT_FILTER_POLICY is set and
  *         @kconfig{CONFIG_BT_SCAN_EXT_FILTER_POLICY} is disabled.
  * @retval -ENOTSUP if the Controller does not support LE, if
@@ -2907,9 +2917,106 @@ int bt_le_scan_start(const struct bt_le_scan_param *param, bt_le_scan_cb_t cb);
  *
  * @return Zero on success or error code otherwise, positive in case of
  *         protocol error or negative (POSIX) in case of stack internal error.
- * @retval -EBUSY The scanner is being started or stopped in a different thread.
+ * @retval -EBUSY The scanner is being started or stopped in a different thread, or an asynchronous
+ *         operation is being carried out as described for bt_le_scan_start().
  */
 int bt_le_scan_stop(void);
+
+/** @cond INTERNAL_HIDDEN */
+int bt_priv_le_scan_start_async(const struct bt_le_scan_param *param, struct bt_async_op *op);
+/** @endcond */
+
+/**
+ * @brief Start (LE) scanning, without waiting for the controller.
+ *
+ * An asynchronous operation, see @ref bt_async for what all of them have in common. Needs
+ * @kconfig{CONFIG_BT_ASYNC_API}. It starts the scanner as bt_le_scan_start() does, whose notes
+ * apply here too. The reports go to the callbacks registered with bt_le_scan_cb_register(), which
+ * are about the scanner of @ref BT_DEV_DEFAULT, and not to a callback that bt_le_scan_start() was
+ * given before. bt_le_scan_param.timeout has no effect if the controller does not support extended
+ * advertising.
+ *
+ * The operations that scan are carried out one at a time, in the order in which they were accepted:
+ * the scanner can be stopped and started with other parameters without waiting in between. If the
+ * controller does not respond to a command within ten seconds, all operations complete with
+ * -EHOSTDOWN.
+ *
+ * The operation completes when the controller scans, before the first report and before @ref
+ * bt_le_scan_cb.timeout. Reports can come before that if the scanner runs for the Host already, to
+ * connect or to synchronize to a peer, or if bt_le_scan_stop() has just stopped it. The result is
+ * one of these, or another one that is common to all operations:
+ *
+ * - 0: The controller scans.
+ * - -EALREADY: The application is scanning already. That goes on as it is.
+ * - -ENOTSUP: The controller does not support one of the options in @p param.
+ * - -EPERM, -EINVAL: The controller cannot scan with these parameters while it creates a
+ *   connection, or advertises with the address that the scanner would share.
+ * - -EIO, -EACCES, -ENOBUFS or another error: The controller refused a command, or did not get
+ *   it. The scanner is off, unless the Host needs it itself.
+ *
+ * A cancel keeps the scanner from being started until the controller has been told to.
+ *
+ * @param dev   Controller, @ref BT_DEV_DEFAULT.
+ * @param param Scan parameters. They are copied.
+ * @param op    Operation to use.
+ *
+ * @retval 0          The operation is accepted, and completes once.
+ * @retval -EINVAL    Invalid @p dev or @p param, or @p op->done is NULL.
+ * @retval -ENOTSUP   The build has @kconfig{CONFIG_BT_PRIVACY} or @kconfig{CONFIG_BT_MESH}.
+ * @retval -EBUSY     @p op is in progress.
+ * @retval -EHOSTDOWN Bluetooth is not enabled, is being disabled, or the controller has stopped
+ *                    responding.
+ */
+static inline int bt_le_scan_start_async(struct bt_dev *dev, const struct bt_le_scan_param *param,
+					 struct bt_async_op *op)
+{
+	if (dev != BT_DEV_DEFAULT) {
+		return -EINVAL;
+	}
+
+	return bt_priv_le_scan_start_async(param, op);
+}
+
+/** @cond INTERNAL_HIDDEN */
+int bt_priv_le_scan_stop_async(struct bt_async_op *op);
+/** @endcond */
+
+/**
+ * @brief Stop (LE) scanning, without waiting for the controller.
+ *
+ * An asynchronous operation, see @ref bt_async for what all of them have in common, and
+ * bt_le_scan_start_async() for the order. Needs @kconfig{CONFIG_BT_ASYNC_API}.
+ *
+ * Reports are delivered until the turn of the operation has come, and not after it has completed.
+ * If a thread waits for that, the callback for one report can still be running when it goes on. The
+ * result is one of these, or another one that is common to all operations:
+ *
+ * - 0: The controller does not scan any more for the application. This is also the result if it
+ *   did not before.
+ * - -EIO, -ENOBUFS or another error: The controller refused the command, or did not get it. No
+ *   reports are delivered all the same, and the Host tries again when it next changes something
+ *   that has to do with scanning, advertising or connecting.
+ *
+ * A cancel has no effect once the operation has started.
+ *
+ * @param dev Controller, @ref BT_DEV_DEFAULT.
+ * @param op  Operation to use.
+ *
+ * @retval 0          The operation is accepted, and completes once.
+ * @retval -EINVAL    Invalid @p dev, or @p op->done is NULL.
+ * @retval -ENOTSUP   The build has @kconfig{CONFIG_BT_PRIVACY} or @kconfig{CONFIG_BT_MESH}.
+ * @retval -EBUSY     @p op is in progress.
+ * @retval -EHOSTDOWN Bluetooth is not enabled, is being disabled, or the controller has stopped
+ *                    responding.
+ */
+static inline int bt_le_scan_stop_async(struct bt_dev *dev, struct bt_async_op *op)
+{
+	if (dev != BT_DEV_DEFAULT) {
+		return -EINVAL;
+	}
+
+	return bt_priv_le_scan_stop_async(op);
+}
 
 /**
  * @brief Register scanner packet callbacks.

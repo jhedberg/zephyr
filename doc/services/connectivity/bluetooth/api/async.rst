@@ -12,6 +12,10 @@ request to the peer wait: for the response, or for a buffer to send it in. With
 alternative whose name ends in ``_async``. It starts the operation, never waits,
 and can be called from any thread, including the callbacks of the Host.
 
+An alternative that is not about another object, such as a connection or an advertising set,
+takes the Controller as its first argument. :c:macro:`BT_DEV_DEFAULT` is the one that the
+functions without that argument use.
+
 The application provides a :c:struct:`bt_async_op` for each operation that is in
 progress at the same time. It holds all that the Host needs, so there is no pool
 to size and no limit on how many operations can wait. An operation that has been
