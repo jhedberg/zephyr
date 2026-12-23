@@ -6430,17 +6430,64 @@ int bt_att_async_req_send(struct bt_conn *conn, struct bt_att_req *req)
 	return err;
 }
 
-void bt_att_async_req_cancel(struct bt_conn *conn, struct bt_att_req *req)
+/* The request is with the peer, whose response is yet to come */
+static bool att_async_req_is_sent(struct bt_att *att, const struct bt_att_req *req)
+{
+	struct bt_att_chan *chan;
+
+	SYS_SLIST_FOR_EACH_CONTAINER(&att->chans, chan, node) {
+		if (chan->req == req) {
+			/* The peer has refused it if it waits for a retry */
+			return req->retrying == 0U;
+		}
+	}
+
+	return false;
+}
+
+bool bt_att_async_req_cancel(struct bt_conn *conn, struct bt_att_req *req, bool only_unsent)
 {
 	struct bt_att *att = conn->att;
+	bool can_cancel;
 
 	bt_dev_lock();
 
-	if (att != NULL) {
+	can_cancel = att == NULL || !only_unsent || !att_async_req_is_sent(att, req);
+	if (att != NULL && can_cancel) {
 		att_req_cancel(att, req);
 	}
 
 	bt_dev_unlock();
+
+	return can_cancel;
+}
+
+bool bt_att_is_op_pending(struct bt_conn *conn, uint8_t op)
+{
+	struct bt_att *att = att_get(conn);
+	struct bt_att_chan *chan;
+	struct bt_att_req *req;
+
+	if (att == NULL) {
+		return false;
+	}
+
+	SYS_SLIST_FOR_EACH_CONTAINER(&att->chans, chan, node) {
+		if (chan->req != NULL && chan->req != &cancel && chan->req->att_op == op) {
+			return true;
+		}
+	}
+
+	SYS_SLIST_FOR_EACH_CONTAINER(&att->reqs, req, node) {
+		/* The request of an operation has no buffer before it is sent */
+		const uint8_t req_op = (req->buf != NULL) ? req->buf->data[0] : req->att_op;
+
+		if (req_op == op) {
+			return true;
+		}
+	}
+
+	return false;
 }
 #endif /* CONFIG_BT_ASYNC_API && CONFIG_BT_GATT_CLIENT */
 

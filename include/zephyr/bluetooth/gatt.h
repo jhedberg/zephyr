@@ -2916,9 +2916,36 @@ int bt_gatt_unsubscribe(struct bt_conn *conn,
  *
  * A cancel ends a discovery or a read at once, also when a part of the data has been delivered
  * already. One in a callback for data takes effect when that has been invoked for the rest of the
- * same response. The result is -ECANCELED then.
+ * same response. It ends an MTU exchange before the request has been sent. The result is -ECANCELED
+ * then. After that the exchange goes on to its end, and the peer has 30 seconds for the response.
  * @{
  */
+
+/** @brief Exchange MTU, asynchronously.
+ *
+ *  Completes when the peer has responded: with 0 if the ATT_MTU has been exchanged, which
+ *  bt_gatt_get_mtu() then returns. If an exchange is going on, for example one that the Host has
+ *  started, the operation waits for the end of that and has its result, or -EINPROGRESS after a
+ *  cancel. That is also so if the exchange itself is cancelled, and it is open then whether the
+ *  ATT_MTU will be another one. If the peer does not respond to an exchange that
+ *  bt_gatt_exchange_mtu() has started, the result is -ENOTCONN and not -ETIMEDOUT. It is -EALREADY
+ *  if the exchange had ended before, or if another thread is just about to start it with
+ *  bt_gatt_exchange_mtu().
+ *
+ *  bt_gatt_cb.att_mtu_updated is part of the exchange, and is invoked before the operation
+ *  completes. It also tells the end of an exchange that the operation has not waited for.
+ *
+ *  @param conn Connection object. The operation holds a reference to it.
+ *  @param op   Operation to use.
+ *
+ *  @retval 0          The operation is accepted, and completes once.
+ *  @retval -EINVAL    No @p conn, or @p op->done is NULL.
+ *  @retval -ENOTSUP   @p conn is not an LE connection.
+ *  @retval -EBUSY     @p op is in progress.
+ *  @retval -EHOSTDOWN Bluetooth is not enabled, is being disabled, or the controller has stopped
+ *                     responding.
+ */
+int bt_gatt_exchange_mtu_async(struct bt_conn *conn, struct bt_async_op *op);
 
 /** @brief GATT Discover function, asynchronously.
  *

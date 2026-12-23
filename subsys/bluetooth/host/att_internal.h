@@ -339,8 +339,11 @@ int bt_att_async_req_send(struct bt_conn *conn, struct bt_att_req *req);
  * Bluetooth workqueue and in every state of the connection. Its function is not
  * called. If it was sent, the bearer is not used for another request until the
  * peer has responded.
+ *
+ * With only_unsent, nothing happens to a request that is with the peer, and the
+ * return value is false.
  */
-void bt_att_async_req_cancel(struct bt_conn *conn, struct bt_att_req *req);
+bool bt_att_async_req_cancel(struct bt_conn *conn, struct bt_att_req *req, bool only_unsent);
 
 /* Backs bt_gatt_deferred_rsp() and bt_gatt_deferred_error_rsp(). */
 int bt_att_rsp(uint32_t id, const void *data, uint16_t len);
@@ -356,6 +359,11 @@ int bt_att_br_chan_connect(struct bt_conn *conn);
 int bt_att_br_chan_disconnect(struct bt_conn *conn);
 bool bt_att_br_chan_connected(struct bt_conn *conn);
 void bt_att_br_init(void);
+
+/* A request with the opcode waits for a bearer or for the peer. Called with the host lock
+ * (bt_dev_lock()) held.
+ */
+bool bt_att_is_op_pending(struct bt_conn *conn, uint8_t op);
 
 /** @brief Find a pending ATT request by its user_data pointer.
  *  @param conn The connection the request was issued on.

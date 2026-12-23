@@ -3243,6 +3243,7 @@ static struct bt_att_req *gatt_req_alloc(bt_att_func_t func, void *params,
 enum gatt_async_kind {
 	GATT_ASYNC_READ,
 	GATT_ASYNC_DISCOVER,
+	GATT_ASYNC_EXCHANGE_MTU,
 };
 
 struct gatt_async_args {
@@ -3266,6 +3267,10 @@ BT_ASYNC_ARGS_CHECK(struct gatt_async_args);
 #define GATT_ASYNC_STARTED BIT(0)
 /* A read has got a value */
 #define GATT_ASYNC_PARTLY  BIT(1)
+/* The operation has no request. It waits for the end of the MTU exchange that is going on. Changes
+ * with the host lock held.
+ */
+#define GATT_ASYNC_JOINED  BIT(2)
 
 static void gatt_async_abort(struct bt_async_op *op, int err);
 static const struct bt_async_proc gatt_async_proc;
@@ -4663,12 +4668,53 @@ static void remove_subscriptions(struct bt_conn *conn)
 	}
 }
 
+#if defined(CONFIG_BT_ASYNC_API)
+static bool gatt_async_mtu_joined_match(struct bt_async_op *op, const void *arg)
+{
+	ARG_UNUSED(arg);
+
+	return (op->_priv.step & GATT_ASYNC_JOINED) != 0U;
+}
+
+/* The MTU exchange that operations wait for has ended. bt_gatt_cancel() gets here in any thread. */
+static void gatt_async_mtu_joined_end(struct bt_conn *conn, int err)
+{
+	struct bt_async_op *op;
+
+	bt_dev_lock();
+
+	while ((op = bt_async_conn_find(conn, &gatt_async_proc, gatt_async_mtu_joined_match,
+					NULL)) != NULL) {
+		op->_priv.step &= ~GATT_ASYNC_JOINED;
+		gatt_async_end(op, err);
+	}
+
+	bt_dev_unlock();
+}
+
+/* One of them does not wait any more, unless the exchange has just ended */
+static void gatt_async_mtu_leave(struct bt_async_op *op, int err)
+{
+	bt_dev_lock();
+
+	if ((op->_priv.step & GATT_ASYNC_JOINED) != 0U) {
+		op->_priv.step &= ~GATT_ASYNC_JOINED;
+		gatt_async_end(op, err);
+	}
+
+	bt_dev_unlock();
+}
+#else
+#define gatt_async_mtu_joined_end(_conn, _err)
+#endif /* CONFIG_BT_ASYNC_API */
+
 static void gatt_mtu_rsp(struct bt_conn *conn, int err, const void *pdu,
 			 uint16_t length, void *user_data)
 {
 	struct bt_gatt_exchange_params *params = user_data;
 
 	params->func(conn, att_err_from_int(err), params);
+	gatt_async_mtu_joined_end(conn, err);
 }
 
 static int gatt_exchange_mtu_encode(struct net_buf *buf, size_t len,
@@ -6832,6 +6878,11 @@ static void gatt_cancel(struct bt_conn *conn, void *params, bool run_completion)
 	bt_dev_unlock();
 
 	if (run_completion && func) {
+		if (func == gatt_mtu_rsp) {
+			/* The peer has not responded with an error */
+			gatt_async_mtu_joined_end(conn, -EINPROGRESS);
+		}
+
 		func(conn, BT_ATT_ERR_UNLIKELY, NULL, 0, params);
 	}
 }
@@ -6916,6 +6967,53 @@ void bt_gatt_cancel(struct bt_conn *conn, void *params)
 }
 
 #if defined(CONFIG_BT_ASYNC_API)
+static void gatt_async_mtu_rsp(struct bt_conn *conn, int err, const void *pdu, uint16_t length,
+			       void *user_data)
+{
+	ARGS_UNUSED(pdu, length);
+
+	/* The others have not asked for a cancel */
+	gatt_async_mtu_joined_end(conn, (err == -ECANCELED) ? -EINPROGRESS : err);
+
+	if (err == -ECANCELED) {
+		/* Only a request that has not been sent is cancelled */
+		atomic_clear_bit(conn->flags, BT_CONN_ATT_MTU_EXCHANGED);
+	}
+
+	gatt_async_end(user_data, err);
+}
+
+static int gatt_async_exchange_mtu(struct bt_conn *conn, struct bt_async_op *op)
+{
+	int err;
+
+	/* Core 7.0 Vol 3 Part G 4.3.1: once per connection, and not on a BR/EDR physical link,
+	 * which bt_gatt_exchange_mtu_async() has checked
+	 */
+	if (atomic_test_and_set_bit(conn->flags, BT_CONN_ATT_MTU_EXCHANGED)) {
+		bt_dev_lock();
+
+		err = -EALREADY;
+		if (bt_att_is_op_pending(conn, BT_ATT_OP_MTU_REQ)) {
+			op->_priv.step |= GATT_ASYNC_JOINED;
+			err = 0;
+		}
+
+		bt_dev_unlock();
+
+		return err;
+	}
+
+	err = gatt_async_req_send(op, gatt_async_mtu_rsp, gatt_exchange_mtu_encode,
+				  BT_ATT_OP_MTU_REQ, sizeof(struct bt_att_exchange_mtu_req),
+				  BT_ATT_CHAN_OPT_UNENHANCED_ONLY);
+	if (err != 0) {
+		atomic_clear_bit(conn->flags, BT_CONN_ATT_MTU_EXCHANGED);
+	}
+
+	return err;
+}
+
 /* A synchronous procedure has a request with the parameters */
 static bool gatt_params_have_req(struct bt_conn *conn, const void *params)
 {
@@ -6938,6 +7036,10 @@ static int gatt_async_start(struct bt_async_op *op)
 
 	*req = (struct bt_att_req){ .is_async = 1U };
 
+	if (kind == GATT_ASYNC_EXCHANGE_MTU) {
+		params = op;
+	}
+
 	if (gatt_async_op(conn, params) != NULL || gatt_params_have_req(conn, params)) {
 		/* The parameters tell which procedure a response is for, and another one is using
 		 * them
@@ -6953,6 +7055,9 @@ static int gatt_async_start(struct bt_async_op *op)
 		err = -ENOTCONN;
 	} else {
 		switch (kind) {
+		case GATT_ASYNC_EXCHANGE_MTU:
+			err = gatt_async_exchange_mtu(conn, op);
+			break;
 		case GATT_ASYNC_DISCOVER:
 			err = BT_ASYNC_INNER(bt_gatt_discover)(conn, params);
 			break;
@@ -6978,6 +7083,12 @@ static void gatt_async_abort(struct bt_async_op *op, int err)
 	struct bt_att_req *req = gatt_async_req(op);
 	const bt_att_func_t func = req->func;
 
+	if ((op->_priv.step & GATT_ASYNC_JOINED) != 0U) {
+		/* The exchange goes on without the operation */
+		gatt_async_mtu_leave(op, (err == -ECANCELED) ? -EINPROGRESS : err);
+		return;
+	}
+
 	if (func == NULL) {
 		/* A callback of the application is running. For a cancel, the next request is what
 		 * checks for it, see gatt_async_req_send().
@@ -6989,9 +7100,13 @@ static void gatt_async_abort(struct bt_async_op *op, int err)
 		return;
 	}
 
-	/* The peer has only been asked for something, so this has had no effect */
+	/* -ECANCELED says that the operation has had no effect. All other requests only read. */
+	if (!bt_att_async_req_cancel(conn, req,
+				     err == -ECANCELED && req->att_op == BT_ATT_OP_MTU_REQ)) {
+		return;
+	}
+
 	req->func = NULL;
-	bt_att_async_req_cancel(conn, req);
 
 	/* As for any other local error */
 	func(conn, err, NULL, 0U, req->user_data);
@@ -7034,16 +7149,22 @@ static int gatt_async_submit(struct bt_conn *conn, void *params, enum gatt_async
 	}
 
 	if (!bt_conn_is_le(conn) &&
-	    !(IS_ENABLED(CONFIG_BT_ATT_BR) && bt_conn_is_br(conn))) {
+	    !(IS_ENABLED(CONFIG_BT_ATT_BR) && kind != GATT_ASYNC_EXCHANGE_MTU &&
+	      bt_conn_is_br(conn))) {
 		return -ENOTSUP;
 	}
 
 	/* If two threads do this at the same time, it is the result of the second operation */
-	if (gatt_async_has(params)) {
+	if (params != NULL && gatt_async_has(params)) {
 		return -EBUSY;
 	}
 
 	return bt_async_conn_submit(conn, op, &gatt_async_proc, &args, sizeof(args));
+}
+
+int bt_gatt_exchange_mtu_async(struct bt_conn *conn, struct bt_async_op *op)
+{
+	return gatt_async_submit(conn, NULL, GATT_ASYNC_EXCHANGE_MTU, op);
 }
 
 int bt_gatt_discover_async(struct bt_conn *conn, struct bt_gatt_discover_params *params,
