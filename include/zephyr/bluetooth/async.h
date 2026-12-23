@@ -100,7 +100,7 @@
  * nor the end of an earlier run. That takes an HCI driver that passes on events and responses in
  * the order in which the Controller sent them. With one that hands over responses first, as for a
  * Controller in the same image, something of the old run can still come after the next one has
- * started. The callbacks for the data of a read always come before its completion.
+ * started. The callbacks for the data of a read and a discovery always come before its completion.
  *
  * All operations of a connection complete before its bt_conn_cb.disconnected callback, also those
  * that completion callbacks submit when it is gone: the application can release there the memory

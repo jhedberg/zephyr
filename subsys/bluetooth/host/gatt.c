@@ -3240,9 +3240,18 @@ static struct bt_att_req *gatt_req_alloc(bt_att_func_t func, void *params,
 #ifdef CONFIG_BT_GATT_CLIENT
 #if defined(CONFIG_BT_ASYNC_API)
 /* The asynchronous procedures of a client, in struct bt_async_op */
+enum gatt_async_kind {
+	GATT_ASYNC_READ,
+	GATT_ASYNC_DISCOVER,
+};
+
 struct gatt_async_args {
 	void *params;
-	struct bt_att_req req;
+	union {
+		/* Until GATT_ASYNC_STARTED is set */
+		uint8_t kind;
+		struct bt_att_req req;
+	};
 };
 
 BT_ASYNC_ARGS_CHECK(struct gatt_async_args);
@@ -3253,7 +3262,7 @@ BT_ASYNC_ARGS_CHECK(struct gatt_async_args);
  */
 
 /* bt_async_op._priv.step of these operations */
-/* The request has been set up */
+/* The request has replaced the kind in struct gatt_async_args */
 #define GATT_ASYNC_STARTED BIT(0)
 /* A read has got a value */
 #define GATT_ASYNC_PARTLY  BIT(1)
@@ -3340,6 +3349,8 @@ static int gatt_async_req_send(struct bt_async_op *op, bt_att_func_t func,
 /* The procedures, for the synchronous functions and for the operations. The public functions refuse
  * parameters that an operation has.
  */
+static int BT_ASYNC_INNER(bt_gatt_discover)(struct bt_conn *conn,
+					    struct bt_gatt_discover_params *params);
 static int BT_ASYNC_INNER(bt_gatt_read)(struct bt_conn *conn,
 					struct bt_gatt_read_params *params);
 #else
@@ -4709,9 +4720,61 @@ int bt_gatt_exchange_mtu(struct bt_conn *conn,
 	return err;
 }
 
+#if defined(CONFIG_BT_ASYNC_API)
+/* A discovery has come to its end. err is 0 at the end of the range, an ATT error of the peer or a
+ * negative error number. Only an asynchronous discovery is told.
+ */
+static void gatt_discover_end(struct bt_conn *conn, struct bt_gatt_discover_params *params,
+			      int err)
+{
+	struct bt_async_op *op = gatt_async_op(conn, params);
+
+	if (op == NULL) {
+		params->func(conn, NULL, params);
+		return;
+	}
+
+	/* How the peer says that the range has no more attributes of the kind */
+	if (err == BT_ATT_ERR_ATTRIBUTE_NOT_FOUND) {
+		err = 0;
+	}
+
+	gatt_async_end(op, err);
+}
+
+/* Passes an attribute to the callback. Returns BT_GATT_ITER_STOP if the discovery is over, which an
+ * asynchronous one has been told then.
+ */
+static uint8_t gatt_discover_attr(struct bt_conn *conn, struct bt_gatt_discover_params *params,
+				  const struct bt_gatt_attr *attr)
+{
+	struct bt_async_op *op = gatt_async_op(conn, params);
+	uint8_t ret;
+
+	if (op == NULL) {
+		return params->func(conn, attr, params);
+	}
+
+	bt_async_pin(op);
+
+	ret = params->func(conn, attr, params);
+	if (ret == BT_GATT_ITER_STOP) {
+		gatt_async_end(op, 0);
+	}
+
+	/* What the callback has called may have ended it as well */
+	return bt_async_unpin(op) ? ret : BT_GATT_ITER_STOP;
+}
+#else
+#define gatt_discover_end(_conn, _params, _err) ((_params)->func((_conn), NULL, (_params)))
+#define gatt_discover_attr(_conn, _params, _attr) ((_params)->func((_conn), (_attr), (_params)))
+#endif /* CONFIG_BT_ASYNC_API */
+
 static void gatt_discover_next(struct bt_conn *conn, uint16_t last_handle,
 			       struct bt_gatt_discover_params *params)
 {
+	int err = 0;
+
 	/* Skip if last_handle is not set */
 	if (!last_handle) {
 		goto discover;
@@ -4732,12 +4795,13 @@ static void gatt_discover_next(struct bt_conn *conn, uint16_t last_handle,
 
 discover:
 	/* Discover next range */
-	if (!bt_gatt_discover(conn, params)) {
+	err = BT_ASYNC_INNER(bt_gatt_discover)(conn, params);
+	if (!err) {
 		return;
 	}
 
 done:
-	params->func(conn, NULL, params);
+	gatt_discover_end(conn, params, err);
 }
 
 /* A server reports attributes from the range the client asked for, which never includes 0.
@@ -4812,7 +4876,7 @@ static void gatt_find_type_rsp(struct bt_conn *conn, int err,
 			.handle = start_handle,
 		};
 
-		if (params->func(conn, &attr, params) == BT_GATT_ITER_STOP) {
+		if (gatt_discover_attr(conn, params, &attr) == BT_GATT_ITER_STOP) {
 			return;
 		}
 	}
@@ -4821,7 +4885,7 @@ static void gatt_find_type_rsp(struct bt_conn *conn, int err,
 
 	return;
 done:
-	params->func(conn, NULL, params);
+	gatt_discover_end(conn, params, err ? err : -EBADMSG);
 }
 
 static int gatt_find_type_encode(struct net_buf *buf, size_t len,
@@ -4897,7 +4961,10 @@ static void read_included_uuid_cb(struct bt_conn *conn, int err,
 
 	if (length != 16U) {
 		LOG_ERR("Invalid data len %u", length);
-		params->func(conn, NULL, params);
+		/* An attribute that is not found is not the end of the range here */
+		gatt_discover_end(conn, params,
+				  (err != 0 && err != BT_ATT_ERR_ATTRIBUTE_NOT_FOUND) ? err
+										       : -EBADMSG);
 		return;
 	}
 
@@ -4923,7 +4990,7 @@ static void read_included_uuid_cb(struct bt_conn *conn, int err,
 		.handle = handle,
 	};
 
-	if (params->func(conn, &attr, params) == BT_GATT_ITER_STOP) {
+	if (gatt_discover_attr(conn, params, &attr) == BT_GATT_ITER_STOP) {
 		return;
 	}
 next:
@@ -4988,6 +5055,7 @@ static uint16_t parse_include(struct bt_conn *conn, const void *pdu,
 	const struct bt_att_read_type_rsp *rsp;
 	uint16_t handle = 0U;
 	struct bt_gatt_include value;
+	int err;
 	union {
 		struct bt_uuid uuid;
 		struct bt_uuid_16 u16;
@@ -5049,7 +5117,12 @@ static uint16_t parse_include(struct bt_conn *conn, const void *pdu,
 			params->_included.start_handle = value.start_handle;
 			params->_included.end_handle = value.end_handle;
 
-			return read_included_uuid(conn, params);
+			err = read_included_uuid(conn, params);
+			if (err != 0) {
+				gatt_discover_end(conn, params, err);
+			}
+
+			return 0;
 		}
 
 		LOG_DBG("handle 0x%04x uuid %s start_handle 0x%04x "
@@ -5067,7 +5140,7 @@ static uint16_t parse_include(struct bt_conn *conn, const void *pdu,
 			.handle = handle,
 		};
 
-		if (params->func(conn, &attr, params) == BT_GATT_ITER_STOP) {
+		if (gatt_discover_attr(conn, params, &attr) == BT_GATT_ITER_STOP) {
 			return 0;
 		}
 	}
@@ -5078,7 +5151,7 @@ static uint16_t parse_include(struct bt_conn *conn, const void *pdu,
 	}
 
 done:
-	params->func(conn, NULL, params);
+	gatt_discover_end(conn, params, -EBADMSG);
 	return 0;
 }
 
@@ -5182,7 +5255,7 @@ static uint16_t parse_characteristic(struct bt_conn *conn, const void *pdu,
 			.handle = handle,
 		};
 
-		if (params->func(conn, &attr, params) == BT_GATT_ITER_STOP) {
+		if (gatt_discover_attr(conn, params, &attr) == BT_GATT_ITER_STOP) {
 			return 0;
 		}
 	}
@@ -5193,7 +5266,7 @@ static uint16_t parse_characteristic(struct bt_conn *conn, const void *pdu,
 	}
 
 done:
-	params->func(conn, NULL, params);
+	gatt_discover_end(conn, params, -EBADMSG);
 	return 0;
 }
 
@@ -5324,7 +5397,7 @@ static uint16_t parse_read_std_char_desc(struct bt_conn *conn, const void *pdu,
 			.handle = handle,
 		};
 
-		if (params->func(conn, &attr, params) == BT_GATT_ITER_STOP) {
+		if (gatt_discover_attr(conn, params, &attr) == BT_GATT_ITER_STOP) {
 			return 0;
 		}
 	}
@@ -5335,7 +5408,7 @@ static uint16_t parse_read_std_char_desc(struct bt_conn *conn, const void *pdu,
 	}
 
 done:
-	params->func(conn, NULL, params);
+	gatt_discover_end(conn, params, -EBADMSG);
 	return 0;
 }
 
@@ -5349,7 +5422,7 @@ static void gatt_read_type_rsp(struct bt_conn *conn, int err,
 	LOG_DBG("err %d", err);
 
 	if (err) {
-		params->func(conn, NULL, params);
+		gatt_discover_end(conn, params, err);
 		return;
 	}
 
@@ -5502,7 +5575,7 @@ static uint16_t parse_service(struct bt_conn *conn, const void *pdu,
 		attr.handle = start_handle;
 		attr.user_data = &value;
 
-		if (params->func(conn, &attr, params) == BT_GATT_ITER_STOP) {
+		if (gatt_discover_attr(conn, params, &attr) == BT_GATT_ITER_STOP) {
 			return 0;
 		}
 	}
@@ -5513,7 +5586,7 @@ static uint16_t parse_service(struct bt_conn *conn, const void *pdu,
 	}
 
 done:
-	params->func(conn, NULL, params);
+	gatt_discover_end(conn, params, -EBADMSG);
 	return 0;
 }
 
@@ -5527,7 +5600,7 @@ static void gatt_read_group_rsp(struct bt_conn *conn, int err,
 	LOG_DBG("err %d", err);
 
 	if (err) {
-		params->func(conn, NULL, params);
+		gatt_discover_end(conn, params, err);
 		return;
 	}
 
@@ -5708,7 +5781,7 @@ static void gatt_find_info_rsp(struct bt_conn *conn, int err,
 			.handle = handle,
 		};
 
-		if (params->func(conn, &attr, params) == BT_GATT_ITER_STOP) {
+		if (gatt_discover_attr(conn, params, &attr) == BT_GATT_ITER_STOP) {
 			return;
 		}
 	}
@@ -5718,7 +5791,7 @@ static void gatt_find_info_rsp(struct bt_conn *conn, int err,
 	return;
 
 done:
-	params->func(conn, NULL, params);
+	gatt_discover_end(conn, params, err ? err : -EBADMSG);
 }
 
 static int gatt_find_info_encode(struct net_buf *buf, size_t len,
@@ -5745,8 +5818,7 @@ static int gatt_find_info(struct bt_conn *conn,
 			     BT_ATT_CHAN_OPT(params));
 }
 
-int bt_gatt_discover(struct bt_conn *conn,
-		     struct bt_gatt_discover_params *params)
+BT_ASYNC_INNER_FN(bt_gatt_discover)(struct bt_conn *conn, struct bt_gatt_discover_params *params)
 {
 	__ASSERT(conn, "invalid parameters\n");
 	__ASSERT(params && params->func, "invalid parameters\n");
@@ -6859,6 +6931,7 @@ static bool gatt_params_have_req(struct bt_conn *conn, const void *params)
 static int gatt_async_start(struct bt_async_op *op)
 {
 	void *params = BT_ASYNC_ARGS(op, struct gatt_async_args)->params;
+	const enum gatt_async_kind kind = BT_ASYNC_ARGS(op, struct gatt_async_args)->kind;
 	struct bt_conn *conn = op->_priv.conn;
 	struct bt_att_req *req = gatt_async_req(op);
 	int err;
@@ -6879,7 +6952,17 @@ static int gatt_async_start(struct bt_async_op *op)
 	if (conn->state != BT_CONN_CONNECTED) {
 		err = -ENOTCONN;
 	} else {
-		err = BT_ASYNC_INNER(bt_gatt_read)(conn, params);
+		switch (kind) {
+		case GATT_ASYNC_DISCOVER:
+			err = BT_ASYNC_INNER(bt_gatt_discover)(conn, params);
+			break;
+		case GATT_ASYNC_READ:
+			err = BT_ASYNC_INNER(bt_gatt_read)(conn, params);
+			break;
+		default:
+			err = -EINVAL;
+			break;
+		}
 	}
 
 	if (err != 0) {
@@ -6920,6 +7003,15 @@ static const struct bt_async_proc gatt_async_proc = {
 };
 
 /* The synchronous functions, next to operations */
+int bt_gatt_discover(struct bt_conn *conn, struct bt_gatt_discover_params *params)
+{
+	if (gatt_async_has(params)) {
+		return -EBUSY;
+	}
+
+	return BT_ASYNC_INNER(bt_gatt_discover)(conn, params);
+}
+
 int bt_gatt_read(struct bt_conn *conn, struct bt_gatt_read_params *params)
 {
 	if (gatt_async_has(params)) {
@@ -6929,10 +7021,12 @@ int bt_gatt_read(struct bt_conn *conn, struct bt_gatt_read_params *params)
 	return BT_ASYNC_INNER(bt_gatt_read)(conn, params);
 }
 
-static int gatt_async_submit(struct bt_conn *conn, void *params, struct bt_async_op *op)
+static int gatt_async_submit(struct bt_conn *conn, void *params, enum gatt_async_kind kind,
+			     struct bt_async_op *op)
 {
 	const struct gatt_async_args args = {
 		.params = params,
+		.kind = (uint8_t)kind,
 	};
 
 	if (conn == NULL) {
@@ -6952,6 +7046,17 @@ static int gatt_async_submit(struct bt_conn *conn, void *params, struct bt_async
 	return bt_async_conn_submit(conn, op, &gatt_async_proc, &args, sizeof(args));
 }
 
+int bt_gatt_discover_async(struct bt_conn *conn, struct bt_gatt_discover_params *params,
+			   struct bt_async_op *op)
+{
+	if (params == NULL || params->func == NULL || params->start_handle == 0U ||
+	    params->start_handle > params->end_handle) {
+		return -EINVAL;
+	}
+
+	return gatt_async_submit(conn, params, GATT_ASYNC_DISCOVER, op);
+}
+
 int bt_gatt_read_async(struct bt_conn *conn, struct bt_gatt_read_params *params,
 		       struct bt_async_op *op)
 {
@@ -6959,7 +7064,7 @@ int bt_gatt_read_async(struct bt_conn *conn, struct bt_gatt_read_params *params,
 		return -EINVAL;
 	}
 
-	return gatt_async_submit(conn, params, op);
+	return gatt_async_submit(conn, params, GATT_ASYNC_READ, op);
 }
 #endif /* CONFIG_BT_ASYNC_API */
 

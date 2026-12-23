@@ -2405,6 +2405,8 @@ struct bt_gatt_discover_params {
  *  Allow a pending request to resolve before retrying, or call this function
  *  from a separate thread to get blocking behavior. Queue size is controlled
  *  by @kconfig{CONFIG_BT_ATT_TX_COUNT}.
+ *
+ *  @retval -EBUSY An asynchronous operation has @p params, see @ref bt_async.
  */
 int bt_gatt_discover(struct bt_conn *conn,
 		     struct bt_gatt_discover_params *params);
@@ -2912,11 +2914,32 @@ int bt_gatt_unsubscribe(struct bt_conn *conn,
  *   operations at the same time. That is only noticed for the same connection.
  * - Another negative error number that the synchronous function returns.
  *
- * A cancel ends a read at once, also when a part of the data has been delivered already. One in a
- * callback for data takes effect when that has been invoked for the rest of the same response. The
- * result is -ECANCELED then.
+ * A cancel ends a discovery or a read at once, also when a part of the data has been delivered
+ * already. One in a callback for data takes effect when that has been invoked for the rest of the
+ * same response. The result is -ECANCELED then.
  * @{
  */
+
+/** @brief GATT Discover function, asynchronously.
+ *
+ *  Completes with 0 at the end of the range, whether anything was found or not, or when
+ *  bt_gatt_discover_params.func has returned @ref BT_GATT_ITER_STOP. The callback is only invoked
+ *  with an attribute. The result is -EINVAL if the type of the discovery is not supported with the
+ *  UUID in the parameters.
+ *
+ *  @param conn   Connection object. The operation holds a reference to it.
+ *  @param params Discover parameters, borrowed until the operation has completed.
+ *  @param op     Operation to use.
+ *
+ *  @retval 0          The operation is accepted, and completes once.
+ *  @retval -EINVAL    The parameters have no callback or no valid range, or @p op->done is NULL.
+ *  @retval -ENOTSUP   @p conn is of a type without attributes.
+ *  @retval -EBUSY     @p op is in progress, or an operation that is has @p params.
+ *  @retval -EHOSTDOWN Bluetooth is not enabled, is being disabled, or the controller has stopped
+ *                     responding.
+ */
+int bt_gatt_discover_async(struct bt_conn *conn, struct bt_gatt_discover_params *params,
+			   struct bt_async_op *op);
 
 /** @brief Read Attribute Value by handle or by UUID, asynchronously.
  *
