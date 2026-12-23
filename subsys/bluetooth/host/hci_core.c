@@ -7518,6 +7518,11 @@ static void rx_work_handler(struct k_work *work)
 	if (IS_ENABLED(CONFIG_BT_ASYNC_API)) {
 		bt_gap_async_rx_handled();
 		bt_gap_async_go_on();
+
+		/* What has completed with this packet, before the application is told of
+		 * the next one
+		 */
+		bt_async_deliver();
 	}
 
 	/* Schedule the work handler to be executed again if there are

@@ -46,6 +46,7 @@
 #include <psa/crypto_values.h>
 #endif /* CONFIG_BT_GATT_CACHING */
 
+#include "async_internal.h"
 #include "att_internal.h"
 #include "conn_internal.h"
 #include "common/bt_str.h"
@@ -3237,6 +3238,119 @@ static struct bt_att_req *gatt_req_alloc(bt_att_func_t func, void *params,
 }
 
 #ifdef CONFIG_BT_GATT_CLIENT
+#if defined(CONFIG_BT_ASYNC_API)
+/* The asynchronous procedures of a client, in struct bt_async_op */
+struct gatt_async_args {
+	void *params;
+	struct bt_att_req req;
+};
+
+BT_ASYNC_ARGS_CHECK(struct gatt_async_args);
+
+/* The request of an asynchronous operation is part of the operation. Its user data is what the
+ * operation is about, the parameters of the application, so that is how the functions that the
+ * synchronous and the asynchronous procedures share find out which of the two they serve.
+ */
+
+/* bt_async_op._priv.step of these operations */
+/* The request has been set up */
+#define GATT_ASYNC_STARTED BIT(0)
+/* A read has got a value */
+#define GATT_ASYNC_PARTLY  BIT(1)
+
+static void gatt_async_abort(struct bt_async_op *op, int err);
+static const struct bt_async_proc gatt_async_proc;
+
+static struct bt_att_req *gatt_async_req(struct bt_async_op *op)
+{
+	return &BT_ASYNC_ARGS(op, struct gatt_async_args)->req;
+}
+
+static bool gatt_async_op_match(struct bt_async_op *op, const void *params)
+{
+	return (op->_priv.step & GATT_ASYNC_STARTED) != 0U &&
+	       gatt_async_req(op)->user_data == params;
+}
+
+/* The asynchronous operation in progress that a procedure with these parameters serves, or NULL.
+ * Only the Bluetooth workqueue completes it, and so it stays valid there.
+ */
+static struct bt_async_op *gatt_async_op(struct bt_conn *conn, const void *params)
+{
+	return bt_async_conn_find(conn, &gatt_async_proc, gatt_async_op_match, params);
+}
+
+static bool gatt_async_has_match(struct bt_async_op *op, const void *params)
+{
+	return op->_priv.proc->abort == gatt_async_abort &&
+	       (BT_ASYNC_ARGS(op, struct gatt_async_args)->params == params ||
+		gatt_async_op_match(op, params));
+}
+
+/* The parameters belong to an operation, which may not have started yet. Called in any thread. */
+static bool gatt_async_has(const void *params)
+{
+	return bt_async_any(gatt_async_has_match, params);
+}
+
+/* The parameters are the application's after this */
+static void gatt_async_end(struct bt_async_op *op, int err)
+{
+	if (err == -ECONNRESET && !bt_att_conn_stays(op->_priv.conn)) {
+		err = -ENOTCONN;
+	}
+
+	bt_async_complete(op, err);
+}
+
+static int gatt_async_req_send(struct bt_async_op *op, bt_att_func_t func,
+			       bt_att_encode_t encode, uint8_t att_op, size_t len,
+			       enum bt_att_chan_opt chan_opt)
+{
+	struct bt_conn *conn = op->_priv.conn;
+	struct bt_att_req *req = gatt_async_req(op);
+	int err;
+
+	/* A procedure sends one request after the other */
+	__ASSERT_NO_MSG(req->func == NULL);
+
+	/* Between two requests of a procedure */
+	if (bt_async_is_cancelled(op)) {
+		return -ECANCELED;
+	}
+
+	if (IS_ENABLED(CONFIG_BT_EATT) && !bt_att_chan_opt_valid(conn, chan_opt)) {
+		return -EINVAL;
+	}
+
+	req->func = func;
+	req->encode = encode;
+	req->att_op = att_op;
+	req->len = (uint16_t)len;
+	req->chan_opt = chan_opt;
+
+	err = bt_att_async_req_send(conn, req);
+	if (err != 0) {
+		req->func = NULL;
+	}
+
+	return err;
+}
+
+/* The procedures, for the synchronous functions and for the operations. The public functions refuse
+ * parameters that an operation has.
+ */
+static int BT_ASYNC_INNER(bt_gatt_read)(struct bt_conn *conn,
+					struct bt_gatt_read_params *params);
+#else
+/* A procedure that is not asynchronous. These and the ones below are macros so that they leave
+ * nothing behind.
+ */
+#define gatt_async_op(_conn, _params) ((struct bt_async_op *)NULL)
+#define gatt_async_end(_op, _err)
+#define gatt_async_has(_params) false
+#endif /* CONFIG_BT_ASYNC_API */
+
 static int gatt_req_send(struct bt_conn *conn, bt_att_func_t func, void *params,
 			 bt_att_encode_t encode, uint8_t op, size_t len,
 			 enum bt_att_chan_opt chan_opt)
@@ -3245,6 +3359,14 @@ static int gatt_req_send(struct bt_conn *conn, bt_att_func_t func, void *params,
 	struct bt_att_req *req;
 	struct net_buf *buf;
 	int err;
+
+#if defined(CONFIG_BT_ASYNC_API)
+	struct bt_async_op *async_op = gatt_async_op(conn, params);
+
+	if (async_op != NULL) {
+		return gatt_async_req_send(async_op, func, encode, op, len, chan_opt);
+	}
+#endif /* CONFIG_BT_ASYNC_API */
 
 	if (IS_ENABLED(CONFIG_BT_EATT) &&
 	    !bt_att_chan_opt_valid(conn, chan_opt)) {
@@ -5676,6 +5798,70 @@ int bt_gatt_discover(struct bt_conn *conn,
 	return -EINVAL;
 }
 
+#if defined(CONFIG_BT_ASYNC_API)
+/* As gatt_read_end(), but only for an asynchronous read. Returns false if this is none. */
+static bool gatt_async_read_end(struct bt_conn *conn, struct bt_gatt_read_params *params, int err)
+{
+	struct bt_async_op *op = gatt_async_op(conn, params);
+
+	if (op == NULL) {
+		return false;
+	}
+
+	/* A read by UUID goes on until the peer has no more values. It is an error only if it had
+	 * none at all.
+	 */
+	if (err == BT_ATT_ERR_ATTRIBUTE_NOT_FOUND && params->handle_count == 0U &&
+	    (op->_priv.step & GATT_ASYNC_PARTLY) != 0U) {
+		err = 0;
+	}
+
+	gatt_async_end(op, err);
+
+	return true;
+}
+
+/* A read has come to its end. err is what an asynchronous one is told: 0, an ATT error of the peer
+ * or a negative error number. att_err is what the callback of a synchronous one is told.
+ */
+static void gatt_read_end(struct bt_conn *conn, struct bt_gatt_read_params *params, int err,
+			  uint8_t att_err)
+{
+	if (!gatt_async_read_end(conn, params, err)) {
+		params->func(conn, att_err, params, NULL, 0);
+	}
+}
+
+/* Passes a value, or a part of it, to the callback. Returns BT_GATT_ITER_STOP if the read is over,
+ * which an asynchronous one has been told then.
+ */
+static uint8_t gatt_read_data(struct bt_conn *conn, struct bt_gatt_read_params *params,
+			      const void *data, uint16_t len)
+{
+	struct bt_async_op *op = gatt_async_op(conn, params);
+	uint8_t ret;
+
+	if (op == NULL) {
+		return params->func(conn, 0, params, data, len);
+	}
+
+	op->_priv.step |= GATT_ASYNC_PARTLY;
+	bt_async_pin(op);
+
+	ret = params->func(conn, 0, params, data, len);
+	if (ret == BT_GATT_ITER_STOP) {
+		gatt_async_end(op, 0);
+	}
+
+	return bt_async_unpin(op) ? ret : BT_GATT_ITER_STOP;
+}
+#else
+#define gatt_read_end(_conn, _params, _err, _att_err)                                              \
+	((_params)->func((_conn), (_att_err), (_params), NULL, 0))
+#define gatt_read_data(_conn, _params, _data, _len)                                                \
+	((_params)->func((_conn), 0, (_params), (_data), (_len)))
+#endif /* CONFIG_BT_ASYNC_API */
+
 static void parse_read_by_uuid(struct bt_conn *conn,
 			       struct bt_gatt_read_params *params,
 			       const void *pdu, uint16_t length)
@@ -5684,10 +5870,11 @@ static void parse_read_by_uuid(struct bt_conn *conn,
 
 	const uint16_t req_start_handle = params->by_uuid.start_handle;
 	const uint16_t req_end_handle = params->by_uuid.end_handle;
+	int err;
 
 	if (length == sizeof(*rsp)) {
 		LOG_WRN("Bad peer: ATT read-by-uuid rsp without a value");
-		params->func(conn, BT_ATT_ERR_INVALID_PDU, params, NULL, 0);
+		gatt_read_end(conn, params, -EBADMSG, BT_ATT_ERR_INVALID_PDU);
 		return;
 	}
 
@@ -5701,7 +5888,7 @@ static void parse_read_by_uuid(struct bt_conn *conn,
 		len = MIN(rsp->len, length);
 		if (len < sizeof(struct bt_att_data)) {
 			LOG_WRN("Bad peer: ATT read-by-uuid rsp: invalid ATTR PDU len %u", len);
-			params->func(conn, BT_ATT_ERR_INVALID_PDU, params, NULL, 0);
+			gatt_read_end(conn, params, -EBADMSG, BT_ATT_ERR_INVALID_PDU);
 			return;
 		}
 
@@ -5717,27 +5904,26 @@ static void parse_read_by_uuid(struct bt_conn *conn,
 				"Handle 0x%04x is outside requested range 0x%04x-0x%04x. "
 				"Aborting read.",
 				handle, req_start_handle, req_end_handle);
-			params->func(conn, BT_ATT_ERR_UNLIKELY, params, NULL, 0);
+			gatt_read_end(conn, params, -EBADMSG, BT_ATT_ERR_UNLIKELY);
 			return;
 		}
 
 		/* Update start_handle */
 		params->by_uuid.start_handle = handle;
 
-		if (params->func(conn, 0, params, data->value, len) ==
-		    BT_GATT_ITER_STOP) {
+		if (gatt_read_data(conn, params, data->value, len) == BT_GATT_ITER_STOP) {
 			return;
 		}
 
 		if (rsp->len > length) {
 			LOG_WRN("Bad peer: ATT read-by-uuid rsp: len %u of %u", length, rsp->len);
-			params->func(conn, BT_ATT_ERR_INVALID_PDU, params, NULL, 0);
+			gatt_read_end(conn, params, -EBADMSG, BT_ATT_ERR_INVALID_PDU);
 			return;
 		}
 
 		/* Stop if it's the last handle to be read */
 		if (params->by_uuid.start_handle == params->by_uuid.end_handle) {
-			params->func(conn, 0, params, NULL, 0);
+			gatt_read_end(conn, params, 0, 0);
 			return;
 		}
 
@@ -5745,8 +5931,9 @@ static void parse_read_by_uuid(struct bt_conn *conn,
 	}
 
 	/* Continue reading the attributes */
-	if (bt_gatt_read(conn, params) < 0) {
-		params->func(conn, BT_ATT_ERR_UNLIKELY, params, NULL, 0);
+	err = BT_ASYNC_INNER(bt_gatt_read)(conn, params);
+	if (err < 0) {
+		gatt_read_end(conn, params, err, BT_ATT_ERR_UNLIKELY);
 	}
 }
 
@@ -5758,7 +5945,7 @@ static void gatt_read_rsp(struct bt_conn *conn, int err, const void *pdu,
 	LOG_DBG("err %d", err);
 
 	if (err || !length) {
-		params->func(conn, att_err_from_int(err), params, NULL, 0);
+		gatt_read_end(conn, params, err, att_err_from_int(err));
 		return;
 	}
 
@@ -5767,7 +5954,7 @@ static void gatt_read_rsp(struct bt_conn *conn, int err, const void *pdu,
 		return;
 	}
 
-	if (params->func(conn, 0, params, pdu, length) == BT_GATT_ITER_STOP) {
+	if (gatt_read_data(conn, params, pdu, length) == BT_GATT_ITER_STOP) {
 		return;
 	}
 
@@ -5781,15 +5968,16 @@ static void gatt_read_rsp(struct bt_conn *conn, int err, const void *pdu,
 	 * have an overhead of one octet.
 	 */
 	if (length < (params->_att_mtu - 1)) {
-		params->func(conn, 0, params, NULL, 0);
+		gatt_read_end(conn, params, 0, 0);
 		return;
 	}
 
 	params->single.offset += length;
 
 	/* Continue reading the attribute */
-	if (bt_gatt_read(conn, params) < 0) {
-		params->func(conn, BT_ATT_ERR_UNLIKELY, params, NULL, 0);
+	err = BT_ASYNC_INNER(bt_gatt_read)(conn, params);
+	if (err < 0) {
+		gatt_read_end(conn, params, err, BT_ATT_ERR_UNLIKELY);
 	}
 }
 
@@ -5853,18 +6041,21 @@ static void gatt_read_mult_rsp(struct bt_conn *conn, int err, const void *pdu,
 			       uint16_t length, void *user_data)
 {
 	struct bt_gatt_read_params *params = user_data;
+	const bool is_async = gatt_async_op(conn, params) != NULL;
 
 	LOG_DBG("err %d", err);
 
 	if (err || !length) {
-		params->func(conn, att_err_from_int(err), params, NULL, 0);
+		gatt_read_end(conn, params, err, att_err_from_int(err));
 		return;
 	}
 
-	params->func(conn, 0, params, pdu, length);
+	if (gatt_read_data(conn, params, pdu, length) == BT_GATT_ITER_STOP && is_async) {
+		return;
+	}
 
 	/* mark read as complete since read multiple is single response */
-	params->func(conn, 0, params, NULL, 0);
+	gatt_read_end(conn, params, 0, 0);
 }
 
 static int gatt_read_mult_encode(struct net_buf *buf, size_t len,
@@ -5905,13 +6096,14 @@ static void gatt_read_mult_vl_rsp(struct bt_conn *conn, int err,
 				  void *user_data)
 {
 	struct bt_gatt_read_params *params = user_data;
+	const bool is_async = gatt_async_op(conn, params) != NULL;
 	const struct bt_att_read_mult_vl_rsp *rsp;
 	struct net_buf_simple buf;
 
 	LOG_DBG("err %d", err);
 
 	if (err || !length) {
-		params->func(conn, att_err_from_int(err), params, NULL, 0);
+		gatt_read_end(conn, params, err, att_err_from_int(err));
 		return;
 	}
 
@@ -5931,13 +6123,16 @@ static void gatt_read_mult_vl_rsp(struct bt_conn *conn, int err,
 			len = buf.len;
 		}
 
-		params->func(conn, 0, params, rsp->value, len);
+		if (gatt_read_data(conn, params, rsp->value, len) == BT_GATT_ITER_STOP &&
+		    is_async) {
+			return;
+		}
 
 		net_buf_simple_pull_mem(&buf, len);
 	}
 
 	/* mark read as complete since read multiple is single response */
-	params->func(conn, 0, params, NULL, 0);
+	gatt_read_end(conn, params, 0, 0);
 }
 
 static int gatt_read_mult_vl_encode(struct net_buf *buf, size_t len,
@@ -5984,7 +6179,7 @@ static int gatt_read_encode(struct net_buf *buf, size_t len, void *user_data)
 	return 0;
 }
 
-int bt_gatt_read(struct bt_conn *conn, struct bt_gatt_read_params *params)
+BT_ASYNC_INNER_FN(bt_gatt_read)(struct bt_conn *conn, struct bt_gatt_read_params *params)
 {
 	__ASSERT(conn, "invalid parameters\n");
 	__ASSERT(params && params->func, "invalid parameters\n");
@@ -6640,8 +6835,133 @@ int bt_gatt_unsubscribe(struct bt_conn *conn,
 
 void bt_gatt_cancel(struct bt_conn *conn, void *params)
 {
+	if (gatt_async_has(params)) {
+		LOG_WRN("The parameters belong to an operation, see bt_async_cancel()");
+		return;
+	}
+
 	gatt_cancel(conn, params, true);
 }
+
+#if defined(CONFIG_BT_ASYNC_API)
+/* A synchronous procedure has a request with the parameters */
+static bool gatt_params_have_req(struct bt_conn *conn, const void *params)
+{
+	bool has_req;
+
+	bt_dev_lock();
+	has_req = bt_att_find_req_by_user_data(conn, params) != NULL;
+	bt_dev_unlock();
+
+	return has_req;
+}
+
+static int gatt_async_start(struct bt_async_op *op)
+{
+	void *params = BT_ASYNC_ARGS(op, struct gatt_async_args)->params;
+	struct bt_conn *conn = op->_priv.conn;
+	struct bt_att_req *req = gatt_async_req(op);
+	int err;
+
+	*req = (struct bt_att_req){ .is_async = 1U };
+
+	if (gatt_async_op(conn, params) != NULL || gatt_params_have_req(conn, params)) {
+		/* The parameters tell which procedure a response is for, and another one is using
+		 * them
+		 */
+		return -EBUSY;
+	}
+
+	/* They are this operation's until it completes */
+	req->user_data = params;
+	op->_priv.step |= GATT_ASYNC_STARTED;
+
+	if (conn->state != BT_CONN_CONNECTED) {
+		err = -ENOTCONN;
+	} else {
+		err = BT_ASYNC_INNER(bt_gatt_read)(conn, params);
+	}
+
+	if (err != 0) {
+		gatt_async_end(op, err);
+	}
+
+	return BT_ASYNC_PENDING;
+}
+
+static void gatt_async_abort(struct bt_async_op *op, int err)
+{
+	struct bt_conn *conn = op->_priv.conn;
+	struct bt_att_req *req = gatt_async_req(op);
+	const bt_att_func_t func = req->func;
+
+	if (func == NULL) {
+		/* A callback of the application is running. For a cancel, the next request is what
+		 * checks for it, see gatt_async_req_send().
+		 */
+		if (err == -EHOSTDOWN) {
+			gatt_async_end(op, err);
+		}
+
+		return;
+	}
+
+	/* The peer has only been asked for something, so this has had no effect */
+	req->func = NULL;
+	bt_att_async_req_cancel(conn, req);
+
+	/* As for any other local error */
+	func(conn, err, NULL, 0U, req->user_data);
+}
+
+static const struct bt_async_proc gatt_async_proc = {
+	.start = gatt_async_start,
+	.abort = gatt_async_abort,
+};
+
+/* The synchronous functions, next to operations */
+int bt_gatt_read(struct bt_conn *conn, struct bt_gatt_read_params *params)
+{
+	if (gatt_async_has(params)) {
+		return -EBUSY;
+	}
+
+	return BT_ASYNC_INNER(bt_gatt_read)(conn, params);
+}
+
+static int gatt_async_submit(struct bt_conn *conn, void *params, struct bt_async_op *op)
+{
+	const struct gatt_async_args args = {
+		.params = params,
+	};
+
+	if (conn == NULL) {
+		return -EINVAL;
+	}
+
+	if (!bt_conn_is_le(conn) &&
+	    !(IS_ENABLED(CONFIG_BT_ATT_BR) && bt_conn_is_br(conn))) {
+		return -ENOTSUP;
+	}
+
+	/* If two threads do this at the same time, it is the result of the second operation */
+	if (gatt_async_has(params)) {
+		return -EBUSY;
+	}
+
+	return bt_async_conn_submit(conn, op, &gatt_async_proc, &args, sizeof(args));
+}
+
+int bt_gatt_read_async(struct bt_conn *conn, struct bt_gatt_read_params *params,
+		       struct bt_async_op *op)
+{
+	if (params == NULL || params->func == NULL) {
+		return -EINVAL;
+	}
+
+	return gatt_async_submit(conn, params, op);
+}
+#endif /* CONFIG_BT_ASYNC_API */
 
 #if defined(CONFIG_BT_GATT_AUTO_RESUBSCRIBE)
 static void gatt_resub_ccc_rsp(struct bt_conn *conn, int err,

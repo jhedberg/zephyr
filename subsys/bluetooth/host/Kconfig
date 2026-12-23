@@ -108,9 +108,10 @@ config BT_ASYNC_API
 	  alternatives to the synchronous functions.
 
 	  Synchronous functions get two more results. Those that scan,
-	  advertise or create a connection return -EBUSY if they would get in
-	  the way of an operation. If the Controller stops responding, a
-	  function can return -ETIMEDOUT instead of raising an assertion.
+	  advertise, create a connection or start a procedure of a GATT client
+	  return -EBUSY if they would get in the way of an operation. If the
+	  Controller stops responding, a function can return -ETIMEDOUT
+	  instead of raising an assertion.
 
 	  With BT_MESH, the asynchronous functions that scan, advertise or
 	  connect return -ENOTSUP.

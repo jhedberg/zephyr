@@ -31,7 +31,8 @@
  *
  * - 0: The operation is accepted. It completes exactly once, whatever happens to it.
  * - -EINVAL: An argument is invalid, or the @c done member of the operation is NULL.
- * - -EBUSY: The operation is in progress.
+ * - -EBUSY: The operation is in progress, or another one has borrowed the parameters of the GATT
+ *   procedure.
  * - -EHOSTDOWN: Bluetooth is not enabled, is being disabled, or the Controller has stopped
  *   responding.
  * - -ENOTSUP: The type of the object does not support the operation, or the build does not: with
@@ -73,8 +74,12 @@
  * and synchronization, for the identities and for the Filter Accept List are not kept apart from
  * operations: their commands can mix, as those of two synchronous functions in two threads.
  *
- * <b>Completion.</b> The result is 0 or a negative error number. The function tells which. These
- * have the same meaning everywhere:
+ * While an operation has borrowed the parameters of a GATT procedure, all other functions refuse
+ * them with -EBUSY. An operation completes with -EBUSY if a synchronous procedure is using them.
+ *
+ * <b>Completion.</b> The result is 0 or a negative error number. The function tells which. The
+ * requests of a GATT client can also complete with the error that the peer responded with, a
+ * positive @c BT_ATT_ERR_* value. These have the same meaning everywhere:
  *
  * - -ECANCELED: bt_async_cancel() has ended the operation, or a synchronous function that gives up
  *   what it was for. That has not happened, and will not.
@@ -95,7 +100,7 @@
  * nor the end of an earlier run. That takes an HCI driver that passes on events and responses in
  * the order in which the Controller sent them. With one that hands over responses first, as for a
  * Controller in the same image, something of the old run can still come after the next one has
- * started.
+ * started. The callbacks for the data of a read always come before its completion.
  *
  * All operations of a connection complete before its bt_conn_cb.disconnected callback, also those
  * that completion callbacks submit when it is gone: the application can release there the memory
@@ -138,8 +143,9 @@
  * from a thread of the application, it has also waited for the completion callbacks to return, so
  * all operations belong to their owners, and the caller must not hold what the callbacks wait for.
  * Called from a callback of the Host or from a work item, it may not be able to wait for them: an
- * operation whose callback has not been invoked yet still belongs to the Host then. An operation
- * with @ref BT_ASYNC_WAITABLE has its result in either case.
+ * operation whose callback has not been invoked yet still belongs to the Host then, as does one
+ * whose own callback for data has called bt_disable(), until that has returned. An operation with
+ * @ref BT_ASYNC_WAITABLE has its result in all other cases.
  *
  * If bt_disable() fails before the Host has been torn down, for example because the Controller
  * refuses to be reset, the operations stay in progress. It has discarded what the Host had received
@@ -185,7 +191,8 @@ struct bt_async_op;
  *  describes. Only a synchronous function that is called meanwhile can invoke one itself.
  *
  *  @param op     The operation. CONTAINER_OF() finds the object that it is part of.
- *  @param result Result of the operation: 0 or a negative error number.
+ *  @param result Result of the operation: 0, a negative error number, or, for the requests of a
+ *                GATT client, a positive ATT error (@c BT_ATT_ERR_*) that the peer responded with.
  */
 typedef void (*bt_async_done_t)(struct bt_async_op *op, int result);
 
@@ -199,7 +206,7 @@ typedef void (*bt_async_done_t)(struct bt_async_op *op, int result);
 #if defined(CONFIG_BT_BROADCASTER)
 #define BT_PRIV_ASYNC_ARG_WORDS BT_PRIV_ASYNC_WORDS(3, 26)
 #elif defined(CONFIG_BT_CENTRAL)
-#define BT_PRIV_ASYNC_ARG_WORDS BT_PRIV_ASYNC_WORDS(1, 36)
+#define BT_PRIV_ASYNC_ARG_WORDS MAX(BT_PRIV_ASYNC_WORDS(1, 36), BT_PRIV_ASYNC_WORDS(6, 4))
 #else
 #define BT_PRIV_ASYNC_ARG_WORDS BT_PRIV_ASYNC_WORDS(0, 12)
 #endif
@@ -272,6 +279,9 @@ struct bt_async_op {
 		int16_t result;
 		uint8_t state;
 		uint8_t flags;
+		/* For the function that the operation is for, as is args */
+		uint8_t step;
+		uint8_t pins;
 		uintptr_t args[BT_PRIV_ASYNC_ARG_WORDS];
 	} _priv;
 	/** @endcond */

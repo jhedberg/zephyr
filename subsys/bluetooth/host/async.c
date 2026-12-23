@@ -116,7 +116,8 @@ static struct bt_async_op *op_find_done(bool only_waiters)
 	SYS_SLIST_FOR_EACH_NODE(&bt_dev.async.ops, node) {
 		struct bt_async_op *op = op_of(node);
 
-		if (op->_priv.state == OP_DONE && (!only_waiters || op_has_waiter(op))) {
+		if (op->_priv.state == OP_DONE && op->_priv.pins == 0U &&
+		    (!only_waiters || op_has_waiter(op))) {
 			return op;
 		}
 	}
@@ -170,6 +171,8 @@ static int op_submit(struct bt_conn *conn, struct bt_async_op *op, const struct 
 		/* A result that nobody has asked for is gone */
 		op->_priv.flags = 0U;
 		op->_priv.state = OP_QUEUED;
+		op->_priv.step = 0U;
+		op->_priv.pins = 0U;
 		if (args_len > 0U) {
 			(void)memcpy(op->_priv.args, args, args_len);
 		}
@@ -211,6 +214,31 @@ void bt_async_complete(struct bt_async_op *op, int result)
 	k_spin_unlock(&bt_dev.async.lock, key);
 
 	work_submit();
+}
+
+void bt_async_pin(struct bt_async_op *op)
+{
+	k_spinlock_key_t key;
+
+	__ASSERT_NO_MSG(bt_is_work_thread());
+
+	key = k_spin_lock(&bt_dev.async.lock);
+	op->_priv.pins++;
+	k_spin_unlock(&bt_dev.async.lock, key);
+}
+
+bool bt_async_unpin(struct bt_async_op *op)
+{
+	k_spinlock_key_t key;
+	bool is_done;
+
+	key = k_spin_lock(&bt_dev.async.lock);
+	__ASSERT_NO_MSG(op->_priv.pins > 0U);
+	op->_priv.pins--;
+	is_done = op->_priv.state == OP_DONE;
+	k_spin_unlock(&bt_dev.async.lock, key);
+
+	return !is_done;
 }
 
 bool bt_async_is_cancelled(const struct bt_async_op *op)
@@ -777,6 +805,8 @@ static bool op_run_next(void)
 
 	LOG_DBG("op %p", op);
 
+	bt_async_pin(op);
+
 	result = op->_priv.proc->start(op);
 
 	key = k_spin_lock(&bt_dev.async.lock);
@@ -788,6 +818,8 @@ static bool op_run_next(void)
 	if (result != BT_ASYNC_PENDING) {
 		bt_async_complete(op, result);
 	}
+
+	(void)bt_async_unpin(op);
 
 	return true;
 }

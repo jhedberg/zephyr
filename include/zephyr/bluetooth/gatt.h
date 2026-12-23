@@ -30,6 +30,7 @@
 
 #include <zephyr/autoconf.h>
 #include <zephyr/bluetooth/addr.h>
+#include <zephyr/bluetooth/async.h>
 #include <zephyr/bluetooth/conn.h>
 #include <zephyr/bluetooth/uuid.h>
 #include <zephyr/bluetooth/att.h>
@@ -2541,6 +2542,8 @@ struct bt_gatt_read_params {
  *  Allow a pending request to resolve before retrying, or call this function
  *  from a separate thread to get blocking behavior. Queue size is controlled
  *  by @kconfig{CONFIG_BT_ATT_TX_COUNT}.
+ *
+ *  @retval -EBUSY An asynchronous operation has @p params, see @ref bt_async.
  */
 int bt_gatt_read(struct bt_conn *conn, struct bt_gatt_read_params *params);
 
@@ -2871,11 +2874,82 @@ int bt_gatt_resubscribe(uint8_t id, const bt_addr_le_t *peer,
 int bt_gatt_unsubscribe(struct bt_conn *conn,
 			struct bt_gatt_subscribe_params *params);
 
+/**
+ * @defgroup bt_gatt_client_async GATT Client Asynchronous Operations
+ * @brief Client procedures that report their end through a struct bt_async_op.
+ * @since 4.6
+ * @version 0.1.0
+ *
+ * These functions take the parameters of the synchronous functions of the same name, need
+ * @kconfig{CONFIG_BT_ASYNC_API}, and complete when the procedure has ended, see @ref bt_async for
+ * what all asynchronous operations have in common. In contrast to the synchronous functions, they
+ * can be called from any thread without waiting for a request or a buffer. The operation is told
+ * the result of the procedure, and the callback in the parameters is only told data:
+ * @c func is not invoked for the end of the procedure or for an error. When it returns
+ * @ref BT_GATT_ITER_STOP, the operation completes with 0.
+ *
+ * The parameters, and what they point to, are borrowed until the operation has completed, and the
+ * Host changes some of them, as the synchronous functions do. The callback for data may change them
+ * if it returns @ref BT_GATT_ITER_STOP, but no other function may be called with them before the
+ * operation has completed: it returns -EBUSY.
+ *
+ * Several procedures can be in progress for a connection. An ATT bearer carries one request at a
+ * time, and with enhanced ATT bearers several are sent in parallel: what depends on the end of
+ * another procedure is submitted when that has completed.
+ *
+ * Besides the results that are common to all operations, each procedure can complete with one of
+ * these:
+ *
+ * - A positive error, @c BT_ATT_ERR_*: the peer responded with it.
+ * - -ETIMEDOUT: The peer has not responded within 30 seconds. The Host disconnects the connection.
+ * - -EBADMSG: The response of the peer was malformed, or its contents did not match the request. If
+ *   it is one to another kind of request, the Host disconnects the bearer, and the result is
+ *   -ENOTCONN or -ECONNRESET.
+ * - -ECONNRESET: The ATT bearer that the request was sent on has gone, an enhanced one or that of
+ *   BR/EDR, and the connection is still up. The peer may have done what it was asked for.
+ * - -EMSGSIZE: No ATT bearer of the connection can carry the request.
+ * - -EBUSY: A synchronous procedure is using the parameters, or two threads gave them to two
+ *   operations at the same time. That is only noticed for the same connection.
+ * - Another negative error number that the synchronous function returns.
+ *
+ * A cancel ends a read at once, also when a part of the data has been delivered already. One in a
+ * callback for data takes effect when that has been invoked for the rest of the same response. The
+ * result is -ECANCELED then.
+ * @{
+ */
+
+/** @brief Read Attribute Value by handle or by UUID, asynchronously.
+ *
+ *  Completes with 0 when all of it has been read, or when bt_gatt_read_params.func has returned
+ *  @ref BT_GATT_ITER_STOP. The callback is only invoked with data, which includes an empty part of
+ *  a response, and its @c err is always 0. It is not invoked for an attribute without a value. A
+ *  read by UUID completes with @ref BT_ATT_ERR_ATTRIBUTE_NOT_FOUND only if there was no value at
+ *  all.
+ *
+ *  @param conn   Connection object. The operation holds a reference to it.
+ *  @param params Read parameters, borrowed until the operation has completed.
+ *  @param op     Operation to use.
+ *
+ *  @retval 0          The operation is accepted, and completes once.
+ *  @retval -EINVAL    The parameters or their callback are missing, or @p op->done is NULL.
+ *  @retval -ENOTSUP   @p conn is of a type without attributes.
+ *  @retval -EBUSY     @p op is in progress, or an operation that is has @p params.
+ *  @retval -EHOSTDOWN Bluetooth is not enabled, is being disabled, or the controller has stopped
+ *                     responding.
+ */
+int bt_gatt_read_async(struct bt_conn *conn, struct bt_gatt_read_params *params,
+		       struct bt_async_op *op);
+
+/** @} */
+
 /** @brief Try to cancel the first pending request identified by @p params.
  *
  *  This function does not release @p params for reuse. The usual callbacks
  *  for the request still apply. A successful cancel simulates a
  *  #BT_ATT_ERR_UNLIKELY response from the server.
+ *
+ *  An asynchronous operation is not cancelled by this, but by bt_async_cancel(): the call has no
+ *  effect if @p params belongs to one.
  *
  *  This function can cancel the following request functions:
  *   - #bt_gatt_exchange_mtu

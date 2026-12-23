@@ -17,7 +17,7 @@
  * completed them. The callbacks of the events of the Controller come from this workqueue as well,
  * so the completion of an operation comes before them if bt_async_deliver() is called before they
  * are. And so an operation in progress stays valid on this workqueue until the next call of
- * bt_async_deliver(), also if it has completed.
+ * bt_async_deliver(), also if it has completed, and beyond that while it is pinned.
  */
 
 #include <stdbool.h>
@@ -94,6 +94,16 @@ int bt_async_conn_submit(struct bt_conn *conn, struct bt_async_op *op,
  * bt_async_deliver() is called: elsewhere it is not to be touched after this.
  */
 void bt_async_complete(struct bt_async_op *op, int result);
+
+/* Keeps an operation from being handed back while code of the application runs that is part of it,
+ * as a callback for the data of a read: that code may do something that completes the operation,
+ * and have others handed back. An operation is pinned for its start function too. Only used on the
+ * Bluetooth workqueue.
+ */
+void bt_async_pin(struct bt_async_op *op);
+
+/* Returns true if the operation goes on, or false if it has completed */
+bool bt_async_unpin(struct bt_async_op *op);
 
 /* The application has asked for a cancel since the operation was accepted */
 bool bt_async_is_cancelled(const struct bt_async_op *op);
