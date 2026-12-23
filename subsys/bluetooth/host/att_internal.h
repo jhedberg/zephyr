@@ -282,10 +282,11 @@ struct bt_att_req {
 	sys_snode_t node;
 	bt_att_func_t func;
 	struct net_buf *buf;
-#if defined(CONFIG_BT_ATT_RETRY_ON_SEC_ERR)
-	bt_att_encode_t encode;
-	bool retrying;
+	/* Opcode of the request */
 	uint8_t att_op;
+#if defined(CONFIG_BT_ATT_RETRY_ON_SEC_ERR)
+	bool retrying;
+	bt_att_encode_t encode;
 	size_t len;
 #endif /* CONFIG_BT_ATT_RETRY_ON_SEC_ERR */
 	void *user_data;

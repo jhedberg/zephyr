@@ -846,6 +846,8 @@ static int bt_att_chan_req_send(struct bt_att_chan *chan, struct bt_att_req *req
 	LOG_DBG("chan %p req %p len %zu", chan, req, net_buf_frags_len(req->buf));
 
 	chan->req = req;
+	/* For att_rsp_is_unexpected() */
+	req->att_op = req->buf->data[0];
 
 	/* Release since bt_l2cap_send_cb takes ownership of the buffer */
 	buf = net_buf_take(&req->buf);
@@ -4199,6 +4201,26 @@ static uint16_t att_chan_max_rx_pdu(struct bt_att_chan *att_chan)
 	return BT_LOCAL_ATT_MTU_UATT;
 }
 
+/* Whether the PDU is a response, or a confirmation, for another request than the one that is
+ * pending on the bearer. An Error Response is one for every request. Without a request, the
+ * handler of the PDU does what is needed.
+ */
+static bool att_rsp_is_unexpected(const struct bt_att_chan *chan, const struct att_handler *handler)
+{
+	/* Read once, as the application can cancel the request in another thread */
+	const struct bt_att_req *req = chan->req;
+
+	if ((handler->type != ATT_RESPONSE && handler->type != ATT_CONFIRMATION) || req == NULL ||
+	    req == &cancel || handler->op == BT_ATT_OP_ERROR_RSP ||
+	    handler->op == req->att_op + 1U) {
+		return false;
+	}
+
+	LOG_WRN("Response 0x%02x does not match request 0x%02x", handler->op, req->att_op);
+
+	return true;
+}
+
 static int bt_att_recv(struct bt_l2cap_chan *chan, struct net_buf *buf)
 {
 	struct bt_att_chan *att_chan = ATT_CHAN(chan);
@@ -4273,6 +4295,10 @@ static int bt_att_recv(struct bt_l2cap_chan *chan, struct net_buf *buf)
 		LOG_WRN("Too long ATT PDU (%zu) received for code 0x%02x",
 			buf->len + sizeof(*hdr), hdr->code);
 		err = BT_ATT_ERR_INVALID_PDU;
+	} else if (att_rsp_is_unexpected(att_chan, handler)) {
+		/* Which request a later response is for is not known any more */
+		att_disconnect(att_chan);
+		err = 0U;
 	} else {
 		err = handler->func(att_chan, buf);
 	}
