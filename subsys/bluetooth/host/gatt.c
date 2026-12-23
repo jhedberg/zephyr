@@ -5703,14 +5703,9 @@ static void parse_read_by_uuid(struct bt_conn *conn,
 
 		handle = sys_le16_to_cpu(data->handle);
 
-		/* Handle 0 is invalid */
-		if (!handle) {
-			LOG_ERR("Invalid handle");
-			return;
-		}
-
 		LOG_DBG("handle 0x%04x len %u value %u", handle, rsp->len, len);
 
+		/* That includes handle 0, which is invalid */
 		if (!IN_RANGE(handle, req_start_handle, req_end_handle)) {
 			LOG_WRN("Bad peer: ATT read-by-uuid rsp: "
 				"Handle 0x%04x is outside requested range 0x%04x-0x%04x. "
