@@ -86,6 +86,26 @@ extern "C" {
  #define BT_LE_LOCAL_SUPPORTED_FEATURES_SIZE BT_HCI_LE_BYTES_PAGE_0_FEATURE_PAGE
  #endif
 /**
+ * @brief Controller that the Host uses.
+ *
+ * Opaque. It is an argument of the functions that are not about another object, such as a
+ * connection, which belongs to a controller itself.
+ */
+struct bt_dev;
+
+/** @cond INTERNAL_HIDDEN */
+extern struct bt_dev bt_priv_dev_default;
+/** @endcond */
+
+/**
+ * @brief The controller of the @c zephyr,bt-hci chosen node.
+ *
+ * The one that the functions without a controller argument use, and so far the only one that the
+ * Host supports. This is a constant expression. As an argument, it adds nothing to the code.
+ */
+#define BT_DEV_DEFAULT (&bt_priv_dev_default)
+
+/**
  * @struct bt_le_ext_adv
  * @brief Opaque type representing an advertiser.
  */

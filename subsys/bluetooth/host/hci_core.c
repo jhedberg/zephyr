@@ -194,6 +194,11 @@ struct bt_dev bt_dev = {
 #endif /* CONFIG_BT_ASYNC_API */
 };
 
+#if defined(CONFIG_BT_ASYNC_API)
+/* The name of bt_dev for the application, see BT_DEV_DEFAULT */
+extern struct bt_dev bt_priv_dev_default ALIAS_OF(bt_dev);
+#endif /* CONFIG_BT_ASYNC_API */
+
 void bt_dev_lock(void)
 {
 	__maybe_unused int err = k_mutex_lock(&bt_dev.lock, K_FOREVER);
