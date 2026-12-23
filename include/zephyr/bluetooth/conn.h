@@ -15,11 +15,12 @@
  * @brief Connection management
  * @defgroup bt_conn Connection management
  * @since 1.0
- * @version 2.2.0
+ * @version 2.3.0
  * @ingroup bluetooth
  * @{
  */
 
+#include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -1838,6 +1839,7 @@ int bt_conn_le_set_default_phy(uint8_t pref_tx_phy, uint8_t pref_rx_phy);
  */
 int bt_conn_disconnect(struct bt_conn *conn, uint8_t reason);
 
+
 /** @brief Disconnect a connection, and be told when it is down or why it is not.
  *
  *  An asynchronous operation, see @ref bt_async for what all of them have in common. Needs
@@ -2069,12 +2071,91 @@ struct bt_conn_le_create_param {
  *  @param[out] conn         Valid connection object on success.
  *
  *  @return Zero on success or (negative) error code on failure.
- *  @retval -EBUSY An asynchronous operation that scans is being carried out, see @ref bt_async.
+ *  @retval -EBUSY An asynchronous operation that connects or scans is being carried out, see
+ *                 @ref bt_async.
+ *  @retval -EALREADY A connection is being created. With @kconfig{CONFIG_BT_ASYNC_API}, that is so
+ *                    after bt_conn_disconnect() too, until the controller has told the end of the
+ *                    attempt.
  */
 int bt_conn_le_create(const bt_addr_le_t *peer,
 		      const struct bt_conn_le_create_param *create_param,
 		      const struct bt_le_conn_param *conn_param,
 		      struct bt_conn **conn);
+
+
+/** @cond INTERNAL_HIDDEN */
+int bt_priv_conn_le_connect_async(const bt_addr_le_t *peer,
+				  const struct bt_conn_le_create_param *create_param,
+				  const struct bt_le_conn_param *conn_param, struct bt_conn **conn,
+				  struct bt_async_op *op);
+/** @endcond */
+
+/** @brief Connect to a remote device over LE, and be told when the connection is up or why it is
+ *         not.
+ *
+ *  An asynchronous operation, see @ref bt_async for what all of them have in common. Needs
+ *  @kconfig{CONFIG_BT_ASYNC_API}. It creates a connection as bt_conn_le_create() does, whose notes
+ *  apply here too, but the operation completes when the connection is up, or when the attempt has
+ *  ended, and not when the controller has started to look for the peer. The application gets
+ *  the connection with that, and has no object to release if there is none.
+ *
+ *  The operations that scan and create connections are carried out one at a time, in the order in
+ *  which they were accepted, and this one lets the next one start when the controller looks for the
+ *  peer. With a controller that cannot scan and initiate at the same time, it can
+ *  directly follow bt_le_scan_stop_async(), also in the callback for a report.
+ *
+ *  The result is one of these, or another one that is common to all operations:
+ *
+ *  - 0: The connection is up. @p conn has a reference to it, which the application releases. The
+ *    @ref bt_conn_cb.connected callback follows. It is not invoked with any other result. If the
+ *    connection has gone again already, that callback has an error.
+ *  - -ECANCELED: bt_async_cancel() has given the attempt up, or somebody who has looked up the
+ *    connection has, with a function to disconnect it.
+ *  - -ETIMEDOUT: The peer has not been found in the time that @p create_param gives.
+ *  - -EISCONN: There is a connection to the peer already, or it is being created or taken down. To
+ *    connect again, submit this when bt_conn_disconnect_async() has completed.
+ *  - -EALREADY: A connection to another peer is being created, or the event that ends an attempt
+ *    which was given up is yet to come.
+ *  - -EAGAIN: The controller cannot initiate while it scans, and the application has not stopped
+ *    that.
+ *  - -EINVAL: The random address is in use by an advertiser with another identity.
+ *  - -ENOMEM: No connection object is free, see @ref bt_conn_cb.recycled.
+ *  - -EIO, -EACCES, -ENOBUFS or another error: The controller refused a command, or did not get
+ *    it, or has reported that the creation has failed.
+ *
+ *  A cancel is possible at any time, and ends the attempt. The operation completes when the
+ *  controller has given up, with -ECANCELED. The Host sets no limit for that: if the controller
+ *  accepts the cancel and then never reports the end of the attempt, only bt_disable() completes
+ *  the operation. With 0, the connection was faster, and stays up. That is also so after
+ *  bt_conn_disconnect() for the attempt.
+ *
+ *  @param dev          Controller, @ref BT_DEV_DEFAULT.
+ *  @param peer         Address of the peer. It is copied, as are the parameters.
+ *  @param create_param Create connection parameters.
+ *  @param conn_param   Initial connection parameters.
+ *  @param conn         Where the reference to the connection is written to when it is up. It is
+ *                      borrowed until the operation has completed. What it points to has to be
+ *                      NULL, as for bt_conn_le_create().
+ *  @param op           Operation to use.
+ *
+ *  @retval 0          The operation is accepted, and completes once.
+ *  @retval -EINVAL    An argument is invalid, or @p op->done is NULL.
+ *  @retval -ENOTSUP   The build has @kconfig{CONFIG_BT_MESH}.
+ *  @retval -EBUSY     @p op is in progress.
+ *  @retval -EHOSTDOWN Bluetooth is not enabled, is being disabled, or the controller has stopped
+ *                     responding.
+ */
+static inline int bt_conn_le_connect_async(struct bt_dev *dev, const bt_addr_le_t *peer,
+					   const struct bt_conn_le_create_param *create_param,
+					   const struct bt_le_conn_param *conn_param,
+					   struct bt_conn **conn, struct bt_async_op *op)
+{
+	if (dev != BT_DEV_DEFAULT) {
+		return -EINVAL;
+	}
+
+	return bt_priv_conn_le_connect_async(peer, create_param, conn_param, conn, op);
+}
 
 struct bt_conn_le_create_synced_param {
 
@@ -2108,6 +2189,9 @@ struct bt_conn_le_create_synced_param {
  *
  *  @return Zero on success or (negative) error code on failure.
  *  @retval -EBUSY As for bt_conn_le_create().
+ *  @retval -EALREADY A connection is being created. With @kconfig{CONFIG_BT_ASYNC_API}, that is so
+ *                    after bt_conn_disconnect() too, until the controller has told the end of the
+ *                    attempt.
  */
 int bt_conn_le_create_synced(const struct bt_le_ext_adv *adv,
 			     const struct bt_conn_le_create_synced_param *synced_param,

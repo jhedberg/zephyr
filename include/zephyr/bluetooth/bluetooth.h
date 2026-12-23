@@ -1423,7 +1423,7 @@ struct bt_le_per_adv_param {
  *                       controller, for other controllers code returned in
  *                       this case may be -EIO.
  * @retval -EBUSY Without extended advertising or with privacy, an asynchronous operation that scans
- *                is being carried out, see @ref bt_async.
+ *                or connects is being carried out, see @ref bt_async.
  */
 int bt_le_adv_start(const struct bt_le_adv_param *param,
 		    const struct bt_data *ad, size_t ad_len,
@@ -2899,7 +2899,7 @@ BUILD_ASSERT(BT_GAP_SCAN_FAST_WINDOW == BT_GAP_SCAN_FAST_INTERVAL_MIN,
  * @return Zero on success or error code otherwise, positive in case of
  *         protocol error or negative (POSIX) in case of stack internal error.
  * @retval -EBUSY if the scanner is already being started in a different thread, or an asynchronous
- *         operation that scans is being carried out, see @ref bt_async.
+ *         operation that scans or connects is being carried out, see @ref bt_async.
  * @retval -EINVAL if @ref BT_LE_SCAN_OPT_EXT_FILTER_POLICY is set and
  *         @kconfig{CONFIG_BT_SCAN_EXT_FILTER_POLICY} is disabled.
  * @retval -ENOTSUP if the Controller does not support LE, if
@@ -2936,10 +2936,10 @@ int bt_priv_le_scan_start_async(const struct bt_le_scan_param *param, struct bt_
  * given before. bt_le_scan_param.timeout has no effect if the controller does not support extended
  * advertising.
  *
- * The operations that scan are carried out one at a time, in the order in which they were accepted:
- * the scanner can be stopped and started with other parameters without waiting in between. If the
- * controller does not respond to a command within ten seconds, all operations complete with
- * -EHOSTDOWN.
+ * The operations that scan and create connections are carried out one at a time, in the order in
+ * which they were accepted: the scanner can be stopped, started with other parameters, or stopped
+ * for bt_conn_le_connect_async(), without waiting in between. If the controller does not respond to
+ * a command within ten seconds, all operations complete with -EHOSTDOWN.
  *
  * The operation completes when the controller scans, before the first report and before @ref
  * bt_le_scan_cb.timeout. Reports can come before that if the scanner runs for the Host already, to
@@ -3199,7 +3199,7 @@ struct bt_le_oob {
  *
  * @return Zero on success or error code otherwise, positive in case of
  *         protocol error or negative (POSIX) in case of stack internal error.
- * @retval -EBUSY With privacy, an asynchronous operation that scans is being
+ * @retval -EBUSY With privacy, an asynchronous operation that scans or connects is being
  *         carried out, see @ref bt_async.
  */
 int bt_le_oob_get_local(uint8_t id, struct bt_le_oob *oob);

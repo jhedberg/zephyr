@@ -92,10 +92,14 @@ void bt_async_conn_complete(struct bt_conn *conn, const struct bt_async_proc *pr
 /* The first of them, or NULL. The operation is valid on the Bluetooth workqueue. */
 struct bt_async_op *bt_async_conn_find(struct bt_conn *conn, const struct bt_async_proc *proc);
 
-/* Completes all operations for a connection that is gone, with success, and hands them back, with
+/* Completes all operations for a connection that is gone, or that has not come up, with success.
+ * Called in any thread, and followed by bt_async_deliver() before the callback that tells of that.
+ */
+void bt_async_conn_end(struct bt_conn *conn);
+
+/* The same on the Bluetooth workqueue, for a connection that is gone: hands them back as well, with
  * those that their completion callbacks submit. There is none left then, unless another thread
- * goes on to submit some. Called on the Bluetooth workqueue before the callback that tells of the
- * disconnection.
+ * goes on to submit some.
  */
 void bt_async_conn_end_all(struct bt_conn *conn);
 
@@ -106,9 +110,10 @@ void bt_async_conn_end_all(struct bt_conn *conn);
 void bt_async_deliver(void);
 
 /* Commands are on their way for the operation that is being started, or are not any more. Until
- * then it is not finished being started: see bt_async_sync_begin() and bt_async_host_begin().
+ * then it is not finished being started: see bt_async_sync_begin() and bt_async_host_begin(). The
+ * Host can also do that by itself, see bt_gap_async_host_start().
  */
-void bt_async_cmds_begin(void);
+void bt_async_cmds_begin(struct bt_async_op *op);
 void bt_async_cmds_end(void);
 
 /* bt_disable() has torn down the Host, or the controller has stopped responding */
@@ -158,6 +163,11 @@ void bt_gap_async_deferred(uint8_t what);
  * again when that has been.
  */
 void bt_gap_async_go_on(void);
+
+/* bt_disable() has torn down the Host, or the controller has stopped responding: what the Host does
+ * by itself, see bt_gap_async_host_start(), ends as the operations do
+ */
+void bt_gap_async_down(void);
 
 /* Returns the result, for the function to return */
 int bt_async_sync_end(int result);

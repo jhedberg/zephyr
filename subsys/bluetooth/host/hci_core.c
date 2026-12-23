@@ -2628,6 +2628,108 @@ int bt_le_create_conn(const struct bt_conn *conn)
 	return bt_le_create_conn_legacy(conn);
 }
 
+#if defined(CONFIG_BT_ASYNC_API)
+/* The same commands without a wait, for bt_dev.gap_async.conn, see gap_async.h. Nothing keeps the
+ * state of the connection from changing while they are on their way.
+ */
+static const struct bt_hci_cmd_state_set conn_initiating = {bt_dev.flags, BT_DEV_INITIATING, true};
+static const struct bt_hci_cmd_state_set conn_not_initiating = {bt_dev.flags, BT_DEV_INITIATING,
+								false};
+
+static bool create_conn_is_wanted(void)
+{
+	return bt_dev.gap_async.conn->state == BT_CONN_INITIATING &&
+	       !bt_conn_attempt_is_given_up(bt_dev.gap_async.conn);
+}
+
+#if defined(CONFIG_BT_EXT_ADV)
+static int ext_create_conn_encode(struct net_buf *buf, struct bt_hci_cmd_op *op)
+{
+	ARG_UNUSED(op);
+
+	if (!create_conn_is_wanted()) {
+		return -ECANCELED;
+	}
+
+	ext_create_conn_add(buf, bt_dev.gap_async.conn, bt_dev.gap_async.own_addr_type);
+
+	return 0;
+}
+
+static const struct bt_hci_cmd_step ext_create_conn_steps[] = {
+	BT_ID_ASYNC_ADDR_STEPS
+	{
+		.opcode = BT_HCI_OP_LE_EXT_CREATE_CONN,
+		.plan = BT_GAP_ASYNC_CONN_CREATE,
+		.encode = ext_create_conn_encode,
+		.state = &conn_initiating,
+	},
+};
+
+static const struct bt_hci_cmd_seq ext_create_conn_seq =
+	BT_GAP_ASYNC_SEQ_INIT(ext_create_conn_steps);
+#endif /* CONFIG_BT_EXT_ADV */
+
+static int create_conn_encode(struct net_buf *buf, struct bt_hci_cmd_op *op)
+{
+	ARG_UNUSED(op);
+
+	if (!create_conn_is_wanted()) {
+		return -ECANCELED;
+	}
+
+	create_conn_add(buf, bt_dev.gap_async.conn, bt_dev.gap_async.own_addr_type);
+
+	return 0;
+}
+
+static const struct bt_hci_cmd_step create_conn_steps[] = {
+	BT_ID_ASYNC_ADDR_STEPS
+	{
+		.opcode = BT_HCI_OP_LE_CREATE_CONN,
+		.plan = BT_GAP_ASYNC_CONN_CREATE,
+		.encode = create_conn_encode,
+		.state = &conn_initiating,
+	},
+};
+
+static const struct bt_hci_cmd_seq create_conn_seq = BT_GAP_ASYNC_SEQ_INIT(create_conn_steps);
+
+int bt_le_create_conn_async(struct bt_async_op *op)
+{
+	int err;
+
+	bt_dev.gap_async.steps = BT_GAP_ASYNC_CONN_CREATE;
+	err = bt_id_async_create_conn_own_addr();
+	if (err != 0) {
+		return err;
+	}
+
+#if defined(CONFIG_BT_EXT_ADV)
+	if (BT_DEV_FEAT_LE_EXT_ADV(bt_dev.le.features)) {
+		return bt_gap_async_send(op, &ext_create_conn_seq, NULL);
+	}
+#endif /* CONFIG_BT_EXT_ADV */
+
+	return bt_gap_async_send(op, &create_conn_seq, NULL);
+}
+
+int bt_le_create_conn_cancel_async(struct bt_async_op *op, bt_gap_async_next_t next)
+{
+	static const struct bt_hci_cmd_step steps[] = {
+		{
+			.opcode = BT_HCI_OP_LE_CREATE_CONN_CANCEL,
+			.state = &conn_not_initiating,
+			/* The connection was faster, or there is nothing to cancel any more */
+			.flags = BT_HCI_CMD_STEP_OPTIONAL,
+		},
+	};
+	static const struct bt_hci_cmd_seq seq = BT_HCI_CMD_SEQ_INIT(steps, bt_gap_async_done);
+
+	return bt_gap_async_send(op, &seq, next);
+}
+#endif /* CONFIG_BT_ASYNC_API */
+
 int bt_le_create_conn_cancel(void)
 {
 	struct net_buf *buf;
@@ -3066,9 +3168,16 @@ static void initiator_restart(struct bt_conn *conn)
 {
 	int err;
 
-	if (IS_ENABLED(CONFIG_BT_ASYNC_API) && !bt_async_host_begin(BT_ASYNC_DEFER_INITIATOR)) {
+	if (IS_ENABLED(CONFIG_BT_ASYNC_API) && IS_ENABLED(CONFIG_BT_CENTRAL)) {
 		/* See bt_le_initiator_go_on() */
-		return;
+		if (!bt_async_host_begin(BT_ASYNC_DEFER_INITIATOR)) {
+			return;
+		}
+
+		if (bt_conn_attempt_create(conn)) {
+			(void)bt_async_sync_end(0);
+			return;
+		}
 	}
 
 	err = bt_le_create_conn(conn);
@@ -3139,6 +3248,9 @@ void bt_le_initiator_go_on(void)
 		 * since then.
 		 */
 		le_conn_complete_cancel(BT_HCI_ERR_UNKNOWN_CONN_ID);
+	} else if (bt_conn_attempt_is_given_up(conn)) {
+		/* The controller did not have it yet when that was to be told */
+		(void)bt_work_reschedule(&conn->deferred_work, K_NO_WAIT);
 	} else {
 		/* Another role had something to do */
 	}

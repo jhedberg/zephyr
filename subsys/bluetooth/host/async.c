@@ -335,6 +335,13 @@ static bool conn_ops_end(struct bt_conn *conn)
 	return has_ops;
 }
 
+void bt_async_conn_end(struct bt_conn *conn)
+{
+	if (conn_ops_end(conn)) {
+		work_submit();
+	}
+}
+
 void bt_async_conn_end_all(struct bt_conn *conn)
 {
 	(void)conn_ops_end(conn);
@@ -481,6 +488,7 @@ static void ops_abort_all(void)
 
 	k_spin_unlock(&bt_dev.async.lock, key);
 
+	bt_gap_async_down();
 	ops_abort(-EHOSTDOWN);
 }
 
@@ -652,11 +660,15 @@ static void start_ended(void)
 	bt_dev.async.sets_addr = false;
 }
 
-void bt_async_cmds_begin(void)
+void bt_async_cmds_begin(struct bt_async_op *op)
 {
 	k_spinlock_key_t key;
 
 	key = k_spin_lock(&bt_dev.async.lock);
+	if (bt_dev.async.starting == NULL) {
+		/* The Host does this by itself, without op_run_next() */
+		start_begins(op);
+	}
 	bt_dev.async.has_cmds = true;
 	k_spin_unlock(&bt_dev.async.lock, key);
 }

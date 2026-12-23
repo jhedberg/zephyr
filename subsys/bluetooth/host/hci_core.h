@@ -656,9 +656,9 @@ struct bt_dev {
 		struct k_work		work;
 	} async;
 
-	/* The commands of the operation that scans, see gap_async.h. The start function of the
-	 * operation writes this before it sends them, on the Bluetooth workqueue, and the encoders
-	 * and the handlers of the responses go by it.
+	/* The commands of the operation that scans or connects, see gap_async.h. The start function
+	 * of the operation writes this before it sends them, on the Bluetooth workqueue, and the
+	 * encoders and the handlers of the responses go by it.
 	 */
 	struct {
 		struct bt_hci_cmd_op	cmd;
@@ -690,6 +690,11 @@ struct bt_dev {
 		/* The parameters that the scanner gets */
 		struct bt_le_scan_param	scan_param;
 #endif /* CONFIG_BT_OBSERVER */
+#if defined(CONFIG_BT_CENTRAL)
+		/* What the Host does by itself, see bt_gap_async_host_start() */
+		struct bt_async_op	host_op;
+		struct bt_conn		*conn;
+#endif /* CONFIG_BT_CENTRAL */
 	} gap_async;
 #endif /* CONFIG_BT_ASYNC_API */
 
@@ -863,6 +868,12 @@ int bt_le_create_conn(const struct bt_conn *conn);
 void bt_le_initiator_go_on(void);
 /* Returns -EAGAIN if the driver has not sent the command */
 int bt_le_create_conn_cancel(void);
+/* The same in the commands of an operation for bt_dev.gap_async.conn, see bt_gap_async_send(). For
+ * the cancel, next is told no error if the controller has refused it.
+ */
+int bt_le_create_conn_async(struct bt_async_op *op);
+int bt_le_create_conn_cancel_async(struct bt_async_op *op,
+				   int (*next)(struct bt_async_op *op, int err));
 int bt_le_create_conn_synced(const struct bt_conn *conn, const struct bt_le_ext_adv *adv,
 			     uint8_t subevent);
 

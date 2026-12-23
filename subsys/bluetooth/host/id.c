@@ -2169,7 +2169,9 @@ int bt_id_async_addr_rsp(struct bt_hci_cmd_op *op, struct net_buf *rp)
 		return 0;
 	}
 
-	if (status == BT_HCI_ERR_CMD_DISALLOWED && scan_addr_refusal_is_ignored()) {
+	if (status == BT_HCI_ERR_CMD_DISALLOWED &&
+	    (bt_dev.gap_async.steps & BT_GAP_ASYNC_ADDR_FOR_SCAN) != 0U &&
+	    scan_addr_refusal_is_ignored()) {
 		return 0;
 	}
 
@@ -2300,6 +2302,35 @@ int bt_id_set_create_conn_own_addr(bool use_filter, uint8_t *own_addr_type)
 
 	return 0;
 }
+
+#if defined(CONFIG_BT_ASYNC_API)
+int bt_id_async_create_conn_own_addr(void)
+{
+	if (IS_ENABLED(CONFIG_BT_PRIVACY)) {
+		if (is_legacy_adv_using_nrpa()) {
+			return -EINVAL;
+		}
+
+		/* If the RPA expires before the connection is up, its rotation creates the
+		 * connection again
+		 */
+		bt_dev.gap_async.own_addr_type = BT_FEAT_LE_PRIVACY(bt_dev.le.features)
+							 ? BT_HCI_OWN_ADDR_RPA_OR_RANDOM
+							 : BT_HCI_OWN_ADDR_RANDOM;
+
+		return async_private_addr_plan(BT_ID_DEFAULT);
+	}
+
+	if (bt_dev.id_addr[BT_ID_DEFAULT].type == BT_ADDR_LE_RANDOM) {
+		bt_dev.gap_async.own_addr_type = BT_HCI_OWN_ADDR_RANDOM;
+		async_addr_plan(&bt_dev.id_addr[BT_ID_DEFAULT].a);
+	} else {
+		bt_dev.gap_async.own_addr_type = BT_HCI_OWN_ADDR_PUBLIC;
+	}
+
+	return 0;
+}
+#endif /* CONFIG_BT_ASYNC_API */
 
 bool bt_id_conn_random_addr_check(void)
 {
@@ -2450,6 +2481,7 @@ int bt_id_async_scan_own_addr(uint8_t *own_addr_type)
 	enum role_addr addr;
 
 	*own_addr_type = scan_own_addr(&addr);
+	bt_dev.gap_async.steps |= BT_GAP_ASYNC_ADDR_FOR_SCAN;
 
 	switch (addr) {
 	case ROLE_ADDR_PRIVATE:

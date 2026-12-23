@@ -330,6 +330,14 @@ struct bt_conn {
 	 */
 	struct k_work_delayable	deferred_work;
 
+#if defined(CONFIG_BT_ASYNC_API) && defined(CONFIG_BT_CENTRAL)
+	/* The asynchronous operation that this is an attempt to connect of, or
+	 * NULL. Protected by the host lock (bt_dev_lock()), under which it also
+	 * completes: an attempt can end in a thread of the application.
+	 */
+	struct bt_async_op	*connect_async;
+#endif /* CONFIG_BT_ASYNC_API && CONFIG_BT_CENTRAL */
+
 	/* The operation that sends the HCI Disconnect command of this
 	 * connection. While the operation is pending it owns a reference to the
 	 * connection, see conn_hci_send().
@@ -481,6 +489,19 @@ void bt_conn_recv(struct bt_conn *conn, struct net_buf *buf, uint8_t flags);
 
 /* Check if a connection object with the peer already exists */
 bool bt_conn_exists_le(uint8_t id, const bt_addr_le_t *peer);
+
+/* Has the controller create the connection if that is an attempt to connect of an asynchronous
+ * operation: the peer that the scanner looks for has been found, or the private address has
+ * changed. Nothing waits for the commands. Returns false if it is another one. Called on the
+ * Bluetooth workqueue, after bt_async_host_begin().
+ */
+bool bt_conn_attempt_create(struct bt_conn *conn);
+
+/* The commands for that have failed: ends the attempt, and the operation with it */
+void bt_conn_attempt_failed(struct bt_conn *conn, int err);
+
+/* Whether it is an attempt to connect of an asynchronous operation that is to end */
+bool bt_conn_attempt_is_given_up(struct bt_conn *conn);
 
 /* Add a new LE connection */
 struct bt_conn *bt_conn_add_le(uint8_t id, const bt_addr_le_t *peer);

@@ -635,6 +635,11 @@ static void pending_conn_create(struct bt_conn *conn)
 {
 	int err;
 
+	if (IS_ENABLED(CONFIG_BT_ASYNC_API) && bt_conn_attempt_create(conn)) {
+		bt_conn_unref(conn);
+		return;
+	}
+
 	/* Stop the scanner if there is no other reason to have it running.
 	 * Ignore possible failures here, since the user is guaranteed to be removed
 	 * and the scanner state is updated once the initiator starts / stops.
@@ -2344,6 +2349,21 @@ static int scan_async_plan(uint32_t steps)
 
 	return 1;
 }
+
+#if defined(CONFIG_BT_CENTRAL)
+int bt_le_scan_async_user_conn(struct bt_async_op *op, bool wants_scan, bt_gap_async_next_t next)
+{
+	int err;
+
+	atomic_set_bit_to(scan_state.scan_flags, BT_LE_SCAN_USER_CONN, wants_scan);
+	err = scan_async_plan(0U);
+	if (err > 0) {
+		return scan_async_send(op, next);
+	}
+
+	return (next != NULL) ? next(op, err) : err;
+}
+#endif /* CONFIG_BT_CENTRAL */
 
 static int scan_start_next(struct bt_async_op *op, int err)
 {

@@ -6,8 +6,8 @@
 #ifndef ZEPHYR_SUBSYS_BLUETOOTH_HOST_GAP_ASYNC_H_
 #define ZEPHYR_SUBSYS_BLUETOOTH_HOST_GAP_ASYNC_H_
 
-/* The asynchronous operations that scan, as sequences of HCI commands that nothing waits for
- * (struct bt_hci_cmd_seq).
+/* The asynchronous operations that scan and connect, as sequences of HCI commands that
+ * nothing waits for (struct bt_hci_cmd_seq).
  *
  * One of them is carried out at a time. Its start function (struct bt_async_proc) checks what it
  * finds, changes what the Host wants, plans which steps of a sequence are needed, and sends that.
@@ -29,6 +29,7 @@
 
 #include <zephyr/bluetooth/addr.h>
 #include <zephyr/bluetooth/async.h>
+#include <zephyr/bluetooth/conn.h>
 #include <zephyr/sys/util.h>
 
 #include "async_internal.h"
@@ -41,11 +42,16 @@
 #define BT_GAP_ASYNC_SCAN_STOP    BIT(1)
 #define BT_GAP_ASYNC_SCAN_START   BIT(2)
 #define BT_GAP_ASYNC_RPA_TIMEOUT  BIT(3)
+#define BT_GAP_ASYNC_CONN_CREATE  BIT(4)
 
 /* The address is an RPA */
-#define BT_GAP_ASYNC_ADDR_IS_RPA  BIT(29)
+#define BT_GAP_ASYNC_ADDR_IS_RPA   BIT(29)
+/* The scanner can do with the address that there is if the controller refuses a new one, because
+ * another role has it
+ */
+#define BT_GAP_ASYNC_ADDR_FOR_SCAN BIT(30)
 /* bt_async_cancel() ends the sequence before its next command */
-#define BT_GAP_ASYNC_CAN_CANCEL   BIT(31)
+#define BT_GAP_ASYNC_CAN_CANCEL    BIT(31)
 
 /* Goes on with an operation when its commands have completed, on the Bluetooth workqueue without
  * the host lock. err is what a synchronous function gets from its wait, -ECANCELED after a cancel,
@@ -78,6 +84,14 @@ void bt_gap_async_rx_handled(void);
 
 /* bt_async_proc.abort of these operations */
 void bt_gap_async_abort(struct bt_async_op *op, int err);
+
+/* The Host goes on with an attempt to connect by itself, on the Bluetooth workqueue: it does what
+ * proc says as if that was an operation, about bt_dev.gap_async.conn. An error as its result ends
+ * the attempt.
+ *
+ * Called in the start function of an operation, or after bt_async_host_begin().
+ */
+void bt_gap_async_host_start(const struct bt_async_proc *proc, struct bt_conn *conn);
 
 /* bt_hci_cmd_seq.plan of a sequence whose steps have a plan. What the operation borrows from the
  * application is valid while their encoders run, in bt_dev.gap_async.op.
@@ -116,5 +130,10 @@ int bt_id_async_rpa_timeout_rsp(struct bt_hci_cmd_op *op, struct net_buf *rp);
 
 /* Plans the address for the scanner, as bt_id_set_scan_own_addr() */
 int bt_id_async_scan_own_addr(uint8_t *own_addr_type);
+
+/* Plans the address for the command that creates a connection, as bt_id_set_create_conn_own_addr()
+ * without a new RPA. The own address type is in bt_dev.gap_async then.
+ */
+int bt_id_async_create_conn_own_addr(void);
 
 #endif /* ZEPHYR_SUBSYS_BLUETOOTH_HOST_GAP_ASYNC_H_ */

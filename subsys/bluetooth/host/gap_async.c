@@ -14,6 +14,7 @@
 #include <zephyr/sys/util.h>
 
 #include "async_internal.h"
+#include "conn_internal.h"
 #include "gap_async.h"
 #include "hci_cmd_op.h"
 #include "hci_core.h"
@@ -40,7 +41,7 @@ int bt_gap_async_send(struct bt_async_op *op, const struct bt_hci_cmd_seq *seq,
 	__ASSERT_NO_MSG(bt_is_work_thread());
 
 	bt_dev.gap_async.next = next;
-	bt_async_cmds_begin();
+	bt_async_cmds_begin(op);
 	op_set(op);
 
 	err = bt_hci_cmd_send_seq_cb(&bt_dev.gap_async.cmd, seq);
@@ -66,7 +67,7 @@ int bt_gap_async_wait(struct bt_async_op *op, bt_gap_async_next_t next)
 	}
 
 	bt_dev.gap_async.next = next;
-	bt_async_cmds_begin();
+	bt_async_cmds_begin(op);
 	op_set(op);
 	bt_dev.gap_async.rx_before_rsp = (uint32_t)atomic_get(&bt_dev.gap_async.rx_queued);
 	bt_dev.gap_async.result = 0;
@@ -83,6 +84,34 @@ static int cmds_result(int result)
 	}
 
 	return (result > 0) ? bt_hci_status_to_errno((uint8_t)result) : result;
+}
+
+/* What the Host does for an attempt to connect is over. An error ends the attempt. */
+static void host_end(int err)
+{
+#if defined(CONFIG_BT_CENTRAL)
+	struct bt_conn *conn = bt_dev.gap_async.conn;
+
+	bt_dev.gap_async.conn = NULL;
+	if (err != 0 && err != -EHOSTDOWN) {
+		bt_conn_attempt_failed(conn, err);
+	}
+
+	bt_conn_unref(conn);
+#else
+	ARG_UNUSED(err);
+#endif /* CONFIG_BT_CENTRAL */
+}
+
+static bool is_host_op(const struct bt_async_op *op)
+{
+#if defined(CONFIG_BT_CENTRAL)
+	return op == &bt_dev.gap_async.host_op;
+#else
+	ARG_UNUSED(op);
+
+	return false;
+#endif /* CONFIG_BT_CENTRAL */
 }
 
 /* bt_dev.gap_async.rx_queued and the others: what a scanner has reported before it was stopped must
@@ -156,7 +185,9 @@ void bt_gap_async_go_on(void)
 	/* Others have their turn, with the completion callback first */
 	bt_async_cmds_end();
 
-	if (op != NULL) {
+	if (is_host_op(op)) {
+		host_end(result);
+	} else if (op != NULL) {
 		bt_async_complete(op, result);
 		bt_async_deliver();
 	} else {
@@ -178,6 +209,35 @@ void bt_gap_async_abort(struct bt_async_op *op, int err)
 		(void)bt_dev.gap_async.next(op, -EHOSTDOWN);
 		__ASSERT(bt_dev.gap_async.op == NULL, "Operation %p goes on", op);
 	}
+
+	if (is_host_op(op)) {
+		host_end(-EHOSTDOWN);
+	}
+}
+
+#if defined(CONFIG_BT_CENTRAL)
+void bt_gap_async_host_start(const struct bt_async_proc *proc, struct bt_conn *conn)
+{
+	struct bt_async_op *op = &bt_dev.gap_async.host_op;
+	int err;
+
+	__ASSERT_NO_MSG(bt_is_work_thread());
+	__ASSERT_NO_MSG(bt_dev.gap_async.op == NULL && bt_dev.gap_async.conn == NULL);
+
+	op->_priv.proc = proc;
+	bt_dev.gap_async.conn = bt_conn_ref(conn);
+	err = proc->start(op);
+	if (err != BT_ASYNC_PENDING) {
+		host_end(err);
+	}
+}
+#endif /* CONFIG_BT_CENTRAL */
+
+void bt_gap_async_down(void)
+{
+#if defined(CONFIG_BT_CENTRAL)
+	bt_gap_async_abort(&bt_dev.gap_async.host_op, -EHOSTDOWN);
+#endif /* CONFIG_BT_CENTRAL */
 }
 
 int bt_gap_async_plan(struct bt_hci_cmd_op *cmd, const struct bt_hci_cmd_step *step)

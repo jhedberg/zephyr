@@ -59,6 +59,12 @@ void bt_periodic_sync_disable(void);
 /* The peer that the scanner was started for has been found: create the connection */
 void bt_le_scan_pending_conn(void);
 
+/* Has the scanner run or not for BT_LE_SCAN_USER_CONN, in the commands of an operation, see
+ * gap_async.h. Goes on with next, if there is one, at once if there is nothing to send.
+ */
+int bt_le_scan_async_user_conn(struct bt_async_op *op, bool wants_scan,
+			       int (*next)(struct bt_async_op *op, int err));
+
 /**
  * Start / update the scanner.
  *

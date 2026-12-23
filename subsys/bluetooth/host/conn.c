@@ -53,6 +53,7 @@
 #include "common/bt_str.h"
 #include "conn_internal.h"
 #include "direction_internal.h"
+#include "gap_async.h"
 #include "gatt_gap_svc_validate.h"
 #include "hci_core.h"
 #include "id.h"
@@ -149,6 +150,11 @@ static void notify_recycled_conn_slot(void);
 
 static void deferred_work(struct k_work *work);
 static void notify_connected(struct bt_conn *conn);
+#if defined(CONFIG_BT_ASYNC_API) && defined(CONFIG_BT_CENTRAL)
+static bool connect_async_end(struct bt_conn *conn);
+#else
+#define connect_async_end(_conn) false
+#endif /* CONFIG_BT_ASYNC_API && CONFIG_BT_CENTRAL */
 
 static struct bt_conn acl_conns[CONFIG_BT_MAX_CONN];
 NET_BUF_POOL_DEFINE(acl_tx_pool, CONFIG_BT_L2CAP_TX_BUF_COUNT,
@@ -1612,6 +1618,13 @@ static void conn_state_actions(struct bt_conn *conn, bt_conn_state_t old_state,
 			break;
 		}
 
+		if (IS_ENABLED(CONFIG_BT_ASYNC_API) && old_state != BT_CONN_DISCONNECT_COMPLETE &&
+		    conn->err == 0U) {
+			/* It has not come up, and notify_connected() is not called for that */
+			(void)connect_async_end(conn);
+			bt_async_conn_end(conn);
+		}
+
 		/* Notify disconnection and queue a dummy buffer to wake
 		 * up and stop the tx thread for states where it was
 		 * running.
@@ -2544,6 +2557,258 @@ static int disconnect_encode(struct net_buf *buf, struct bt_hci_cmd_op *op)
 }
 
 #if defined(CONFIG_BT_ASYNC_API)
+#if defined(CONFIG_BT_CENTRAL)
+struct connect_async_args {
+	/* Where the application wants the connection */
+	struct bt_conn **ret_conn;
+	struct bt_conn_le_create_param create_param;
+	struct bt_le_conn_param conn_param;
+	bt_addr_le_t peer;
+	/* Why the attempt is being ended, or 0 */
+	int16_t err;
+};
+
+BT_ASYNC_ARGS_CHECK(struct connect_async_args);
+
+/* The attempt to connect is about to be ended, for an operation if there is one */
+static void connect_async_err_set(struct bt_conn *conn, int err)
+{
+	bt_dev_lock();
+
+	if (conn->connect_async != NULL) {
+		struct connect_async_args *args =
+			BT_ASYNC_ARGS(conn->connect_async, struct connect_async_args);
+
+		if (args->err == 0) {
+			args->err = (int16_t)err;
+		}
+	}
+
+	bt_dev_unlock();
+}
+
+/* The connection is up, or the attempt has ended: completes the operation that it was for, if any.
+ * Returns true if only that is told.
+ */
+static bool connect_async_end(struct bt_conn *conn)
+{
+	const struct connect_async_args *args;
+	struct bt_async_op *op;
+	bool is_told = false;
+
+	bt_dev_lock();
+
+	op = conn->connect_async;
+	conn->connect_async = NULL;
+
+	if (op != NULL) {
+		args = BT_ASYNC_ARGS(op, const struct connect_async_args);
+
+		if (conn->state != BT_CONN_DISCONNECTED) {
+			*args->ret_conn = bt_conn_ref(conn);
+			bt_async_complete(op, 0);
+		} else {
+			int err = args->err;
+
+			if (err == 0 && (conn->err == BT_HCI_ERR_UNKNOWN_CONN_ID ||
+					 conn->err == BT_HCI_ERR_SUCCESS)) {
+				/* Given up by somebody else, which may be bt_disable() */
+				err = bt_async_is_down() ? -EHOSTDOWN : -ECANCELED;
+			} else if (err == 0) {
+				err = bt_hci_status_to_errno(conn->err);
+			} else {
+				/* As it was meant to end */
+			}
+
+			bt_async_complete(op, err);
+			is_told = true;
+		}
+	}
+
+	bt_dev_unlock();
+
+	return is_told;
+}
+
+static bool conn_is_attempt(const struct bt_conn *conn)
+{
+	return conn->state == BT_CONN_SCAN_BEFORE_INITIATING ||
+	       (conn->state == BT_CONN_INITIATING && bt_conn_is_le(conn));
+}
+
+/* Have the Bluetooth workqueue end an attempt to connect, on which this is called. What becomes of
+ * it is up to the controller: it can come up all the same.
+ */
+static void attempt_give_up(struct bt_conn *conn, uint8_t reason)
+{
+	k_spinlock_key_t key;
+
+	connect_async_err_set(conn, -ECANCELED);
+
+	/* Another thread may end the attempt, and cancel its work item with that. Scheduled after
+	 * that, the work item would take the connection for one that has gone down.
+	 */
+	key = k_spin_lock(&conn_state_lock);
+
+	if (conn->state == BT_CONN_SCAN_BEFORE_INITIATING) {
+		/* As bt_conn_disconnect() has it reported */
+		conn->err = reason;
+	}
+
+	if (conn_is_attempt(conn)) {
+		(void)bt_work_reschedule(&conn->deferred_work, K_NO_WAIT);
+	}
+
+	k_spin_unlock(&conn_state_lock, key);
+}
+
+/* Whether it is an attempt of an operation */
+static bool attempt_is_async(const struct bt_conn *conn)
+{
+	bool is_async;
+
+	bt_dev_lock();
+	is_async = conn->connect_async != NULL;
+	bt_dev_unlock();
+
+	return is_async;
+}
+
+bool bt_conn_attempt_is_given_up(struct bt_conn *conn)
+{
+	bool is_given_up;
+
+	bt_dev_lock();
+	is_given_up = conn->connect_async != NULL &&
+		      BT_ASYNC_ARGS(conn->connect_async, struct connect_async_args)->err != 0;
+	bt_dev_unlock();
+
+	return is_given_up;
+}
+
+void bt_conn_attempt_failed(struct bt_conn *conn, int err)
+{
+	LOG_DBG("conn %p err %d", conn, err);
+
+	if (!conn_is_attempt(conn)) {
+		/* It has ended meanwhile */
+		return;
+	}
+
+	connect_async_err_set(conn, err);
+	conn->err = BT_HCI_ERR_UNSPECIFIED;
+	bt_conn_set_state(conn, BT_CONN_DISCONNECTED);
+
+	/* Best-effort attempt to inform the scanner that the initiator stopped */
+	(void)bt_le_scan_user_remove(BT_LE_SCAN_USER_NONE);
+}
+
+/* What the commands for an attempt do, see bt_gap_async_host_start() */
+static const void *attempt_object(const struct bt_async_op *op)
+{
+	ARG_UNUSED(op);
+
+	return BT_ASYNC_INITIATOR;
+}
+
+static const struct bt_async_proc attempt_create_proc = {
+	.start = bt_le_create_conn_async,
+	.object = attempt_object,
+	.sets_addr = true,
+};
+
+/* The controller is to look for the peer, whose address is known */
+static int attempt_found_next(struct bt_async_op *op, int err)
+{
+	struct bt_conn *conn = bt_dev.gap_async.conn;
+
+	if (err == -EHOSTDOWN || conn->state != BT_CONN_SCAN_BEFORE_INITIATING) {
+		/* The attempt is over */
+		return 0;
+	}
+
+	/* A scanner that cannot be stopped does not keep the connection from being created */
+	bt_conn_set_state(conn, BT_CONN_INITIATING);
+	op->_priv.proc = &attempt_create_proc;
+
+	return bt_le_create_conn_async(op);
+}
+
+static int attempt_found_start(struct bt_async_op *op)
+{
+	return bt_le_scan_async_user_conn(op, false, attempt_found_next);
+}
+
+static int attempt_scan_start(struct bt_async_op *op)
+{
+	return bt_le_scan_async_user_conn(op, true, NULL);
+}
+
+bool bt_conn_attempt_create(struct bt_conn *conn)
+{
+	static const struct bt_async_proc found_proc = {
+		.start = attempt_found_start,
+		.object = attempt_object,
+		.sets_addr = true,
+	};
+
+	if (!attempt_is_async(conn)) {
+		return false;
+	}
+
+	bt_gap_async_host_start((conn->state == BT_CONN_SCAN_BEFORE_INITIATING)
+					? &found_proc
+					: &attempt_create_proc,
+				conn);
+
+	return true;
+}
+
+static int attempt_cancel_next(struct bt_async_op *op, int err)
+{
+	struct bt_conn *conn = bt_dev.gap_async.conn;
+
+	ARG_UNUSED(op);
+
+	if (err != 0 && err != -EHOSTDOWN && conn->state == BT_CONN_INITIATING) {
+		/* As create_conn_cancel() */
+		LOG_WRN("Cancel of connection not accepted (err %d), retrying", err);
+		(void)bt_work_reschedule(&conn->deferred_work, K_SECONDS(1));
+	}
+
+	return 0;
+}
+
+static int attempt_cancel_start(struct bt_async_op *op)
+{
+	return bt_le_create_conn_cancel_async(op, attempt_cancel_next);
+}
+
+/* The controller is to give the attempt up. Returns false if it is none of an operation. */
+static bool attempt_cancel(struct bt_conn *conn)
+{
+	static const struct bt_async_proc proc = {
+		.start = attempt_cancel_start,
+		.object = attempt_object,
+	};
+
+	if (!attempt_is_async(conn)) {
+		return false;
+	}
+
+	if (bt_async_host_begin(BT_ASYNC_DEFER_INITIATOR)) {
+		bt_gap_async_host_start(&proc, conn);
+		(void)bt_async_sync_end(0);
+	} else {
+		/* The command that creates it may be on its way: see bt_le_initiator_go_on() */
+	}
+
+	return true;
+}
+#else
+#define connect_async_err_set(_conn, _err)
+#endif /* CONFIG_BT_CENTRAL */
+
 struct disconnect_async_args {
 	uint8_t reason;
 	/* The application does not wait for the end any more, once it is certain */
@@ -2639,6 +2904,7 @@ int bt_conn_disconnect_async(struct bt_conn *conn, uint8_t reason, struct bt_asy
 	return bt_async_conn_submit(conn, op, &disconnect_async_proc, &args, sizeof(args));
 }
 #else
+#define connect_async_err_set(_conn, _err)
 #define disconnect_async_accepted(_conn)
 #define disconnect_async_failed(_conn, _err)
 #endif /* CONFIG_BT_ASYNC_API */
@@ -2821,11 +3087,21 @@ int bt_conn_disconnect(struct bt_conn *conn, uint8_t reason)
 {
 	switch (conn->state) {
 	case BT_CONN_SCAN_BEFORE_INITIATING:
+		if (IS_ENABLED(CONFIG_BT_ASYNC_API)) {
+			connect_async_err_set(conn, -ECANCELED);
+		}
+
 		conn->err = reason;
 		bt_conn_set_state(conn, BT_CONN_DISCONNECTED);
 		return 0;
 	case BT_CONN_INITIATING:
 		if (bt_conn_is_le(conn)) {
+#if defined(CONFIG_BT_ASYNC_API) && defined(CONFIG_BT_CENTRAL)
+			if (attempt_is_async(conn)) {
+				attempt_give_up(conn, reason);
+				return 0;
+			}
+#endif /* CONFIG_BT_ASYNC_API && CONFIG_BT_CENTRAL */
 			if (IS_ENABLED(CONFIG_BT_CENTRAL)) {
 				k_work_cancel_delayable(&conn->deferred_work);
 				return create_conn_cancel(conn);
@@ -2861,6 +3137,24 @@ int bt_conn_disconnect(struct bt_conn *conn, uint8_t reason)
 
 static void notify_connected(struct bt_conn *conn)
 {
+	if (IS_ENABLED(CONFIG_BT_ASYNC_API)) {
+		const bool is_told = connect_async_end(conn);
+
+		if (conn->state == BT_CONN_DISCONNECTED) {
+			bt_async_conn_end(conn);
+		}
+
+		/* An attempt can also end in a thread of the application */
+		if (bt_is_work_thread()) {
+			bt_async_deliver();
+		}
+
+		if (is_told) {
+			/* The application was not given the connection */
+			return;
+		}
+	}
+
 	BT_CONN_CB_DYNAMIC_FOREACH(callback) {
 		if (callback->connected) {
 			callback->connected(conn, conn->err);
@@ -3216,7 +3510,15 @@ static void deferred_work(struct k_work *work)
 
 	if (IS_ENABLED(CONFIG_BT_CENTRAL) && conn->state == BT_CONN_SCAN_BEFORE_INITIATING) {
 		/* The peer has not been found in time */
-		conn->err = BT_HCI_ERR_UNKNOWN_CONN_ID;
+		if (IS_ENABLED(CONFIG_BT_ASYNC_API)) {
+			connect_async_err_set(conn, -ETIMEDOUT);
+		}
+
+		/* An operation that gives the attempt up has set the reason */
+		if (!IS_ENABLED(CONFIG_BT_ASYNC_API) || conn->err == BT_HCI_ERR_SUCCESS) {
+			conn->err = BT_HCI_ERR_UNKNOWN_CONN_ID;
+		}
+
 		bt_conn_set_state(conn, BT_CONN_DISCONNECTED);
 		return;
 	}
@@ -3227,6 +3529,16 @@ static void deferred_work(struct k_work *work)
 		 * auto connect flag if it was set, instead just cancel
 		 * connection directly
 		 */
+		if (IS_ENABLED(CONFIG_BT_ASYNC_API)) {
+			connect_async_err_set(conn, -ETIMEDOUT);
+		}
+
+#if defined(CONFIG_BT_ASYNC_API) && defined(CONFIG_BT_CENTRAL)
+		if (attempt_cancel(conn)) {
+			return;
+		}
+#endif /* CONFIG_BT_ASYNC_API && CONFIG_BT_CENTRAL */
+
 		(void)create_conn_cancel(conn);
 		return;
 	}
@@ -5172,24 +5484,33 @@ static void create_param_setup(const struct bt_conn_le_create_param *param)
  */
 static bool is_creating_conn(void)
 {
-	struct bt_conn *conn;
+	static const bt_conn_state_t states[] = {
+		BT_CONN_SCAN_BEFORE_INITIATING,
+		/* The controller has given up already, but the event that ends the attempt has not
+		 * been handled. It does not tell which one it is for, if there are two.
+		 */
+		BT_CONN_INITIATING,
+		BT_CONN_INITIATING_FILTER_LIST,
+	};
 
 	if (atomic_test_bit(bt_dev.flags, BT_DEV_INITIATING)) {
 		return true;
 	}
 
-	if (!IS_ENABLED(CONFIG_BT_SMP)) {
+	if (!IS_ENABLED(CONFIG_BT_SMP) && !IS_ENABLED(CONFIG_BT_ASYNC_API)) {
 		return false;
 	}
 
-	conn = bt_conn_lookup_state_le(BT_ID_DEFAULT, NULL, BT_CONN_SCAN_BEFORE_INITIATING);
-	if (conn == NULL) {
-		return false;
+	for (size_t i = 0U; i < (IS_ENABLED(CONFIG_BT_ASYNC_API) ? ARRAY_SIZE(states) : 1U); i++) {
+		struct bt_conn *conn = bt_conn_lookup_state_le(BT_ID_DEFAULT, NULL, states[i]);
+
+		if (conn != NULL) {
+			bt_conn_unref(conn);
+			return true;
+		}
 	}
 
-	bt_conn_unref(conn);
-
-	return true;
+	return false;
 }
 
 #if defined(CONFIG_BT_FILTER_ACCEPT_LIST)
@@ -5402,29 +5723,14 @@ static struct bt_conn *conn_le_create_helper(const bt_addr_le_t *peer,
 	return conn;
 }
 
-BT_ASYNC_INNER_FN(bt_conn_le_create)(
-	const bt_addr_le_t *peer, const struct bt_conn_le_create_param *create_param,
-	const struct bt_le_conn_param *conn_param, struct bt_conn **ret_conn)
+/* A connection that is ready to be created, with a reference for the caller */
+static int conn_le_create_prepare(const bt_addr_le_t *peer,
+				  const struct bt_conn_le_create_param *create_param,
+				  const struct bt_le_conn_param *conn_param,
+				  struct bt_conn **ret_conn)
 {
 	struct bt_conn *conn;
 	int err;
-
-	if (ret_conn == NULL) {
-		return -EINVAL;
-	}
-
-	if (*ret_conn != NULL) {
-		/* This rule helps application developers prevent leaks of connection references. If
-		 * a bt_conn variable is not null, it presumably holds a reference and must not be
-		 * overwritten. To avoid this warning, initialize the variables to null, and set
-		 * them to null when moving the reference.
-		 */
-		LOG_WRN("*conn should be unreferenced and initialized to NULL");
-
-		if (IS_ENABLED(CONFIG_BT_CONN_CHECK_NULL_BEFORE_CREATE)) {
-			return -EINVAL;
-		}
-	}
 
 	err = conn_le_create_common_checks(peer, conn_param);
 	if (err) {
@@ -5453,6 +5759,40 @@ BT_ASYNC_INNER_FN(bt_conn_le_create)(
 
 	if (IS_ENABLED(CONFIG_BT_SMP) && atomic_test_bit(bt_dev.flags, BT_DEV_ID_PENDING)) {
 		bt_id_pending_keys_update();
+	}
+
+	*ret_conn = conn;
+
+	return 0;
+}
+
+BT_ASYNC_INNER_FN(bt_conn_le_create)(
+	const bt_addr_le_t *peer, const struct bt_conn_le_create_param *create_param,
+	const struct bt_le_conn_param *conn_param, struct bt_conn **ret_conn)
+{
+	struct bt_conn *conn;
+	int err;
+
+	if (ret_conn == NULL) {
+		return -EINVAL;
+	}
+
+	if (*ret_conn != NULL) {
+		/* This rule helps application developers prevent leaks of connection references. If
+		 * a bt_conn variable is not null, it presumably holds a reference and must not be
+		 * overwritten. To avoid this warning, initialize the variables to null, and set
+		 * them to null when moving the reference.
+		 */
+		LOG_WRN("*conn should be unreferenced and initialized to NULL");
+
+		if (IS_ENABLED(CONFIG_BT_CONN_CHECK_NULL_BEFORE_CREATE)) {
+			return -EINVAL;
+		}
+	}
+
+	err = conn_le_create_prepare(peer, create_param, conn_param, &conn);
+	if (err != 0) {
+		return err;
 	}
 
 #if defined(CONFIG_BT_SMP)
@@ -5523,6 +5863,94 @@ int bt_conn_create_auto_stop(void)
 	return (err != 0) ? err : bt_async_sync_end(BT_ASYNC_INNER(bt_conn_create_auto_stop)());
 }
 #endif /* CONFIG_BT_FILTER_ACCEPT_LIST */
+
+static int connect_async_start(struct bt_async_op *op)
+{
+	static const struct bt_async_proc scan_proc = {
+		.start = attempt_scan_start,
+		.object = attempt_object,
+		.sets_addr = true,
+	};
+	const struct connect_async_args *args = BT_ASYNC_ARGS(op, const struct connect_async_args);
+	bool is_host_resolving = false;
+	struct bt_conn *conn;
+	int err;
+
+	/* Unlike bt_conn_le_create(), which does not tell this from a mistake */
+	if (bt_conn_exists_le(BT_ID_DEFAULT, &args->peer)) {
+		return -EISCONN;
+	}
+
+	err = conn_le_create_prepare(&args->peer, &args->create_param, &args->conn_param, &conn);
+	if (err != 0) {
+		return err;
+	}
+
+#if defined(CONFIG_BT_SMP)
+	is_host_resolving = bt_dev.le.rl_entries > bt_dev.le.rl_size;
+#endif /* CONFIG_BT_SMP */
+
+	/* Before others can find the connection. The operation completes with the attempt, which
+	 * has a reference of its own until it ends.
+	 */
+	conn->connect_async = op;
+	bt_conn_set_state(conn, is_host_resolving ? BT_CONN_SCAN_BEFORE_INITIATING
+						  : BT_CONN_INITIATING);
+	bt_gap_async_host_start(is_host_resolving ? &scan_proc : &attempt_create_proc, conn);
+	bt_conn_unref(conn);
+
+	return BT_ASYNC_PENDING;
+}
+
+static void connect_async_abort(struct bt_async_op *op, int err)
+{
+	bt_dev_lock();
+
+	ARRAY_FOR_EACH_PTR(acl_conns, conn) {
+		if (conn->connect_async != op) {
+			continue;
+		}
+
+		if (err != -ECANCELED) {
+			conn->connect_async = NULL;
+		} else if (conn_is_attempt(conn)) {
+			attempt_give_up(conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
+		} else {
+			/* It is up, or was given up */
+		}
+	}
+
+	bt_dev_unlock();
+}
+
+int bt_priv_conn_le_connect_async(const bt_addr_le_t *peer,
+				  const struct bt_conn_le_create_param *create_param,
+				  const struct bt_le_conn_param *conn_param, struct bt_conn **conn,
+				  struct bt_async_op *op)
+{
+	static const struct bt_async_proc proc = {
+		.start = connect_async_start,
+		.abort = connect_async_abort,
+		.object = attempt_object,
+		.sets_addr = true,
+	};
+	struct connect_async_args args = {
+		.ret_conn = conn,
+	};
+
+	if (peer == NULL || create_param == NULL || conn_param == NULL || conn == NULL ||
+	    !bt_le_conn_params_valid(conn_param) ||
+	    (create_param->options & CONN_LE_OPT_DECISION_ALL) != 0U ||
+	    (IS_ENABLED(CONFIG_BT_CONN_CHECK_NULL_BEFORE_CREATE) && *conn != NULL)) {
+		return -EINVAL;
+	}
+
+	args.create_param = *create_param;
+	args.conn_param = *conn_param;
+	bt_addr_le_copy(&args.peer, peer);
+
+	return bt_async_submit(op, &proc, &args, sizeof(args));
+}
 #endif /* CONFIG_BT_ASYNC_API */
 
 BT_ASYNC_INNER_FN(bt_conn_le_create_synced)(
