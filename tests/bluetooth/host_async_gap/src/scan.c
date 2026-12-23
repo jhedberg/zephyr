@@ -159,7 +159,7 @@ static ZTEST(gap_async_scan, test_queued)
 
 	ctlr_release();
 	EXPECT_EVENTS("start=0 stop=0 again=0");
-	EXPECT_CMDS("S1 " SCAN_STOP " " SCAN_START);
+	EXPECT_CMDS("S1 " SCAN_STOP " " SCAN_START_AGAIN);
 	zexpect_true(ctlr.scanning);
 	zexpect_true(bt_le_scan_active_scanner_running());
 }
@@ -283,12 +283,12 @@ static ZTEST(gap_async_scan, test_contexts)
 	zassert_ok(start());
 	EXPECT_EVENTS("start=0 stop=0 again=0");
 	start_op.then = NULL;
-	EXPECT_CMDS(SCAN_START " " SCAN_STOP " " SCAN_START);
+	EXPECT_CMDS(SCAN_START " " SCAN_STOP " " SCAN_START_AGAIN);
 
 	zassert_ok(call_on_workq(stop));
 	zassert_ok(call_on_workq(start));
 	EXPECT_EVENTS("stop=0 start=0");
-	EXPECT_CMDS(SCAN_STOP " " SCAN_START);
+	EXPECT_CMDS(SCAN_STOP " " SCAN_START_AGAIN);
 
 	irq_offload(start_from_isr, NULL);
 	EXPECT_EVENTS("");
@@ -540,16 +540,18 @@ static int adv_sync(void)
 	return bt_le_adv_start(BT_LE_ADV_NCONN, NULL, 0U, NULL, 0U);
 }
 
-/* The initiator and, without extended advertising, the advertiser have the same random address as
- * the scanner. The synchronous functions that set it are refused too.
+/* The initiator and, without extended advertising or with privacy, the advertiser have the same
+ * random address as the scanner. The synchronous functions that set it are refused too.
  */
 static ZTEST(gap_async_scan, test_sync_with_same_address)
 {
+	const bool adv_has_same = !IS_ENABLED(CONFIG_BT_EXT_ADV) || IS_ENABLED(CONFIG_BT_PRIVACY);
+
 	ctlr_hold("S1");
 	zassert_ok(start());
 	ctlr_held_wait();
 	zexpect_equal(create_sync(), -EBUSY);
-	if (!IS_ENABLED(CONFIG_BT_EXT_ADV)) {
+	if (adv_has_same) {
 		zexpect_equal(adv_sync(), -EBUSY);
 	}
 

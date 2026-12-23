@@ -18,6 +18,7 @@ target_sources(app PRIVATE
   src/ops.c
   src/scan.c
 )
+target_sources_ifdef(CONFIG_BT_PRIVACY app PRIVATE src/rpa.c)
 
 target_include_directories(app PRIVATE
   # The suites use internal headers of the Host

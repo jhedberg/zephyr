@@ -15,13 +15,25 @@ common:
 
 tests:
   bluetooth.host_async_gap: {}
+  bluetooth.host_async_gap.privacy:
+    extra_configs:
+      - CONFIG_BT_PRIVACY=y
+      - CONFIG_BT_RPA_TIMEOUT_DYNAMIC=y
   bluetooth.host_async_gap.ext_adv:
     extra_configs:
       - CONFIG_BT_EXT_ADV=y
       - CONFIG_BT_EXT_ADV_MAX_ADV_SET=3
+  bluetooth.host_async_gap.ext_adv.privacy:
+    extra_configs:
+      - CONFIG_BT_EXT_ADV=y
+      - CONFIG_BT_EXT_ADV_MAX_ADV_SET=3
+      - CONFIG_BT_PRIVACY=y
+      - CONFIG_BT_RPA_TIMEOUT_DYNAMIC=y
   bluetooth.host_async_gap.ctlr_rand:
     # The random numbers for an address are another command
     extra_configs:
       - CONFIG_BT_EXT_ADV=y
       - CONFIG_BT_EXT_ADV_MAX_ADV_SET=3
+      - CONFIG_BT_PRIVACY=y
+      - CONFIG_BT_RPA_TIMEOUT_DYNAMIC=y
       - CONFIG_BT_HOST_CRYPTO_PRNG=n

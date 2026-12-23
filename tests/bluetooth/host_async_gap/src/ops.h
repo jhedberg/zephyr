@@ -79,8 +79,11 @@ extern void (*on_disconnected)(struct bt_conn *conn);
 void ops_before(void *fixture);
 void ops_after(void *fixture);
 
-/* The commands that start the scanner, which gets a new address each time, and stop it */
+/* The commands that start the scanner and stop it. Without privacy, it gets a new address whenever
+ * it is started. An RPA stays for as long as it is valid.
+ */
 #define SCAN_START       "R SP S1"
+#define SCAN_START_AGAIN COND_CODE_1(CONFIG_BT_PRIVACY, ("SP S1"), ("R SP S1"))
 #define SCAN_STOP        "S0"
 
 #endif /* TESTS_BLUETOOTH_HOST_ASYNC_GAP_SRC_OPS_H_ */
