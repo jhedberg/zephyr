@@ -462,6 +462,22 @@ const char *bt_att_err_to_str(uint8_t att_err)
 }
 #endif /* CONFIG_BT_ATT_ERR_TO_STR */
 
+#if defined(CONFIG_BT_ASYNC_API) && defined(CONFIG_BT_GATT_CLIENT)
+static void att_async_work_handler(struct k_work *work);
+static K_WORK_DEFINE(att_async_work, att_async_work_handler);
+/* A request of an asynchronous operation waits for a buffer of att_pool */
+static atomic_t att_async_waits;
+
+static void att_async_buf_freed(void)
+{
+	if (atomic_cas(&att_async_waits, 1, 0)) {
+		(void)bt_work_submit(&att_async_work);
+	}
+}
+#else
+#define att_async_buf_freed()
+#endif /* CONFIG_BT_ASYNC_API && CONFIG_BT_GATT_CLIENT */
+
 static void att_tx_destroy_work_handler(struct k_work *work);
 static K_WORK_DEFINE(att_tx_destroy_work, att_tx_destroy_work_handler);
 static struct k_spinlock tx_destroy_queue_lock;
@@ -511,6 +527,7 @@ static void att_tx_destroy_work_handler(struct k_work *work)
 	 * be memset to 0 on allocation.
 	 */
 	net_buf_destroy(buf);
+	att_async_buf_freed();
 
 	/* ATT opcode 0 is invalid. If we get here, that means the buffer got
 	 * destroyed before it was ready to be sent. Hopefully nobody sets the
@@ -773,6 +790,96 @@ static struct net_buf *get_first_buf_matching_chan(struct k_fifo *fifo, struct b
 	}
 }
 
+static bool att_req_is_async(const struct bt_att_req *req)
+{
+#if defined(CONFIG_BT_ASYNC_API)
+	return req->is_async != 0U;
+#else
+	ARG_UNUSED(req);
+
+	return false;
+#endif /* CONFIG_BT_ASYNC_API */
+}
+
+#if defined(CONFIG_BT_ASYNC_API) && defined(CONFIG_BT_GATT_CLIENT)
+static void att_pdu_init(struct bt_att_chan *chan, struct net_buf *buf, uint8_t op);
+
+/* Whether the bearer is one that the request may use, and can carry it */
+static bool att_req_matches_chan(struct bt_att_req *req, struct bt_att_chan *chan)
+{
+	if (req->is_async != 0U) {
+		return att_chan_matches_chan_opt(chan, req->chan_opt) &&
+		       sizeof(struct bt_att_hdr) + req->len <= bt_att_mtu(chan);
+	}
+
+	/* A build without EATT has one bearer, which bt_att_create_pdu() has checked */
+	return !IS_ENABLED(CONFIG_BT_EATT) ||
+	       (att_chan_matches_chan_opt(chan, att_get_tx_meta_data(req->buf)->chan_opt) &&
+		net_buf_frags_len(req->buf) <= bt_att_mtu(chan));
+}
+
+/* Encode a request of an asynchronous operation into a buffer, if there is one.
+ * Otherwise att_async_work_handler() runs when there is.
+ */
+static bool att_async_req_encode(struct bt_att_req *req, struct bt_att_chan *chan)
+{
+	__maybe_unused int err;
+	struct net_buf *buf;
+
+	buf = bt_l2cap_create_pdu_timeout(&att_pool, 0, K_NO_WAIT);
+	if (buf == NULL) {
+		/* One that is freed after this is told, and one that was freed before is found */
+		atomic_set(&att_async_waits, 1);
+		buf = bt_l2cap_create_pdu_timeout(&att_pool, 0, K_NO_WAIT);
+	}
+
+	if (buf == NULL) {
+		LOG_DBG("req %p waits for a buffer", req);
+		return false;
+	}
+
+	att_pdu_init(chan, buf, req->att_op);
+	bt_att_set_tx_meta_data(buf, NULL, NULL, req->chan_opt);
+
+	/* The buffer has room for every PDU that fits into the ATT_MTU */
+	err = req->encode(buf, req->len, req->user_data);
+	__ASSERT(err == 0, "Request 0x%02x not encoded (err %d)", req->att_op, err);
+
+	req->buf = buf;
+
+	return true;
+}
+
+/* As the variant below. A request of an asynchronous operation is only taken
+ * when it has a buffer. The requests behind it that brought one go ahead of it
+ * until then: they may hold all buffers there are.
+ */
+static struct bt_att_req *get_first_req_matching_chan(sys_slist_t *reqs, struct bt_att_chan *chan)
+{
+	sys_snode_t *node, *prev = NULL;
+	bool has_no_buf = false;
+
+	SYS_SLIST_FOR_EACH_NODE(reqs, node) {
+		struct bt_att_req *req = ATT_REQ(node);
+
+		if (att_req_matches_chan(req, chan)) {
+			if (req->buf == NULL && !has_no_buf) {
+				has_no_buf = !att_async_req_encode(req, chan);
+			}
+
+			if (req->buf != NULL) {
+				sys_slist_remove(reqs, prev, node);
+
+				return req;
+			}
+		}
+
+		prev = node;
+	}
+
+	return NULL;
+}
+#else
 static struct bt_att_req *get_first_req_matching_chan(sys_slist_t *reqs, struct bt_att_chan *chan)
 {
 	if (IS_ENABLED(CONFIG_BT_EATT)) {
@@ -812,6 +919,7 @@ static struct bt_att_req *get_first_req_matching_chan(sys_slist_t *reqs, struct 
 		return NULL;
 	}
 }
+#endif /* CONFIG_BT_ASYNC_API && CONFIG_BT_GATT_CLIENT */
 
 static int process_queue(struct bt_att_chan *chan, struct k_fifo *queue)
 {
@@ -1506,6 +1614,143 @@ static void att_req_send_process(struct bt_att *att)
 		sys_slist_prepend(&att->reqs, &req->node);
 	}
 }
+
+#if defined(CONFIG_BT_ASYNC_API) && defined(CONFIG_BT_GATT_CLIENT)
+static struct bt_att *att_get(struct bt_conn *conn);
+
+static void att_async_conn_send(struct bt_conn *conn, void *data)
+{
+	struct bt_att *att = (conn->state == BT_CONN_CONNECTED) ? att_get(conn) : NULL;
+
+	ARG_UNUSED(data);
+
+	if (att != NULL) {
+		att_req_send_process(att);
+	}
+}
+
+/* A buffer has been freed after a request of an asynchronous operation has not got one */
+static void att_async_work_handler(struct k_work *work)
+{
+	ARG_UNUSED(work);
+
+	bt_dev_lock();
+	bt_conn_foreach(BT_CONN_TYPE_LE | BT_CONN_TYPE_BR, att_async_conn_send, NULL);
+	bt_dev_unlock();
+}
+
+/* The peer has not responded to the request of an asynchronous operation in time. The operation is
+ * told so, and not that the connection has gone, which is what follows.
+ */
+static void att_async_timeout(struct bt_att_chan *chan)
+{
+	struct bt_att_req *req = chan->req;
+	bt_att_func_t func;
+	void *user_data;
+
+	if (req == NULL || req == &cancel || !att_req_is_async(req)) {
+		return;
+	}
+
+	func = req->func;
+	user_data = req->user_data;
+	req->func = NULL;
+
+	/* No other request is sent on this bearer any more */
+	chan->req = &cancel;
+	bt_att_req_free(req);
+
+	func(chan->att->conn, -ETIMEDOUT, NULL, 0, user_data);
+}
+
+#if defined(CONFIG_BT_ATT_RETRY_ON_SEC_ERR) && defined(CONFIG_BT_SMP)
+/* Send the request again, now that the link has the security that the peer asked for. It gets a new
+ * buffer, when there is one.
+ */
+static void att_async_req_retry(struct bt_att_chan *chan)
+{
+	struct bt_att_req *req = chan->req;
+
+	req->retrying = 0U;
+
+	bt_dev_lock();
+	chan->req = NULL;
+	sys_slist_prepend(&chan->att->reqs, &req->node);
+	att_req_send_process(chan->att);
+	bt_dev_unlock();
+}
+#endif /* CONFIG_BT_ATT_RETRY_ON_SEC_ERR && CONFIG_BT_SMP */
+
+/* Take the first request of an asynchronous operation that no bearer can carry from the queue */
+static struct bt_att_req *att_async_stranded_req_get(struct bt_att *att)
+{
+	struct bt_att_req *req;
+	sys_snode_t *node, *prev = NULL;
+
+	SYS_SLIST_FOR_EACH_NODE(&att->reqs, node) {
+		struct bt_att_chan *chan;
+		bool has_chan = false;
+
+		req = ATT_REQ(node);
+
+		SYS_SLIST_FOR_EACH_CONTAINER(&att->chans, chan, node) {
+			has_chan = has_chan || att_req_matches_chan(req, chan);
+		}
+
+		if (!has_chan && att_req_is_async(req)) {
+			sys_slist_remove(&att->reqs, prev, node);
+
+			return req;
+		}
+
+		prev = node;
+	}
+
+	return NULL;
+}
+
+/* A bearer has gone. Requests that no other bearer can take would wait until the connection goes,
+ * if there is another bearer at all: att_reset() ends them otherwise.
+ */
+static void att_async_chan_detached(struct bt_att *att)
+{
+	/* The function of a request may change the queue */
+	while (IS_ENABLED(CONFIG_BT_EATT) && !sys_slist_is_empty(&att->chans)) {
+		struct bt_att_req *req;
+		bt_att_func_t func;
+
+		bt_dev_lock();
+		req = att_async_stranded_req_get(att);
+		bt_dev_unlock();
+
+		if (req == NULL) {
+			break;
+		}
+
+		func = req->func;
+		req->func = NULL;
+		bt_att_req_free(req);
+		func(att->conn, -ECONNRESET, NULL, 0, req->user_data);
+	}
+}
+#else
+#if defined(CONFIG_BT_ATT_RETRY_ON_SEC_ERR) && defined(CONFIG_BT_SMP)
+static void att_async_req_retry(struct bt_att_chan *chan)
+{
+	ARG_UNUSED(chan);
+}
+#endif /* CONFIG_BT_ATT_RETRY_ON_SEC_ERR && CONFIG_BT_SMP */
+
+static void att_async_chan_detached(struct bt_att *att)
+{
+	ARG_UNUSED(att);
+}
+
+static void att_async_timeout(struct bt_att_chan *chan)
+{
+	ARG_UNUSED(chan);
+}
+#endif /* CONFIG_BT_ASYNC_API && CONFIG_BT_GATT_CLIENT */
 
 static uint8_t att_handle_rsp(struct bt_att_chan *chan, void *pdu, uint16_t len,
 			      int err)
@@ -4660,6 +4905,19 @@ int bt_att_rsp_error(uint32_t id, uint8_t att_err)
 }
 #endif /* CONFIG_BT_GATT_DEFERRED_RSP */
 
+static void att_free(struct bt_att *att)
+{
+#if defined(CONFIG_BT_ASYNC_API)
+	att->conn->att = NULL;
+#endif /* CONFIG_BT_ASYNC_API */
+
+	/* FIXME: `att->conn` is not reference counted. Consider using `bt_conn_ref`
+	 * and `bt_conn_unref` to follow convention.
+	 */
+	att->conn = NULL;
+	k_mem_slab_free(&att_slab, (void *)att);
+}
+
 static void att_reset(struct bt_att *att)
 {
 #if CONFIG_BT_ATT_PREPARE_COUNT > 0
@@ -4682,6 +4940,17 @@ static void att_reset(struct bt_att *att)
 
 		node = sys_slist_get_not_empty(&att->reqs);
 		req = CONTAINER_OF(node, struct bt_att_req, node);
+
+		if (att_req_is_async(req)) {
+			bt_att_func_t func = req->func;
+
+			/* The request is gone when the operation has completed */
+			req->func = NULL;
+			bt_att_req_free(req);
+			func(att->conn, -ECONNRESET, NULL, 0, req->user_data);
+			continue;
+		}
+
 		if (req->func) {
 			req->func(att->conn, -ECONNRESET, NULL, 0,
 				  req->user_data);
@@ -4690,11 +4959,7 @@ static void att_reset(struct bt_att *att)
 		bt_att_req_free(req);
 	}
 
-	/* FIXME: `att->conn` is not reference counted. Consider using `bt_conn_ref`
-	 * and `bt_conn_unref` to follow convention.
-	 */
-	att->conn = NULL;
-	k_mem_slab_free(&att_slab, (void *)att);
+	att_free(att);
 }
 
 static void att_chan_detach(struct bt_att_chan *chan)
@@ -4718,6 +4983,8 @@ static void att_chan_detach(struct bt_att_chan *chan)
 	/* A deferred response cannot be sent on this bearer any more */
 	att_defer_drop(chan);
 #endif /* CONFIG_BT_GATT_DEFERRED_RSP */
+
+	att_async_chan_detached(chan->att);
 
 	bt_dev_lock();
 	chan->att = NULL;
@@ -4747,6 +5014,7 @@ static void att_timeout(struct k_work *work)
 	 * for developers. This reduces rare failure conditions to a common one, allowing developers
 	 * to handle unexpected disconnections without needing special cases for ATT timeouts.
 	 */
+	att_async_timeout(chan);
 	att_disconnect(chan);
 }
 
@@ -4933,6 +5201,11 @@ static void bt_att_encrypt_change(struct bt_l2cap_chan *chan,
 	}
 
 	LOG_DBG("Retrying");
+
+	if (att_req_is_async(att_chan->req)) {
+		att_async_req_retry(att_chan);
+		return;
+	}
 
 	err = att_req_retry(att_chan);
 	if (err) {
@@ -5174,6 +5447,9 @@ static struct bt_att *att_new(struct bt_conn *conn)
 
 	(void)memset(att, 0, sizeof(*att));
 	att->conn = conn;
+#if defined(CONFIG_BT_ASYNC_API)
+	conn->att = att;
+#endif /* CONFIG_BT_ASYNC_API */
 	sys_slist_init(&att->reqs);
 	sys_slist_init(&att->chans);
 
@@ -5199,7 +5475,7 @@ static int bt_att_accept(struct bt_conn *conn, struct bt_l2cap_chan **ch)
 
 	chan = att_chan_new(att, 0);
 	if (!chan) {
-		k_mem_slab_free(&att_slab, (void *)att);
+		att_free(att);
 		return -ENOMEM;
 	}
 
@@ -5235,7 +5511,7 @@ static int att_br_chan_new(struct bt_conn *conn, atomic_val_t refs, struct bt_at
 
 	*chan = att_chan_new(att, BIT(ATT_BR));
 	if (*chan == NULL) {
-		k_mem_slab_free(&att_slab, (void *)att);
+		att_free(att);
 		atomic_clear_bit(att_br_bearers, index);
 		return -ENOMEM;
 	}
@@ -5985,6 +6261,11 @@ void bt_att_req_free(struct bt_att_req *req)
 
 	net_buf_drop(&req->buf);
 
+	if (att_req_is_async(req)) {
+		/* Part of the operation */
+		return;
+	}
+
 	k_mem_slab_free(&req_slab, (void *)req);
 }
 
@@ -6082,21 +6363,9 @@ static bool bt_att_chan_req_cancel(struct bt_att_chan *chan,
 	return true;
 }
 
-void bt_att_req_cancel(struct bt_conn *conn, struct bt_att_req *req)
+static void att_req_cancel(struct bt_att *att, struct bt_att_req *req)
 {
-	struct bt_att *att;
 	struct bt_att_chan *chan, *tmp;
-
-	LOG_DBG("req %p", req);
-
-	if (!conn || !req) {
-		return;
-	}
-
-	att = att_get(conn);
-	if (!att) {
-		return;
-	}
 
 	SYS_SLIST_FOR_EACH_CONTAINER_SAFE(&att->chans, chan, tmp, node) {
 		/* Check if request is outstanding */
@@ -6110,6 +6379,70 @@ void bt_att_req_cancel(struct bt_conn *conn, struct bt_att_req *req)
 
 	bt_att_req_free(req);
 }
+
+void bt_att_req_cancel(struct bt_conn *conn, struct bt_att_req *req)
+{
+	struct bt_att *att;
+
+	LOG_DBG("req %p", req);
+
+	if (!conn || !req) {
+		return;
+	}
+
+	att = att_get(conn);
+	if (!att) {
+		return;
+	}
+
+	att_req_cancel(att, req);
+}
+
+#if defined(CONFIG_BT_ASYNC_API) && defined(CONFIG_BT_GATT_CLIENT)
+int bt_att_async_req_send(struct bt_conn *conn, struct bt_att_req *req)
+{
+	struct bt_att_chan *chan;
+	struct bt_att *att;
+	int err = -EMSGSIZE;
+
+	bt_dev_lock();
+
+	att = att_get(conn);
+	if (att == NULL) {
+		err = -ENOTCONN;
+	} else {
+		SYS_SLIST_FOR_EACH_CONTAINER(&att->chans, chan, node) {
+			if (att_req_matches_chan(req, chan)) {
+				err = 0;
+				break;
+			}
+		}
+	}
+
+	if (err == 0) {
+		req->buf = NULL;
+		sys_slist_append(&att->reqs, &req->node);
+		att_req_send_process(att);
+	}
+
+	bt_dev_unlock();
+
+	return err;
+}
+
+void bt_att_async_req_cancel(struct bt_conn *conn, struct bt_att_req *req)
+{
+	struct bt_att *att = conn->att;
+
+	bt_dev_lock();
+
+	if (att != NULL) {
+		att_req_cancel(att, req);
+	}
+
+	bt_dev_unlock();
+}
+#endif /* CONFIG_BT_ASYNC_API && CONFIG_BT_GATT_CLIENT */
 
 struct bt_att_req *bt_att_find_req_by_user_data(struct bt_conn *conn, const void *user_data)
 {
@@ -6140,6 +6473,30 @@ struct bt_att_req *bt_att_find_req_by_user_data(struct bt_conn *conn, const void
 
 	return NULL;
 }
+
+#if defined(CONFIG_BT_ASYNC_API)
+bool bt_att_conn_stays(struct bt_conn *conn)
+{
+	struct bt_att_chan *chan;
+	bool is_attached;
+
+	if (conn->state != BT_CONN_CONNECTED) {
+		return false;
+	}
+
+	if (bt_conn_is_br(conn)) {
+		return true;
+	}
+
+	bt_dev_lock();
+	chan = att_get_uatt_chan(conn);
+	is_attached = chan != NULL && chan->att != NULL &&
+		      sys_slist_find(&chan->att->chans, &chan->node, NULL);
+	bt_dev_unlock();
+
+	return is_attached;
+}
+#endif /* CONFIG_BT_ASYNC_API */
 
 bool bt_att_fixed_chan_only(struct bt_conn *conn)
 {

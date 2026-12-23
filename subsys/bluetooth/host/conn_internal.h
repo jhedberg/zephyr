@@ -330,6 +330,11 @@ struct bt_conn {
 	 */
 	struct k_work_delayable	deferred_work;
 
+#if defined(CONFIG_BT_ASYNC_API)
+	/* What att.c keeps for the connection, or NULL */
+	struct bt_att		*att;
+#endif /* CONFIG_BT_ASYNC_API */
+
 #if defined(CONFIG_BT_ASYNC_API) && defined(CONFIG_BT_CENTRAL)
 	/* The asynchronous operation that this is an attempt to connect of, or
 	 * NULL. Protected by the host lock (bt_dev_lock()), under which it also

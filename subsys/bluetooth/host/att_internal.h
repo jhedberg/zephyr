@@ -284,11 +284,22 @@ struct bt_att_req {
 	struct net_buf *buf;
 	/* Opcode of the request */
 	uint8_t att_op;
-#if defined(CONFIG_BT_ATT_RETRY_ON_SEC_ERR)
+#if defined(CONFIG_BT_ASYNC_API)
+	/* A request of an asynchronous operation is part of the operation, see
+	 * bt_att_async_req_send(). It is encoded into a buffer when a bearer is
+	 * free for it, and is not freed.
+	 */
+	uint8_t is_async:1,
+		retrying:1,
+		/* enum bt_att_chan_opt, for a request of an asynchronous operation */
+		chan_opt:2;
+	uint16_t len;
+	bt_att_encode_t encode;
+#elif defined(CONFIG_BT_ATT_RETRY_ON_SEC_ERR)
 	bool retrying;
 	bt_att_encode_t encode;
 	size_t len;
-#endif /* CONFIG_BT_ATT_RETRY_ON_SEC_ERR */
+#endif /* CONFIG_BT_ASYNC_API */
 	void *user_data;
 };
 
@@ -313,6 +324,24 @@ int bt_att_req_send(struct bt_conn *conn, struct bt_att_req *req);
 /* Cancel ATT request */
 void bt_att_req_cancel(struct bt_conn *conn, struct bt_att_req *req);
 
+/* Send the request of an asynchronous operation, on the Bluetooth workqueue.
+ * The caller has set everything but the node and the buffer. The request, and
+ * what its encoder reads, stays valid until its function is called or it is
+ * cancelled. Nothing waits for a buffer: the request stays queued until there
+ * is one. Local errors, -ECONNRESET for a bearer that is gone and -ETIMEDOUT
+ * for a peer that has not responded, are passed to the function as they are.
+ *
+ * Returns -ENOTCONN without a bearer, and -EMSGSIZE if none can take it.
+ */
+int bt_att_async_req_send(struct bt_conn *conn, struct bt_att_req *req);
+
+/* Take a request that bt_att_async_req_send() has accepted from ATT, on the
+ * Bluetooth workqueue and in every state of the connection. Its function is not
+ * called. If it was sent, the bearer is not used for another request until the
+ * peer has responded.
+ */
+void bt_att_async_req_cancel(struct bt_conn *conn, struct bt_att_req *req);
+
 /* Backs bt_gatt_deferred_rsp() and bt_gatt_deferred_error_rsp(). */
 int bt_att_rsp(uint32_t id, const void *data, uint16_t len);
 
@@ -334,6 +363,11 @@ void bt_att_br_init(void);
  *  @return The found request. NULL if not found.
  */
 struct bt_att_req *bt_att_find_req_by_user_data(struct bt_conn *conn, const void *user_data);
+
+/* A bearer has gone, and the connection does not go with it: that is what happens to an LE
+ * connection when its unenhanced bearer has to be given up. Called on the Bluetooth workqueue.
+ */
+bool bt_att_conn_stays(struct bt_conn *conn);
 
 /* Checks if only the fixed ATT channel is connected */
 bool bt_att_fixed_chan_only(struct bt_conn *conn);
