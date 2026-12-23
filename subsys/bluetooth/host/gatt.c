@@ -5685,6 +5685,12 @@ static void parse_read_by_uuid(struct bt_conn *conn,
 	const uint16_t req_start_handle = params->by_uuid.start_handle;
 	const uint16_t req_end_handle = params->by_uuid.end_handle;
 
+	if (length == sizeof(*rsp)) {
+		LOG_WRN("Bad peer: ATT read-by-uuid rsp without a value");
+		params->func(conn, BT_ATT_ERR_INVALID_PDU, params, NULL, 0);
+		return;
+	}
+
 	/* Parse values found */
 	for (length--, pdu = rsp->data; length;
 	     length -= rsp->len, pdu = (const uint8_t *)pdu + rsp->len) {
@@ -5723,9 +5729,10 @@ static void parse_read_by_uuid(struct bt_conn *conn,
 			return;
 		}
 
-		/* Check if long attribute */
 		if (rsp->len > length) {
-			break;
+			LOG_WRN("Bad peer: ATT read-by-uuid rsp: len %u of %u", length, rsp->len);
+			params->func(conn, BT_ATT_ERR_INVALID_PDU, params, NULL, 0);
+			return;
 		}
 
 		/* Stop if it's the last handle to be read */
