@@ -48,14 +48,23 @@ static const struct bt_data ad[] = {
 	BT_DATA_BYTES(BT_DATA_FLAGS, BT_LE_AD_GENERAL | BT_LE_AD_NO_BREDR),
 };
 
-#if defined(CONFIG_BT_EXT_ADV)
+static const struct bt_data ad_limited[] = {
+	BT_DATA_BYTES(BT_DATA_FLAGS, BT_LE_AD_LIMITED | BT_LE_AD_NO_BREDR),
+};
+
 static uint8_t long_val[2][200];
 static const struct bt_data ad_long[] = {
 	BT_DATA(BT_DATA_MANUFACTURER_DATA, long_val[0], sizeof(long_val[0])),
 	BT_DATA(BT_DATA_MANUFACTURER_DATA, long_val[1], sizeof(long_val[1])),
 };
-#endif /* CONFIG_BT_EXT_ADV */
 
+#define A(_cmd) COND_CODE_1(CONFIG_BT_EXT_ADV, (_cmd ":0"), (_cmd))
+
+#define DIRECTED                                                                                   \
+	BT_LE_ADV_PARAM(BT_LE_ADV_OPT_CONN | BT_LE_ADV_OPT_DIR_MODE_LOW_DUTY,                      \
+			BT_GAP_ADV_FAST_INT_MIN_2, BT_GAP_ADV_FAST_INT_MAX_2, &peer)
+#define DIRECTED_HIGH_DUTY BT_LE_ADV_PARAM(BT_LE_ADV_OPT_CONN, 0, 0, &peer)
+#define INVALID            BT_LE_ADV_PARAM(BT_LE_ADV_OPT_CONN, 1, 1, NULL)
 #define SET_CONN                                                                                   \
 	BT_LE_ADV_PARAM(BT_LE_ADV_OPT_EXT_ADV | BT_LE_ADV_OPT_CONN, BT_GAP_ADV_FAST_INT_MIN_2,     \
 			BT_GAP_ADV_FAST_INT_MAX_2, NULL)
@@ -89,25 +98,33 @@ CALL(create_invalid,
 	bt_conn_le_create(&peer, BT_CONN_LE_CREATE_CONN, BT_LE_CONN_PARAM(1, 1, 0, 1), &conn),
 	bt_conn_le_connect_async(BT_DEV_DEFAULT, &peer, BT_CONN_LE_CREATE_CONN,
 		BT_LE_CONN_PARAM(1, 1, 0, 1), &conn, op))
-
-static void adv_conn(int *ret)
-{
-	*ret = bt_le_adv_start(BT_LE_ADV_CONN_FAST_1, ad, 1U, ad, 1U);
-}
-
-static void adv_nconn(int *ret)
-{
-	*ret = bt_le_adv_start(BT_LE_ADV_NCONN, ad, 1U, NULL, 0U);
-}
-
-static void adv_identity(int *ret)
-{
-	*ret = bt_le_adv_start(BT_LE_ADV_PARAM(BT_LE_ADV_OPT_USE_IDENTITY,
-					       BT_GAP_ADV_FAST_INT_MIN_2,
-					       BT_GAP_ADV_FAST_INT_MAX_2, NULL),
-			       ad, 1U, NULL, 0U);
-}
-
+CALL(adv_conn, bt_le_adv_start(BT_LE_ADV_CONN_FAST_1, ad, 1U, ad, 1U),
+	bt_le_adv_start_async(BT_DEV_DEFAULT, BT_LE_ADV_CONN_FAST_1, ad, 1U, ad, 1U, op))
+CALL(adv_nconn, bt_le_adv_start(BT_LE_ADV_NCONN, ad, 1U, NULL, 0U),
+	bt_le_adv_start_async(BT_DEV_DEFAULT, BT_LE_ADV_NCONN, ad, 1U, NULL, 0U, op))
+CALL(adv_scan, bt_le_adv_start(BT_LE_ADV_NCONN, ad, 1U, ad, 1U),
+	bt_le_adv_start_async(BT_DEV_DEFAULT, BT_LE_ADV_NCONN, ad, 1U, ad, 1U, op))
+CALL(adv_directed, bt_le_adv_start(DIRECTED, ad, 1U, NULL, 0U),
+	bt_le_adv_start_async(BT_DEV_DEFAULT, DIRECTED, ad, 1U, NULL, 0U, op))
+CALL(adv_directed_high_duty, bt_le_adv_start(DIRECTED_HIGH_DUTY, ad, 1U, NULL, 0U),
+	bt_le_adv_start_async(BT_DEV_DEFAULT, DIRECTED_HIGH_DUTY, ad, 1U, NULL, 0U, op))
+CALL(adv_invalid, bt_le_adv_start(INVALID, ad, 1U, NULL, 0U),
+	bt_le_adv_start_async(BT_DEV_DEFAULT, INVALID, ad, 1U, NULL, 0U, op))
+CALL(adv_limited, bt_le_adv_start(BT_LE_ADV_CONN_FAST_1, ad_limited, 1U, NULL, 0U),
+	bt_le_adv_start_async(BT_DEV_DEFAULT, BT_LE_ADV_CONN_FAST_1, ad_limited, 1U, NULL, 0U, op))
+CALL(adv_too_long, bt_le_adv_start(BT_LE_ADV_NCONN, ad_long, 1U, NULL, 0U),
+	bt_le_adv_start_async(BT_DEV_DEFAULT, BT_LE_ADV_NCONN, ad_long, 1U, NULL, 0U, op))
+CALL(adv_identity, bt_le_adv_start(BT_LE_ADV_PARAM(BT_LE_ADV_OPT_USE_IDENTITY,
+		BT_GAP_ADV_FAST_INT_MIN_2,
+		BT_GAP_ADV_FAST_INT_MAX_2, NULL),
+		ad, 1U, NULL, 0U),
+	bt_le_adv_start_async(BT_DEV_DEFAULT,
+		BT_LE_ADV_PARAM(BT_LE_ADV_OPT_USE_IDENTITY, BT_GAP_ADV_FAST_INT_MIN_2,
+		BT_GAP_ADV_FAST_INT_MAX_2, NULL),
+		ad, 1U, NULL, 0U, op))
+CALL(adv_update, bt_le_adv_update_data(ad, 1U, ad, 1U),
+	bt_le_adv_update_data_async(BT_DEV_DEFAULT, ad, 1U, ad, 1U, op))
+CALL(adv_stop, bt_le_adv_stop(), bt_le_adv_stop_async(BT_DEV_DEFAULT, op))
 #if defined(CONFIG_BT_EXT_ADV)
 CALL(set_create, bt_le_ext_adv_create(SET_CONN, NULL, &set),
 	bt_le_ext_adv_create_async(BT_DEV_DEFAULT, SET_CONN, NULL, &set, op))
@@ -180,6 +197,16 @@ static void connect_and_advertise(int *ret)
 	}
 }
 
+#if !defined(CONFIG_BT_PRIVACY) || defined(CONFIG_BT_EXT_ADV)
+static void scan_and_advertise(int *ret)
+{
+	scan_active(ret);
+	if (*ret == 0) {
+		adv_nconn(ret);
+	}
+}
+#endif /* !CONFIG_BT_PRIVACY || CONFIG_BT_EXT_ADV */
+
 struct equiv_case {
 	const char *name;
 	sync_fn_t before;
@@ -250,6 +277,39 @@ static const struct equiv_case cases[] = {
 	CASE(adv_identity, create),
 #endif /* !CONFIG_BT_PRIVACY || CONFIG_BT_EXT_ADV */
 	CASES_CMD(NULL, create, "I"),
+
+	CASE(NULL, adv_conn),
+	CASE(NULL, adv_nconn),
+	CASE(NULL, adv_scan),
+	CASE(NULL, adv_directed),
+	CASE(NULL, adv_directed_high_duty),
+	CASE(NULL, adv_invalid),
+	CASE(NULL, adv_limited),
+	CASE(NULL, adv_too_long),
+	CASE(NULL, adv_identity),
+	CASE(adv_nconn, adv_conn),
+	CASE(scan_active, adv_conn),
+	CASE(scan_active, adv_nconn),
+#if !defined(CONFIG_BT_EXT_ADV) && !defined(CONFIG_BT_PRIVACY)
+	CASE_REFUSE(scan_active, adv_nconn, "R", BT_HCI_ERR_CMD_DISALLOWED),
+	CASE_REFUSE(scan_and_advertise, adv_stop, "R", BT_HCI_ERR_CMD_DISALLOWED),
+#endif /* !CONFIG_BT_EXT_ADV && !CONFIG_BT_PRIVACY */
+	CASE(connect, adv_directed),
+	CASES_CMD(NULL, adv_conn, A("AP")),
+	CASES_CMD(NULL, adv_conn, A("AD")),
+	CASES_CMD(NULL, adv_conn, A("AS")),
+	CASES_CMD(NULL, adv_conn, A("A1")),
+	CASE(NULL, adv_update),
+	CASE(adv_conn, adv_update),
+	CASE(adv_nconn, adv_update),
+	CASES_CMD(adv_conn, adv_update, A("AD")),
+	CASES_CMD(adv_conn, adv_update, A("AS")),
+	CASE(NULL, adv_stop),
+	CASE(adv_conn, adv_stop),
+#if !defined(CONFIG_BT_PRIVACY) || defined(CONFIG_BT_EXT_ADV)
+	CASE(scan_and_advertise, adv_stop),
+#endif /* !CONFIG_BT_PRIVACY || CONFIG_BT_EXT_ADV */
+	CASES_CMD(adv_conn, adv_stop, A("A0")),
 
 #if defined(CONFIG_BT_EXT_ADV)
 	CASE(NULL, set_create),
@@ -324,6 +384,7 @@ static uint32_t ctlr_hash(void)
 
 	ARRAY_FOR_EACH_PTR(ctlr.adv, adv) {
 		hash_add(&hash, &adv->ad, sizeof(adv->ad));
+		hash_add(&hash, &adv->sd, sizeof(adv->sd));
 	}
 
 	return hash;

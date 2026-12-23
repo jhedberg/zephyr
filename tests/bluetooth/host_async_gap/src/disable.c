@@ -40,6 +40,10 @@ TEST_OP_DEFINE(op, "op");
 TEST_OP_DEFINE(queued_op, "queued");
 TEST_OP_DEFINE(spare_op, "spare");
 
+static const struct bt_data ad[] = {
+	BT_DATA_BYTES(BT_DATA_FLAGS, BT_LE_AD_GENERAL | BT_LE_AD_NO_BREDR),
+};
+
 static int scan_start(void)
 {
 	return bt_le_scan_start_async(BT_DEV_DEFAULT, BT_LE_SCAN_PASSIVE, &op.op);
@@ -48,6 +52,17 @@ static int scan_start(void)
 static int scan_stop(void)
 {
 	return bt_le_scan_stop_async(BT_DEV_DEFAULT, &op.op);
+}
+
+static int adv_start(void)
+{
+	return bt_le_adv_start_async(BT_DEV_DEFAULT, BT_LE_ADV_CONN_FAST_1, ad, ARRAY_SIZE(ad),
+				     NULL, 0U, &op.op);
+}
+
+static int adv_stop(void)
+{
+	return bt_le_adv_stop_async(BT_DEV_DEFAULT, &op.op);
 }
 
 static int connect(void)
@@ -73,6 +88,13 @@ static int scan_first(void)
 	return bt_le_scan_start(BT_LE_SCAN_PASSIVE, NULL);
 }
 
+static int adv_first(void)
+{
+	return bt_le_adv_start(BT_LE_ADV_CONN_FAST_1, ad, ARRAY_SIZE(ad), NULL, 0U);
+}
+
+#define A(_cmd) COND_CODE_1(CONFIG_BT_EXT_ADV, (_cmd ":0"), (_cmd))
+
 /* Every command of every operation */
 static const struct {
 	const char *cmd;
@@ -83,6 +105,11 @@ static const struct {
 	{"SP", NULL, scan_start},
 	{"S1", NULL, scan_start},
 	{"S0", scan_first, scan_stop},
+	{A("AP"), NULL, adv_start},
+	{A("AD"), NULL, adv_start},
+	{A("AS"), NULL, adv_start},
+	{A("A1"), NULL, adv_start},
+	{A("A0"), adv_first, adv_stop},
 #if defined(CONFIG_BT_PRIVACY)
 	{"R", NULL, connect},
 #endif /* CONFIG_BT_PRIVACY */

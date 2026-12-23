@@ -51,8 +51,14 @@ static struct bst_test_list *install(struct bst_test_list *tests)
 };
 
 extern struct bst_test_list *test_rpa_expired_install(struct bst_test_list *tests);
+extern struct bst_test_list *test_async_gap_install(struct bst_test_list *tests);
 
-bst_test_install_t test_installers[] = {install, test_rpa_expired_install, NULL};
+bst_test_install_t test_installers[] = {
+	install,
+	test_rpa_expired_install,
+	test_async_gap_install,
+	NULL,
+};
 
 int main(void)
 {

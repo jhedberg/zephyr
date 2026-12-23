@@ -96,34 +96,66 @@ static ZTEST(gap_async_rpa, test_scan_start)
 	}
 }
 
+#if defined(CONFIG_BT_EXT_ADV)
+#define ADV_ADDR "R:0"
+#define ADV_ADDR_OF_CTLR (&ctlr.adv[0].addr)
+#else
+#define ADV_ADDR "R"
+#define ADV_ADDR_OF_CTLR (&ctlr.random_addr)
+#endif /* CONFIG_BT_EXT_ADV */
+
+static int scan_start(void)
+{
+	return bt_le_scan_start_async(BT_DEV_DEFAULT, BT_LE_SCAN_ACTIVE, &op.op);
+}
+
+static int adv_start(void)
+{
+	return bt_le_adv_start_async(BT_DEV_DEFAULT, BT_LE_ADV_NCONN, NULL, 0U, NULL, 0U, &op.op);
+}
+
 /* The controller refuses the new address, or does not get it: nothing starts with the one that has
  * expired
  */
 static ZTEST(gap_async_rpa, test_start_without_new_address)
 {
-	for (unsigned int fails = 0U; fails < 2U; fails++) {
-		bt_addr_t expired;
+	static const struct {
+		const char *cmd;
+		int (*start)(void);
+	} starts[] = {
+		{"R", scan_start},
+		{ADV_ADDR, adv_start},
+	};
 
-		bt_addr_copy(&expired, &ctlr.random_addr);
-		rotate();
-		if (fails == 0U) {
-			ctlr_refuse("R", BT_HCI_ERR_CMD_DISALLOWED);
-		} else {
-			ctlr_send_fail("R");
+	ARRAY_FOR_EACH_PTR(starts, s) {
+		for (unsigned int fails = 0U; fails < 2U; fails++) {
+			const bt_addr_t *const addr = (s->start == adv_start) ? ADV_ADDR_OF_CTLR
+									     : &ctlr.random_addr;
+			bt_addr_t expired;
+
+			bt_addr_copy(&expired, addr);
+			rotate();
+			if (fails == 0U) {
+				ctlr_refuse(s->cmd, BT_HCI_ERR_CMD_DISALLOWED);
+			} else {
+				ctlr_send_fail(s->cmd);
+			}
+
+			zassert_ok(s->start());
+			zexpect_equal(test_op_wait(&op), (fails == 0U) ? -EACCES : -EIO, "%s: %d",
+				      s->cmd, op.result);
+			zexpect_false(ctlr.scanning || ctlr.adv[0].enabled);
+
+			/* The next one has a new address, whoever has asked for that */
+			zassert_ok(s->start());
+			settle();
+			zexpect_true(ctlr.scanning || ctlr.adv[0].enabled);
+			zexpect_false(bt_addr_eq(&expired, addr), "The expired address is used");
+			zassert_ok(bt_le_scan_stop());
+			zassert_ok(bt_le_adv_stop());
+			settle();
+			(void)events_get();
 		}
-
-		zassert_ok(bt_le_scan_start_async(BT_DEV_DEFAULT, BT_LE_SCAN_ACTIVE, &op.op));
-		zexpect_equal(test_op_wait(&op), (fails == 0U) ? -EACCES : -EIO, "%d", op.result);
-		zexpect_false(ctlr.scanning);
-
-		/* The next one has a new address, whoever has asked for that */
-		zassert_ok(bt_le_scan_start_async(BT_DEV_DEFAULT, BT_LE_SCAN_ACTIVE, &op.op));
-		zexpect_ok(test_op_wait(&op));
-		zexpect_true(ctlr.scanning);
-		zexpect_false(bt_addr_eq(&expired, &ctlr.random_addr), "The expired one is used");
-		zassert_ok(bt_le_scan_stop());
-		settle();
-		(void)events_get();
 	}
 }
 

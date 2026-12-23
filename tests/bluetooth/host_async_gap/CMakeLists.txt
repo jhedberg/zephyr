@@ -11,6 +11,7 @@ project(host_async_gap)
 
 target_sources(app PRIVATE
   ../host_async/src/ctlr.c
+  src/adv.c
   src/common.c
   src/connect.c
   src/ctlr_le.c

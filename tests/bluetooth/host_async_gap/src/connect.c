@@ -513,6 +513,56 @@ static ZTEST(gap_async_connect, test_callbacks_during_commands)
 	EXPECT_EVENTS("connect=-ECANCELED");
 }
 
+static int disconnect_sync(void)
+{
+	return bt_conn_disconnect(conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
+}
+
+/* An attempt of the synchronous function is given up, by a thread and by its timeout, while
+ * commands are on their way for an operation
+ */
+static ZTEST(gap_async_connect, test_sync_attempt_given_up)
+{
+	const struct bt_le_adv_param *param =
+		BT_LE_ADV_PARAM(BT_LE_ADV_OPT_USE_IDENTITY, BT_GAP_ADV_FAST_INT_MIN_2,
+				BT_GAP_ADV_FAST_INT_MAX_2, NULL);
+
+	for (unsigned int by_timeout = 0U; by_timeout < 2U; by_timeout++) {
+		zassert_ok(bt_conn_le_create(&test_peer, BT_CONN_LE_CREATE_CONN,
+					     BT_LE_CONN_PARAM_DEFAULT, &conn));
+		if (by_timeout != 0U) {
+			(void)k_sleep(K_SECONDS(CONFIG_BT_CREATE_CONN_TIMEOUT - 1));
+		}
+
+		settle();
+		(void)ctlr_log();
+		ctlr_hold(IS_ENABLED(CONFIG_BT_EXT_ADV) ? "AP:0" : "AP");
+		zassert_ok(bt_le_adv_start_async(BT_DEV_DEFAULT, param, NULL, 0U, NULL, 0U,
+						 &start_op.op));
+		ctlr_held_wait();
+		if (by_timeout != 0U) {
+			(void)k_sleep(K_SECONDS(2));
+		} else {
+			call_start(0U, disconnect_sync);
+			settle();
+		}
+
+		ctlr_release();
+		settle();
+		if (by_timeout == 0U) {
+			zexpect_ok(call_wait(0U));
+		}
+
+		ctlr_initiator_end(BT_HCI_ERR_UNKNOWN_CONN_ID);
+		EXPECT_EVENTS("start=0 C=2");
+		zexpect_false(ctlr.initiating);
+		zexpect_true(ctlr.adv[0].enabled);
+		zassert_ok(bt_le_adv_stop());
+		bt_conn_unref(conn);
+		conn = NULL;
+	}
+}
+
 /* A cancel before the command of the creation, which waits behind that for the address */
 static ZTEST(gap_async_connect, test_cancel_before_command)
 {
@@ -663,6 +713,14 @@ static int scan_sync(void)
 	return bt_le_scan_start(BT_LE_SCAN_PASSIVE, NULL);
 }
 
+#if !defined(CONFIG_BT_EXT_ADV)
+static int adv_async(void)
+{
+	return bt_le_adv_start_async(BT_DEV_DEFAULT, BT_LE_ADV_NCONN, NULL, 0U, NULL, 0U,
+				     &second_op.op);
+}
+#endif /* !CONFIG_BT_EXT_ADV */
+
 #if !defined(CONFIG_BT_EXT_ADV) || defined(CONFIG_BT_PRIVACY)
 static int adv_sync(void)
 {
@@ -690,6 +748,10 @@ static ZTEST(gap_async_connect, test_sync_with_same_address)
 #if !defined(CONFIG_BT_EXT_ADV) || defined(CONFIG_BT_PRIVACY)
 		{"I", connect, adv_sync, -EBUSY},
 #endif /* !CONFIG_BT_EXT_ADV || CONFIG_BT_PRIVACY */
+#if !defined(CONFIG_BT_EXT_ADV)
+		{"A1", adv_async, scan_sync, -EBUSY},
+		{"A1", adv_async, create_sync, -EBUSY},
+#endif /* !CONFIG_BT_EXT_ADV */
 	};
 
 	ARRAY_FOR_EACH(cases, i) {

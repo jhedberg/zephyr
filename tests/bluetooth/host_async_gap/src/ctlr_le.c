@@ -273,6 +273,14 @@ static uint8_t adv_apply(uint16_t opcode, const uint8_t *param)
 		ctlr.adv[0].exists = true;
 		adv_own_type[0] = ((const struct bt_hci_cp_le_set_adv_param *)param)->own_addr_type;
 		return BT_HCI_ERR_SUCCESS;
+	case BT_HCI_OP_LE_SET_ADV_DATA:
+		data_set(ctlr.adv[0].ad.val, &ctlr.adv[0].ad.len, &param[1], param[0],
+			 BT_HCI_LE_EXT_ADV_OP_COMPLETE_DATA);
+		return BT_HCI_ERR_SUCCESS;
+	case BT_HCI_OP_LE_SET_SCAN_RSP_DATA:
+		data_set(ctlr.adv[0].sd.val, &ctlr.adv[0].sd.len, &param[1], param[0],
+			 BT_HCI_LE_EXT_ADV_OP_COMPLETE_DATA);
+		return BT_HCI_ERR_SUCCESS;
 	default:
 		/* The parameter of the enable */
 		if (!ctlr.adv[0].exists) {
@@ -304,6 +312,7 @@ static uint8_t set_apply(uint16_t opcode, const uint8_t *param)
 			((const struct bt_hci_cp_le_set_ext_adv_param *)param)->own_addr_type;
 		return BT_HCI_ERR_SUCCESS;
 	case BT_HCI_OP_LE_SET_EXT_ADV_DATA:
+	case BT_HCI_OP_LE_SET_EXT_SCAN_RSP_DATA:
 	{
 		const struct bt_hci_cp_le_set_ext_adv_data *cp = (const void *)param;
 
@@ -312,8 +321,14 @@ static uint8_t set_apply(uint16_t opcode, const uint8_t *param)
 			return BT_HCI_ERR_CMD_DISALLOWED;
 		}
 
-		data_set(ctlr.adv[cp->handle].ad.val, &ctlr.adv[cp->handle].ad.len, cp->data,
-			 cp->len, cp->op);
+		if (opcode == BT_HCI_OP_LE_SET_EXT_ADV_DATA) {
+			data_set(ctlr.adv[cp->handle].ad.val, &ctlr.adv[cp->handle].ad.len,
+				 cp->data, cp->len, cp->op);
+		} else {
+			data_set(ctlr.adv[cp->handle].sd.val, &ctlr.adv[cp->handle].sd.len,
+				 cp->data, cp->len, cp->op);
+		}
+
 		return BT_HCI_ERR_SUCCESS;
 	}
 	case BT_HCI_OP_LE_SET_ADV_SET_RANDOM_ADDR:
@@ -411,10 +426,13 @@ static uint8_t cmd_apply(uint16_t opcode, const uint8_t *param)
 	case BT_HCI_OP_LE_SET_EXT_SCAN_PARAM:
 		return scan_apply(opcode, param);
 	case BT_HCI_OP_LE_SET_ADV_PARAM:
+	case BT_HCI_OP_LE_SET_ADV_DATA:
+	case BT_HCI_OP_LE_SET_SCAN_RSP_DATA:
 	case BT_HCI_OP_LE_SET_ADV_ENABLE:
 		return adv_apply(opcode, param);
 	case BT_HCI_OP_LE_SET_EXT_ADV_PARAM:
 	case BT_HCI_OP_LE_SET_EXT_ADV_DATA:
+	case BT_HCI_OP_LE_SET_EXT_SCAN_RSP_DATA:
 	case BT_HCI_OP_LE_SET_ADV_SET_RANDOM_ADDR:
 	case BT_HCI_OP_LE_REMOVE_ADV_SET:
 	case BT_HCI_OP_LE_SET_EXT_ADV_ENABLE:
@@ -578,4 +596,11 @@ void ctlr_adv_timeout(uint8_t handle)
 	terminated->status = BT_HCI_ERR_ADV_TIMEOUT;
 	terminated->adv_handle = handle;
 	ctlr_evt_send(evt);
+}
+
+void ctlr_connect(void)
+{
+	ctlr.adv[0].enabled = false;
+	ctlr_le_conn_complete(CTLR_HANDLE(0), BT_HCI_ROLE_PERIPHERAL, BT_HCI_ERR_SUCCESS,
+			      &test_peer);
 }

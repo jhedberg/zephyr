@@ -37,7 +37,7 @@ struct ctlr_state {
 		struct {
 			uint8_t val[BT_GAP_ADV_MAX_EXT_ADV_DATA_LEN];
 			uint16_t len;
-		} ad;
+		} ad, sd;
 	} adv[CTLR_SETS];
 	/* Commands that the Host should not have sent in this state */
 	unsigned int disallowed;
@@ -103,5 +103,8 @@ void ctlr_disconnect(void);
 
 /* The time for a set has passed */
 void ctlr_adv_timeout(uint8_t handle);
+
+/* A central has connected to the legacy advertiser, which has ended with that */
+void ctlr_connect(void);
 
 #endif /* TESTS_BLUETOOTH_HOST_ASYNC_GAP_SRC_CTLR_LE_H_ */
