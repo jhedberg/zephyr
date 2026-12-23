@@ -508,3 +508,56 @@ static ZTEST(host_central, test_disconnect_fails)
 	zassert_ok(bt_conn_disconnect(conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN));
 	zassert_ok(k_sem_take(&disconnected_sem, TEST_TIMEOUT), "Not disconnected");
 }
+
+#if defined(CONFIG_BT_EXT_ADV)
+static K_SEM_DEFINE(scan_timeout_sem, 0, 1);
+
+static void scan_timeout(void)
+{
+	k_sem_give(&scan_timeout_sem);
+}
+
+static void scan_timeout_send(void)
+{
+	struct bt_hci_evt_le_meta_event *evt;
+	struct net_buf *buf;
+
+	evt = evt_create(&buf, BT_HCI_EVT_LE_META_EVENT, sizeof(*evt));
+	evt->subevent = BT_HCI_EVT_LE_SCAN_TIMEOUT;
+	bt_hci_recv(hci_dev, buf);
+}
+
+/* The timeout of a scan that was stopped comes when the next one has started, which it does not
+ * end. That has no timeout, or one that has not passed.
+ */
+static ZTEST(host_central, test_late_scan_timeout)
+{
+	static struct bt_le_scan_cb cb = {
+		.timeout = scan_timeout,
+	};
+	static const uint16_t next_timeouts[] = {0U, 100U};
+	struct bt_le_scan_param param = *BT_LE_SCAN_PASSIVE;
+
+	zassert_ok(bt_le_scan_cb_register(&cb));
+
+	ARRAY_FOR_EACH(next_timeouts, i) {
+		param.timeout = 100U;
+		zassert_ok(bt_le_scan_start(&param, NULL));
+		k_sleep(K_MSEC(10 * param.timeout));
+		zassert_ok(bt_le_scan_stop());
+		param.timeout = next_timeouts[i];
+		zassert_ok(bt_le_scan_start(&param, NULL));
+		scan_timeout_send();
+		zexpect_not_ok(k_sem_take(&scan_timeout_sem, K_MSEC(100)), "Told too early");
+		zexpect_true(is_scanning, "The second scan has ended");
+		if (param.timeout == 0U) {
+			zassert_ok(bt_le_scan_stop());
+		}
+	}
+
+	k_sleep(K_MSEC(10 * param.timeout));
+	scan_timeout_send();
+	zexpect_ok(k_sem_take(&scan_timeout_sem, TEST_TIMEOUT), "The application was not told");
+	bt_le_scan_cb_unregister(&cb);
+}
+#endif /* CONFIG_BT_EXT_ADV */
