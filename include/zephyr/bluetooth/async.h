@@ -35,39 +35,41 @@
  * - -EHOSTDOWN: Bluetooth is not enabled, is being disabled, or the Controller has stopped
  *   responding.
  * - -ENOTSUP: The type of the object does not support the operation, or the build does not: with
- *   @kconfig{CONFIG_BT_MESH}, operations that scan or connect are not available.
+ *   @kconfig{CONFIG_BT_MESH}, operations that scan, advertise or connect are not available.
  *
  * A call that returns an error changes nothing, and no completion follows. What depends on the
  * state of the Host, of an object or of the peer, such as a connection that is gone, is not judged
  * by the call but when the turn of the operation has come, and is its result.
  *
- * <b>Order.</b> Operations that scan or connect are carried out one after the other, in the order
- * in which they were accepted. One that needs what another one leaves behind can be submitted right
- * after it: it is judged by the state that it finds, also if the first one has failed. One that
- * connects does not keep the next one waiting for longer than until the Controller looks for the
- * peer.
+ * <b>Order.</b> Operations that scan, advertise or connect are carried out one after the other, in
+ * the order in which they were accepted. One that needs what another one leaves behind can be
+ * submitted right after it: it is judged by the state that it finds, also if the first one has
+ * failed. One that connects does not keep the next one waiting for longer than until the Controller
+ * looks for the peer.
  *
  * An operation that is accepted after a disconnect of the same connection waits until that has
  * completed, and is judged in the same way. Operations for different connections do not depend on
  * each other.
  *
  * <b>Synchronous functions.</b> They do not wait for operations that have not started, but do not
- * get into the middle of one that scans or connects either: bt_le_scan_start(), bt_le_scan_stop()
- * and the functions that create a connection return -EBUSY then. So do bt_le_adv_start() without
- * extended advertising or with @kconfig{CONFIG_BT_PRIVACY}, bt_le_adv_stop() without either, and
- * bt_le_oob_get_local() and bt_le_ext_adv_oob_get_local() with privacy, as the scanner and the
- * advertiser have one random address in common. That also holds in the callbacks of the Host, which
- * are invoked while the operation is carried out, but not in the completion callback of the
- * operation itself. A callback that takes long makes that time longer. A later version may wait in
- * place of returning -EBUSY, so the caller must not hold what a callback of the Host waits for.
+ * get into the middle of one that scans, advertises or connects either: bt_le_scan_start(),
+ * bt_le_scan_stop() and the functions that create a connection return -EBUSY then. So do
+ * bt_le_adv_start() without extended advertising or with @kconfig{CONFIG_BT_PRIVACY},
+ * bt_le_adv_stop() without either, and bt_le_oob_get_local() and bt_le_ext_adv_oob_get_local() with
+ * privacy, as the scanner and the advertiser have one random address in common. The functions for
+ * an advertising set only return -EBUSY in the middle of an operation for the same set. All of that
+ * also holds in the callbacks of the Host, which are invoked while the operation is carried out,
+ * but not in the completion callback of the operation itself. A callback that takes long makes that
+ * time longer. A later version may wait in place of returning -EBUSY, so the caller must not hold
+ * what a callback of the Host waits for.
  *
- * In the same way, an operation that scans or connects does not start while another thread is in
- * the middle of one of these functions, and what the Host does by itself with the scanner and the
- * initiator is put off for both: for example, private addresses are rotated afterwards, and the
- * connection to a peer that the scanner has found is created then. bt_le_set_rpa_timeout() and the
- * functions for periodic advertising and synchronization, for the identities and for the Filter
- * Accept List are not kept apart from operations: their commands can mix, as those of two
- * synchronous functions in two threads.
+ * In the same way, an operation that scans, advertises or connects does not start while another
+ * thread is in the middle of one of these functions, and what the Host does by itself with the
+ * scanner and the initiator is put off for both: for example, private addresses are rotated
+ * afterwards, and the connection to a peer that the scanner has found is created then.
+ * bt_le_set_rpa_timeout() and the functions to create an advertising set, for periodic advertising
+ * and synchronization, for the identities and for the Filter Accept List are not kept apart from
+ * operations: their commands can mix, as those of two synchronous functions in two threads.
  *
  * <b>Completion.</b> The result is 0 or a negative error number. The function tells which. These
  * have the same meaning everywhere:
@@ -84,9 +86,10 @@
  * The completion comes before the callbacks for what it leads to that the function names. Any other
  * callback can come first.
  *
- * An operation that scans or connects does not complete before the callbacks for all that the Host
- * has received before the last response of the Controller have returned. So no report of a scanner
- * that it has stopped comes later. That takes an HCI driver that passes on events and responses in
+ * An operation that scans, advertises or connects does not complete before the callbacks for all
+ * that the Host has received before the last response of the Controller have returned. So nothing
+ * of a scanner that it has stopped comes later, and nothing of an advertiser: neither a connection
+ * nor the end of an earlier run. That takes an HCI driver that passes on events and responses in
  * the order in which the Controller sent them. With one that hands over responses first, as for a
  * Controller in the same image, something of the old run can still come after the next one has
  * started.
@@ -116,10 +119,10 @@
  * are on their way, so the operation does not need buffers for what comes in meanwhile. In some
  * cases the Host waits for the response to a command all the same. If a bond has been added or
  * removed that the Controller could not be told of at that time, the next operation that starts to
- * scan or connect does that first. Without @kconfig{CONFIG_BT_HOST_CRYPTO_PRNG}, the random numbers
- * for a new private address come from the Controller. And a scanner that was stopped for an
- * operation which then failed or was cancelled is started again if the Host still needs it. A
- * synchronous function that is called in a callback of the Host waits there too. The HCI driver
+ * scan, advertise or connect does that first. Without @kconfig{CONFIG_BT_HOST_CRYPTO_PRNG}, the
+ * random numbers for a new private address come from the Controller. And a scanner that was stopped
+ * for an operation which then failed or was cancelled is started again if the Host still needs it.
+ * A synchronous function that is called in a callback of the Host waits there too. The HCI driver
  * then has to be able to pass on the response although what came before it has not been handled. If
  * it receives everything in one thread, which waits when there is no free buffer, that takes enough
  * buffers for what the peers can send in the meantime (@kconfig{CONFIG_BT_BUF_ACL_RX_COUNT_EXTRA},
@@ -190,7 +193,9 @@ typedef void (*bt_async_done_t)(struct bt_async_op *op, int result);
  */
 #define BT_PRIV_ASYNC_WORDS(_ptrs, _bytes) ((_ptrs) + DIV_ROUND_UP(_bytes, sizeof(uintptr_t)))
 
-#if defined(CONFIG_BT_CENTRAL)
+#if defined(CONFIG_BT_EXT_ADV) && defined(CONFIG_BT_BROADCASTER)
+#define BT_PRIV_ASYNC_ARG_WORDS BT_PRIV_ASYNC_WORDS(3, 26)
+#elif defined(CONFIG_BT_CENTRAL)
 #define BT_PRIV_ASYNC_ARG_WORDS BT_PRIV_ASYNC_WORDS(1, 36)
 #else
 #define BT_PRIV_ASYNC_ARG_WORDS BT_PRIV_ASYNC_WORDS(0, 12)

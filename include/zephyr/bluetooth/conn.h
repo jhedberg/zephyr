@@ -2104,9 +2104,9 @@ int bt_priv_conn_le_connect_async(const bt_addr_le_t *peer,
  *  ended, and not when the controller has started to look for the peer. The application gets
  *  the connection with that, and has no object to release if there is none.
  *
- *  The operations that scan and create connections are carried out one at a time, in the order in
- *  which they were accepted, and this one lets the next one start when the controller looks for the
- *  peer. With a controller that cannot scan and initiate at the same time, it can
+ *  The operations that scan, advertise and create connections are carried out one at a time, in the
+ *  order in which they were accepted, and this one lets the next one start when the controller
+ *  looks for the peer. With a controller that cannot scan and initiate at the same time, it can
  *  directly follow bt_le_scan_stop_async(), also in the callback for a report.
  *
  *  The result is one of these, or another one that is common to all operations:

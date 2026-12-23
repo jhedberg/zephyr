@@ -62,7 +62,7 @@ extern "C" {
  *
  * @defgroup bt_gap Generic Access Profile (GAP)
  * @since 1.0
- * @version 1.3.0
+ * @version 1.4.0
  * @ingroup bluetooth
  * @{
  */
@@ -299,6 +299,12 @@ struct bt_le_ext_adv_cb {
 	 * If RPA sharing is enabled (see @kconfig{CONFIG_BT_RPA_SHARING}) and this RPA expired
 	 * callback of any adv-sets belonging to same adv id returns false, then adv-sets will
 	 * continue with the old RPA throughout the RPA rotations.
+	 *
+	 * To advertise other data with the new address, call @ref bt_le_ext_adv_set_data in this
+	 * callback, and return false if that fails: the set would advertise the old data with
+	 * the new address otherwise, which links the two addresses. An operation that is
+	 * submitted here, for example with @ref bt_le_ext_adv_set_data_async, is carried out
+	 * after the rotation, which has the same effect.
 	 *
 	 * @param adv  The advertising set object.
 	 *
@@ -1480,6 +1486,55 @@ int bt_le_ext_adv_create(const struct bt_le_adv_param *param,
 			 const struct bt_le_ext_adv_cb *cb,
 			 struct bt_le_ext_adv **adv);
 
+/** @cond INTERNAL_HIDDEN */
+int bt_priv_le_ext_adv_create_async(const struct bt_le_adv_param *param,
+				    const struct bt_le_ext_adv_cb *cb, struct bt_le_ext_adv **adv,
+				    struct bt_async_op *op);
+/** @endcond */
+
+/**
+ * @brief Create advertising set, without waiting for the controller.
+ *
+ * An asynchronous operation, see @ref bt_async for what all of them have in common, and
+ * bt_le_scan_start_async() for the order. Needs @kconfig{CONFIG_BT_ASYNC_API}.
+ * It does what bt_le_ext_adv_create() does.
+ *
+ * The result is one of these, or another one that is common to all operations. With an error,
+ * @p adv is not written. A cancel has no effect once the operation has started.
+ *
+ * - 0: The controller has the set, and @p adv points to it.
+ * - -EINVAL: @p param is invalid.
+ * - -ENOTSUP: The controller does not support LE or one of the options in @p param, or the peer is
+ *   known not to support address resolution.
+ * - -ENOMEM: All of the @kconfig{CONFIG_BT_EXT_ADV_MAX_ADV_SET} sets are in use.
+ * - -EIO, -EACCES, -ENOBUFS or another error: The controller refused a command, or did not get it.
+ *
+ * @param[in] dev   Controller, @ref BT_DEV_DEFAULT.
+ * @param[in] param Advertising parameters. They are copied, with the address of the peer.
+ * @param[in] cb    Callback struct to notify about advertiser activity. Can be NULL. Must point to
+ *                  valid memory during the lifetime of the advertising set.
+ * @param[out] adv  Where the set is written to, borrowed until the operation has completed.
+ * @param[in] op    Operation to use.
+ *
+ * @retval 0          The operation is accepted, and completes once.
+ * @retval -EINVAL    Invalid @p dev, or no @p param or @p adv, or @p op->done is NULL.
+ * @retval -ENOTSUP   The build has @kconfig{CONFIG_BT_MESH}.
+ * @retval -EBUSY     @p op is in progress.
+ * @retval -EHOSTDOWN Bluetooth is not enabled, is being disabled, or the controller has stopped
+ *                    responding.
+ */
+static inline int bt_le_ext_adv_create_async(struct bt_dev *dev,
+					     const struct bt_le_adv_param *param,
+					     const struct bt_le_ext_adv_cb *cb,
+					     struct bt_le_ext_adv **adv, struct bt_async_op *op)
+{
+	if (dev != BT_DEV_DEFAULT) {
+		return -EINVAL;
+	}
+
+	return bt_priv_le_ext_adv_create_async(param, cb, adv, op);
+}
+
 /**
  * @brief Parameters for starting an extended advertising session.
  *
@@ -1555,6 +1610,10 @@ struct bt_le_ext_adv_start_param {
  *
  * @param adv    Advertising set object.
  * @param param  Advertise start parameters.
+ *
+ * @return Zero on success or (negative) error code otherwise.
+ * @retval -EBUSY An asynchronous operation that changes the set is being carried out, see
+ *                @ref bt_async.
  */
 int bt_le_ext_adv_start(struct bt_le_ext_adv *adv,
 			const struct bt_le_ext_adv_start_param *param);
@@ -1568,6 +1627,8 @@ int bt_le_ext_adv_start(struct bt_le_ext_adv *adv,
  * @param adv Advertising set object.
  *
  * @return Zero on success or (negative) error code otherwise.
+ * @retval -EBUSY An asynchronous operation that changes the set is being carried out, see
+ *                @ref bt_async.
  */
 int bt_le_ext_adv_stop(struct bt_le_ext_adv *adv);
 
@@ -1605,10 +1666,45 @@ int bt_le_ext_adv_stop(struct bt_le_ext_adv *adv);
  * @param sd_len  Number of elements in sd
  *
  * @return Zero on success or (negative) error code otherwise.
+ * @retval -EBUSY An asynchronous operation that changes the set is being carried out, see
+ *                @ref bt_async.
  */
 int bt_le_ext_adv_set_data(struct bt_le_ext_adv *adv,
 			   const struct bt_data *ad, size_t ad_len,
 			   const struct bt_data *sd, size_t sd_len);
+
+/**
+ * @brief Set an advertising set's advertising or scan response data, without waiting for the
+ *        controller.
+ *
+ * An asynchronous operation, see @ref bt_async for what all of them have in common, and
+ * bt_le_scan_start_async() for the order. Needs @kconfig{CONFIG_BT_ASYNC_API}.
+ *
+ * The result is what bt_le_ext_adv_set_data() returns, -EINVAL if the set has been deleted by an
+ * operation before this one, or another one that is common to all operations. A
+ * cancel has no effect once the operation has started.
+ *
+ * Not for bt_le_ext_adv_cb.rpa_expired if the data is for the new address: the operation is carried
+ * out after the set advertises with that. Call bt_le_ext_adv_set_data() there.
+ *
+ * @param adv    Advertising set object.
+ * @param ad     Data to be used in advertisement packets. The elements, and the data that they
+ *               point to, are borrowed until the operation has completed. No more than 255
+ *               elements.
+ * @param ad_len Number of elements in @p ad.
+ * @param sd     Data to be used in scan response packets, borrowed like @p ad.
+ * @param sd_len Number of elements in @p sd.
+ * @param op     Operation to use.
+ *
+ * @retval 0          The operation is accepted, and completes once.
+ * @retval -EINVAL    No @p adv, or @p op->done is NULL.
+ * @retval -ENOTSUP   The build has @kconfig{CONFIG_BT_MESH}.
+ * @retval -EBUSY     @p op is in progress.
+ * @retval -EHOSTDOWN Bluetooth is not enabled, is being disabled, or the controller has stopped
+ *                    responding.
+ */
+int bt_le_ext_adv_set_data_async(struct bt_le_ext_adv *adv, const struct bt_data *ad, size_t ad_len,
+				 const struct bt_data *sd, size_t sd_len, struct bt_async_op *op);
 
 /**
  * @brief Update advertising parameters.
@@ -1621,9 +1717,35 @@ int bt_le_ext_adv_set_data(struct bt_le_ext_adv *adv,
  * @param param Advertising parameters.
  *
  * @return Zero on success or (negative) error code otherwise.
+ * @retval -EBUSY An asynchronous operation that changes the set is being carried out, see
+ *                @ref bt_async.
  */
 int bt_le_ext_adv_update_param(struct bt_le_ext_adv *adv,
 			       const struct bt_le_adv_param *param);
+
+/**
+ * @brief Update advertising parameters, without waiting for the controller.
+ *
+ * An asynchronous operation, see @ref bt_async for what all of them have in common, and
+ * bt_le_scan_start_async() for the order. Needs @kconfig{CONFIG_BT_ASYNC_API}.
+ *
+ * The result is what bt_le_ext_adv_update_param() returns, -EINVAL also if the set has been deleted
+ * by an operation before this one, or another one that is common to all operations. A
+ * cancel has no effect once the operation has started.
+ *
+ * @param adv   Advertising set object.
+ * @param param Advertising parameters. They are copied, with the address of the peer.
+ * @param op    Operation to use.
+ *
+ * @retval 0          The operation is accepted, and completes once.
+ * @retval -EINVAL    No @p adv or @p param, or @p op->done is NULL.
+ * @retval -ENOTSUP   The build has @kconfig{CONFIG_BT_MESH}.
+ * @retval -EBUSY     @p op is in progress.
+ * @retval -EHOSTDOWN Bluetooth is not enabled, is being disabled, or the controller has stopped
+ *                    responding.
+ */
+int bt_le_ext_adv_update_param_async(struct bt_le_ext_adv *adv,
+				     const struct bt_le_adv_param *param, struct bt_async_op *op);
 
 /**
  * @brief Delete advertising set.
@@ -1635,8 +1757,34 @@ int bt_le_ext_adv_update_param(struct bt_le_ext_adv *adv,
  * @param adv Advertising set object.
  *
  * @return Zero on success or (negative) error code otherwise.
+ * @retval -EBUSY An asynchronous operation that changes the set is being carried out, see
+ *                @ref bt_async.
  */
 int bt_le_ext_adv_delete(struct bt_le_ext_adv *adv);
+
+/**
+ * @brief Delete advertising set, without waiting for the controller.
+ *
+ * An asynchronous operation, see @ref bt_async for what all of them have in common, and
+ * bt_le_scan_start_async() for the order. Needs @kconfig{CONFIG_BT_ASYNC_API}.
+ *
+ * The set must not be used in a function that is called after this one, unless the operation has
+ * completed with an error. Operations for the set that were accepted before are carried out first.
+ * The result is what bt_le_ext_adv_delete() returns, or another one that is common to all
+ * operations: -EINVAL if the set is advertising or has been deleted already. A
+ * cancel has no effect once the operation has started.
+ *
+ * @param adv Advertising set object.
+ * @param op  Operation to use.
+ *
+ * @retval 0          The operation is accepted, and completes once.
+ * @retval -EINVAL    No @p adv, or @p op->done is NULL.
+ * @retval -ENOTSUP   The build has @kconfig{CONFIG_BT_MESH}.
+ * @retval -EBUSY     @p op is in progress.
+ * @retval -EHOSTDOWN Bluetooth is not enabled, is being disabled, or the controller has stopped
+ *                    responding.
+ */
+int bt_le_ext_adv_delete_async(struct bt_le_ext_adv *adv, struct bt_async_op *op);
 
 /**
  * @brief Get array index of an advertising set.
@@ -2936,10 +3084,10 @@ int bt_priv_le_scan_start_async(const struct bt_le_scan_param *param, struct bt_
  * given before. bt_le_scan_param.timeout has no effect if the controller does not support extended
  * advertising.
  *
- * The operations that scan and create connections are carried out one at a time, in the order in
- * which they were accepted: the scanner can be stopped, started with other parameters, or stopped
- * for bt_conn_le_connect_async(), without waiting in between. If the controller does not respond to
- * a command within ten seconds, all operations complete with -EHOSTDOWN.
+ * The operations that scan, advertise and create connections are carried out one at a time, in the
+ * order in which they were accepted: the scanner can be stopped, started with other parameters, or
+ * stopped for bt_conn_le_connect_async(), without waiting in between. If the controller does not
+ * respond to a command within ten seconds, all operations complete with -EHOSTDOWN.
  *
  * The operation completes when the controller scans, before the first report and before @ref
  * bt_le_scan_cb.timeout. Reports can come before that if the scanner runs for the Host already, to
@@ -3199,8 +3347,8 @@ struct bt_le_oob {
  *
  * @return Zero on success or error code otherwise, positive in case of
  *         protocol error or negative (POSIX) in case of stack internal error.
- * @retval -EBUSY With privacy, an asynchronous operation that scans or connects is being
- *         carried out, see @ref bt_async.
+ * @retval -EBUSY With privacy, an asynchronous operation that scans, advertises or connects is
+ *         being carried out, see @ref bt_async.
  */
 int bt_le_oob_get_local(uint8_t id, struct bt_le_oob *oob);
 

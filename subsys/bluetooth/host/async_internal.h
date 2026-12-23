@@ -119,7 +119,7 @@ void bt_async_cmds_end(void);
 /* bt_disable() has torn down the Host, or the controller has stopped responding */
 bool bt_async_is_down(void);
 
-/* What bt_async_proc.object returns */
+/* What bt_async_proc.object returns, if not an advertising set */
 #define BT_ASYNC_SCANNER    UINT_TO_POINTER(1U)
 #define BT_ASYNC_INITIATOR  UINT_TO_POINTER(2U)
 #define BT_ASYNC_ADVERTISER UINT_TO_POINTER(3U)

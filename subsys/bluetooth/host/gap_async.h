@@ -6,7 +6,7 @@
 #ifndef ZEPHYR_SUBSYS_BLUETOOTH_HOST_GAP_ASYNC_H_
 #define ZEPHYR_SUBSYS_BLUETOOTH_HOST_GAP_ASYNC_H_
 
-/* The asynchronous operations that scan and connect, as sequences of HCI commands that
+/* The asynchronous operations that scan, advertise and connect, as sequences of HCI commands that
  * nothing waits for (struct bt_hci_cmd_seq).
  *
  * One of them is carried out at a time. Its start function (struct bt_async_proc) checks what it
@@ -19,9 +19,10 @@
  * controller has stopped responding. Only the encoders use the arguments of the operation: they run
  * with the host lock, which is held to detach it.
  *
- * Nothing else changes the scanner, the initiator or the random address while the sequence is on
- * its way: synchronous functions are refused, see bt_async_sync_begin(), and what the Host does by
- * itself waits for its end, see bt_async_host_begin().
+ * Nothing else changes the scanner, the initiator, the random address or the advertiser that the
+ * operation is about while the sequence is on its way: synchronous functions are refused, see
+ * bt_async_sync_begin(), and what the Host does by itself waits for its end, see
+ * bt_async_host_begin().
  */
 
 #include <stdbool.h>
@@ -29,6 +30,7 @@
 
 #include <zephyr/bluetooth/addr.h>
 #include <zephyr/bluetooth/async.h>
+#include <zephyr/bluetooth/bluetooth.h>
 #include <zephyr/bluetooth/conn.h>
 #include <zephyr/sys/util.h>
 
@@ -43,6 +45,14 @@
 #define BT_GAP_ASYNC_SCAN_START   BIT(2)
 #define BT_GAP_ASYNC_RPA_TIMEOUT  BIT(3)
 #define BT_GAP_ASYNC_CONN_CREATE  BIT(4)
+/* The address of an advertising set, and that of one that the controller does not know yet */
+#define BT_GAP_ASYNC_SET_ADDR     BIT(5)
+#define BT_GAP_ASYNC_NEW_SET_ADDR BIT(6)
+#define BT_GAP_ASYNC_ADV_PARAM    BIT(7)
+#define BT_GAP_ASYNC_ADV_PARAM_V2 BIT(8)
+#define BT_GAP_ASYNC_ADV_DATA     BIT(9)
+#define BT_GAP_ASYNC_SCAN_RSP     BIT(10)
+#define BT_GAP_ASYNC_SET_REMOVE   BIT(11)
 
 /* The address is an RPA */
 #define BT_GAP_ASYNC_ADDR_IS_RPA   BIT(29)
@@ -131,9 +141,21 @@ int bt_id_async_rpa_timeout_rsp(struct bt_hci_cmd_op *op, struct net_buf *rp);
 /* Plans the address for the scanner, as bt_id_set_scan_own_addr() */
 int bt_id_async_scan_own_addr(uint8_t *own_addr_type);
 
+/* The random address of the advertising set that the operation is about, bt_dev.gap_async.adv */
+int bt_id_async_set_addr_encode(struct net_buf *buf, struct bt_hci_cmd_op *op);
+int bt_id_async_set_addr_rsp(struct bt_hci_cmd_op *op, struct net_buf *rp);
+
 /* Plans the address for the command that creates a connection, as bt_id_set_create_conn_own_addr()
  * without a new RPA. The own address type is in bt_dev.gap_async then.
  */
 int bt_id_async_create_conn_own_addr(void);
+
+/* Plans the address for the parameters of a set, as bt_id_set_adv_own_addr(). The own address type
+ * is in bt_dev.gap_async then.
+ */
+int bt_id_async_adv_own_addr(struct bt_le_ext_adv *adv, uint32_t options, bool dir_adv);
+
+/* Plans a private address for a set, as bt_id_set_adv_private_addr() */
+int bt_id_async_set_private_addr(struct bt_le_ext_adv *adv, uint32_t options);
 
 #endif /* ZEPHYR_SUBSYS_BLUETOOTH_HOST_GAP_ASYNC_H_ */

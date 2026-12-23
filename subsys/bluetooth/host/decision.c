@@ -19,6 +19,7 @@
 #include <zephyr/sys/atomic.h>
 #include <zephyr/sys/util.h>
 
+#include "async_internal.h"
 #include "common/rpa.h"
 #include "decision_internal.h"
 #include "hci_core.h"
@@ -126,8 +127,8 @@ static int decision_state_send(struct bt_le_ext_adv *adv, const struct bt_le_dec
 	return decision_data_send(adv, type_flags, data, len);
 }
 
-int bt_le_ext_adv_set_decision_data(struct bt_le_ext_adv *adv,
-				    const struct bt_le_decision_data *param)
+BT_ASYNC_INNER_FN(bt_le_ext_adv_set_decision_data)(
+	struct bt_le_ext_adv *adv, const struct bt_le_decision_data *param)
 {
 	struct bt_le_decision_state state = {0};
 	size_t len;
@@ -174,6 +175,19 @@ int bt_le_ext_adv_set_decision_data(struct bt_le_ext_adv *adv,
 
 	return err;
 }
+
+#if defined(CONFIG_BT_ASYNC_API)
+/* The synchronous function, next to operations */
+int bt_le_ext_adv_set_decision_data(struct bt_le_ext_adv *adv,
+				    const struct bt_le_decision_data *param)
+{
+	int err = bt_async_sync_begin(adv, false);
+
+	return (err != 0) ? err : bt_async_sync_end(
+					  BT_ASYNC_INNER(bt_le_ext_adv_set_decision_data)(adv,
+											  param));
+}
+#endif /* CONFIG_BT_ASYNC_API */
 
 /* Sends the stored decision data with a new Resolvable Tag.
  *

@@ -112,8 +112,8 @@ config BT_ASYNC_API
 	  the way of an operation. If the Controller stops responding, a
 	  function can return -ETIMEDOUT instead of raising an assertion.
 
-	  With BT_MESH, the asynchronous functions that scan or connect return
-	  -ENOTSUP.
+	  With BT_MESH, the asynchronous functions that scan, advertise or
+	  connect return -ENOTSUP.
 
 config BT_CONN_TX_NOTIFY_WQ
 	bool "Use a separate workqueue for connection TX notify processing [EXPERIMENTAL]"

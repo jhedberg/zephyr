@@ -36,6 +36,8 @@
 #include "scan.h"
 #include "adv.h"
 #include "async_internal.h"
+#include "gap_async.h"
+#include "hci_cmd_op.h"
 
 #define LOG_LEVEL CONFIG_BT_HCI_CORE_LOG_LEVEL
 LOG_MODULE_REGISTER(bt_adv);
@@ -263,6 +265,10 @@ static void clear_ext_adv_instance(struct bt_le_ext_adv *adv, void *data)
 {
 	bt_le_lim_adv_cancel_timeout(adv);
 	memset(adv, 0, sizeof(*adv));
+#if defined(CONFIG_BT_ASYNC_API) && defined(CONFIG_BT_EXT_ADV)
+	/* The commands of an operation that are still on their way keep to this set */
+	adv->handle = bt_le_ext_adv_get_index(adv);
+#endif /* CONFIG_BT_ASYNC_API && CONFIG_BT_EXT_ADV */
 }
 
 void bt_adv_reset_adv_pool(void)
@@ -1793,9 +1799,9 @@ static int ext_adv_new(const struct bt_le_adv_param *param, const struct bt_le_e
 	return 0;
 }
 
-int bt_le_ext_adv_create(const struct bt_le_adv_param *param,
-			 const struct bt_le_ext_adv_cb *cb,
-			 struct bt_le_ext_adv **out_adv)
+BT_ASYNC_INNER_FN(bt_le_ext_adv_create)(
+	const struct bt_le_adv_param *param, const struct bt_le_ext_adv_cb *cb,
+	struct bt_le_ext_adv **out_adv)
 {
 	struct bt_le_ext_adv *adv;
 	int err;
@@ -1849,8 +1855,8 @@ static int ext_adv_update_param_check(const struct bt_le_ext_adv *adv,
 	return adv_is_started(adv) ? -EINVAL : 0;
 }
 
-int bt_le_ext_adv_update_param(struct bt_le_ext_adv *adv,
-			       const struct bt_le_adv_param *param)
+BT_ASYNC_INNER_FN(bt_le_ext_adv_update_param)(
+	struct bt_le_ext_adv *adv, const struct bt_le_adv_param *param)
 {
 	int err;
 
@@ -1872,8 +1878,8 @@ int bt_le_ext_adv_update_param(struct bt_le_ext_adv *adv,
 	return le_ext_adv_param_set(adv, param, false);
 }
 
-int bt_le_ext_adv_start(struct bt_le_ext_adv *adv,
-			const struct bt_le_ext_adv_start_param *param)
+BT_ASYNC_INNER_FN(bt_le_ext_adv_start)(
+	struct bt_le_ext_adv *adv, const struct bt_le_ext_adv_start_param *param)
 {
 	struct bt_conn *conn = NULL;
 	int err = 0;
@@ -1957,7 +1963,7 @@ int bt_le_ext_adv_start(struct bt_le_ext_adv *adv,
 	return 0;
 }
 
-int bt_le_ext_adv_stop(struct bt_le_ext_adv *adv)
+BT_ASYNC_INNER_FN(bt_le_ext_adv_stop)(struct bt_le_ext_adv *adv)
 {
 	if (adv == NULL) {
 		LOG_DBG("adv is NULL");
@@ -1990,9 +1996,9 @@ int bt_le_ext_adv_stop(struct bt_le_ext_adv *adv)
 	return bt_le_adv_set_enable_ext(adv, false, NULL);
 }
 
-int bt_le_ext_adv_set_data(struct bt_le_ext_adv *adv,
-			   const struct bt_data *ad, size_t ad_len,
-			   const struct bt_data *sd, size_t sd_len)
+BT_ASYNC_INNER_FN(bt_le_ext_adv_set_data)(
+	struct bt_le_ext_adv *adv, const struct bt_data *ad, size_t ad_len,
+	const struct bt_data *sd, size_t sd_len)
 {
 	bool ext_adv, scannable;
 
@@ -2015,7 +2021,7 @@ int bt_le_ext_adv_set_data(struct bt_le_ext_adv *adv,
 	return le_adv_update(adv, ad, ad_len, sd, sd_len, ext_adv, scannable);
 }
 
-int bt_le_ext_adv_delete(struct bt_le_ext_adv *adv)
+BT_ASYNC_INNER_FN(bt_le_ext_adv_delete)(struct bt_le_ext_adv *adv)
 {
 	struct bt_hci_cp_le_remove_adv_set *cp;
 	struct net_buf *buf;
@@ -2812,4 +2818,608 @@ int bt_le_adv_stop(void)
 
 	return (err != 0) ? err : bt_async_sync_end(BT_ASYNC_INNER(bt_le_adv_stop)());
 }
+
+#if defined(CONFIG_BT_EXT_ADV)
+int bt_le_ext_adv_create(const struct bt_le_adv_param *param, const struct bt_le_ext_adv_cb *cb,
+			 struct bt_le_ext_adv **out_adv)
+{
+	/* Never refused, but no operation gets the same set meanwhile */
+	(void)bt_async_sync_begin(NULL, false);
+
+	return bt_async_sync_end(BT_ASYNC_INNER(bt_le_ext_adv_create)(param, cb, out_adv));
+}
+
+int bt_le_ext_adv_update_param(struct bt_le_ext_adv *adv,
+			       const struct bt_le_adv_param *param)
+{
+	int err = bt_async_sync_begin(adv, false);
+
+	return (err != 0) ? err : bt_async_sync_end(BT_ASYNC_INNER(bt_le_ext_adv_update_param)(
+					  adv, param));
+}
+
+int bt_le_ext_adv_start(struct bt_le_ext_adv *adv,
+			const struct bt_le_ext_adv_start_param *param)
+{
+	int err = bt_async_sync_begin(adv, false);
+
+	return (err != 0) ? err : bt_async_sync_end(BT_ASYNC_INNER(bt_le_ext_adv_start)(
+					  adv, param));
+}
+
+int bt_le_ext_adv_stop(struct bt_le_ext_adv *adv)
+{
+	int err = bt_async_sync_begin(adv, false);
+
+	return (err != 0) ? err : bt_async_sync_end(BT_ASYNC_INNER(bt_le_ext_adv_stop)(adv));
+}
+
+int bt_le_ext_adv_set_data(struct bt_le_ext_adv *adv,
+			   const struct bt_data *ad, size_t ad_len,
+			   const struct bt_data *sd, size_t sd_len)
+{
+	int err = bt_async_sync_begin(adv, false);
+
+	return (err != 0) ? err : bt_async_sync_end(BT_ASYNC_INNER(bt_le_ext_adv_set_data)(
+					  adv, ad, ad_len, sd, sd_len));
+}
+
+int bt_le_ext_adv_delete(struct bt_le_ext_adv *adv)
+{
+	int err = bt_async_sync_begin(adv, false);
+
+	return (err != 0) ? err : bt_async_sync_end(BT_ASYNC_INNER(bt_le_ext_adv_delete)(adv));
+}
+/* The arguments of the operations. Each has a struct of its own, made of what it needs. */
+
+struct adv_async_param {
+	struct bt_le_adv_param param;
+	/* What param.peer points to */
+	bt_addr_le_t peer;
+};
+
+/* Advertising data and scan response data */
+struct adv_async_data {
+	const struct bt_data *ad;
+	const struct bt_data *sd;
+	uint8_t ad_len;
+	uint8_t sd_len;
+};
+
+static void adv_async_param_set(struct adv_async_param *args, const struct bt_le_adv_param *param)
+{
+	args->param = *param;
+	if (param->peer != NULL) {
+		bt_addr_le_copy(&args->peer, param->peer);
+	}
+}
+
+/* The parameters in the arguments of an operation, which stay where they are from its start */
+static const struct bt_le_adv_param *adv_async_param_get(struct adv_async_param *args)
+{
+	if (args->param.peer != NULL) {
+		args->param.peer = &args->peer;
+	}
+
+	return &args->param;
+}
+
+static bool adv_async_data_set(struct adv_async_data *args, const struct bt_data *ad, size_t ad_len,
+			       const struct bt_data *sd, size_t sd_len)
+{
+	if (ad_len > UINT8_MAX || sd_len > UINT8_MAX) {
+		return false;
+	}
+
+	args->ad = ad;
+	args->ad_len = (uint8_t)ad_len;
+	args->sd = sd;
+	args->sd_len = (uint8_t)sd_len;
+
+	return true;
+}
+
+/* The operation is about this advertiser. What else it is to send is planned after this. */
+static void adv_plan(struct bt_le_ext_adv *adv, uint32_t steps)
+{
+	bt_dev.gap_async.adv = adv;
+	bt_dev.gap_async.fragment = 0U;
+	bt_dev.gap_async.steps = steps;
+}
+
+/* The step for the parameters. The controller gets one of the two commands for a set. */
+static uint32_t adv_param_step(void)
+{
+	return (ext_adv_param_opcode() == BT_HCI_OP_LE_SET_EXT_ADV_PARAM_V2)
+		       ? BT_GAP_ASYNC_ADV_PARAM_V2
+		       : BT_GAP_ASYNC_ADV_PARAM;
+}
+
+/* Whether legacy advertising can have the data: all of it, or with the name shortened */
+static int adv_data_check(const struct bt_ad *ad)
+{
+	uint8_t data[BT_GAP_ADV_MAX_ADV_DATA_LEN];
+	uint8_t len;
+
+	return set_data_add_complete(data, sizeof(data), ad, 1U, &len);
+}
+
+/* The data that the step which is encoded has */
+static struct bt_ad adv_step_data(void)
+{
+	const struct adv_async_data *args = bt_dev.gap_async.adv_data;
+	const bool is_scan_rsp = bt_dev.gap_async.step == BT_GAP_ASYNC_SCAN_RSP;
+
+	return (struct bt_ad){
+		.data = is_scan_rsp ? args->sd : args->ad,
+		.len = is_scan_rsp ? args->sd_len : args->ad_len,
+	};
+}
+
+/* The encoders of ext_adv_steps */
+static int ext_adv_param_encode(struct net_buf *buf, struct bt_hci_cmd_op *cmd)
+{
+	ARG_UNUSED(cmd);
+	ext_adv_param_add(buf, bt_dev.gap_async.adv, bt_dev.gap_async.adv_param,
+			  (bt_dev.gap_async.steps & BT_GAP_ASYNC_SCAN_RSP) != 0U,
+			  bt_dev.gap_async.own_addr_type);
+
+	return 0;
+}
+
+static int ext_adv_param_rsp(struct bt_hci_cmd_op *cmd, struct net_buf *buf)
+{
+	const struct bt_hci_rp_le_set_ext_adv_param *rp = (const void *)buf->data;
+	struct bt_le_ext_adv *adv = bt_dev.gap_async.adv;
+
+	ARG_UNUSED(cmd);
+
+	adv->tx_power = rp->tx_power;
+	atomic_set_bit(adv->flags, BT_ADV_PARAMS_SET);
+
+	return 0;
+}
+
+/* Called again until all of the data has been sent */
+static int ext_adv_data_encode(struct net_buf *buf, struct bt_hci_cmd_op *cmd)
+{
+	const struct bt_le_ext_adv *adv = bt_dev.gap_async.adv;
+	const struct bt_ad ad = adv_step_data();
+	struct ad_stream stream;
+	size_t len;
+	int err;
+
+	ARG_UNUSED(cmd);
+
+	err = ext_adv_data_check(adv, &ad, 1U, &len);
+	if (err != 0) {
+		return err;
+	}
+
+	if (len <= BT_HCI_LE_EXT_ADV_FRAG_MAX_LEN) {
+		bt_dev.gap_async.steps &= ~bt_dev.gap_async.step;
+		return ext_adv_data_add(buf, adv, len, &ad, 1U);
+	}
+
+	err = ad_stream_new(&stream, &ad, 1U);
+	if (err != 0) {
+		return err;
+	}
+
+	/* The commands before this one have had what comes first */
+	for (uint8_t i = 0U; i < bt_dev.gap_async.fragment; i++) {
+		ext_adv_fragment_add(buf, adv, &stream, false);
+		(void)net_buf_remove_mem(buf, buf->len);
+	}
+
+	ext_adv_fragment_add(buf, adv, &stream, bt_dev.gap_async.fragment == 0U);
+	bt_dev.gap_async.fragment++;
+	if (ad_stream_is_empty(&stream)) {
+		bt_dev.gap_async.steps &= ~bt_dev.gap_async.step;
+		bt_dev.gap_async.fragment = 0U;
+	}
+
+	return 0;
+}
+
+static int ext_adv_remove_encode(struct net_buf *buf, struct bt_hci_cmd_op *cmd)
+{
+	ARG_UNUSED(cmd);
+	(void)net_buf_add_u8(buf, bt_dev.gap_async.adv->handle);
+
+	return 0;
+}
+
+/* In the order of the synchronous functions */
+static const struct bt_hci_cmd_step ext_adv_steps[] = {
+	BT_ID_ASYNC_ADDR_STEPS
+	{
+		.opcode = BT_HCI_OP_LE_SET_ADV_SET_RANDOM_ADDR,
+		.plan = BT_GAP_ASYNC_SET_ADDR,
+		.encode = bt_id_async_set_addr_encode,
+		.rsp = bt_id_async_set_addr_rsp,
+	},
+	/* The controller gets one of the two commands for the parameters */
+	{
+		.opcode = BT_HCI_OP_LE_SET_EXT_ADV_PARAM,
+		.plan = BT_GAP_ASYNC_ADV_PARAM,
+		.encode = ext_adv_param_encode,
+		.rsp = ext_adv_param_rsp,
+		.rp_len = sizeof(struct bt_hci_rp_le_set_ext_adv_param),
+	},
+	{
+		.opcode = BT_HCI_OP_LE_SET_EXT_ADV_PARAM_V2,
+		.plan = BT_GAP_ASYNC_ADV_PARAM_V2,
+		.encode = ext_adv_param_encode,
+		.rsp = ext_adv_param_rsp,
+		.rp_len = sizeof(struct bt_hci_rp_le_set_ext_adv_param),
+	},
+	{
+		.opcode = BT_HCI_OP_LE_SET_ADV_SET_RANDOM_ADDR,
+		.plan = BT_GAP_ASYNC_NEW_SET_ADDR,
+		.encode = bt_id_async_set_addr_encode,
+		.rsp = bt_id_async_set_addr_rsp,
+	},
+	{
+		.opcode = BT_HCI_OP_LE_SET_EXT_ADV_DATA,
+		.plan = BT_GAP_ASYNC_ADV_DATA,
+		.encode = ext_adv_data_encode,
+		.flags = BT_HCI_CMD_STEP_REPEAT,
+	},
+	{
+		.opcode = BT_HCI_OP_LE_SET_EXT_SCAN_RSP_DATA,
+		.plan = BT_GAP_ASYNC_SCAN_RSP,
+		.encode = ext_adv_data_encode,
+		.flags = BT_HCI_CMD_STEP_REPEAT,
+	},
+	{
+		.opcode = BT_HCI_OP_LE_REMOVE_ADV_SET,
+		.plan = BT_GAP_ASYNC_SET_REMOVE,
+		.encode = ext_adv_remove_encode,
+	},
+};
+
+static const struct bt_hci_cmd_seq ext_adv_seq = BT_GAP_ASYNC_SEQ_INIT(ext_adv_steps);
+
+/* As le_ext_adv_param_set() */
+static int ext_adv_param_plan(struct bt_le_ext_adv *adv, const struct bt_le_adv_param *param)
+{
+	int err;
+
+	if (!valid_adv_tx_power(param)) {
+		return -EINVAL;
+	}
+
+	adv_plan(adv, adv_param_step());
+	bt_dev.gap_async.adv_param = param;
+	err = bt_id_async_adv_own_addr(adv, param->options, param->peer != NULL);
+	if (err != 0) {
+		return err;
+	}
+
+	adv_target_addr_set(adv, param);
+
+	return 0;
+}
+
+/* The result of the commands for a set: only bt_disable() can have cleared the set meanwhile */
+static int ext_adv_result(int err)
+{
+	return atomic_test_bit(bt_dev.gap_async.adv->flags, BT_ADV_CREATED) ? err : -EHOSTDOWN;
+}
+
+static int ext_adv_param_next(struct bt_async_op *op, int err)
+{
+	ARG_UNUSED(op);
+
+	err = ext_adv_result(err);
+	if (err == 0) {
+		ext_adv_param_applied(bt_dev.gap_async.adv, bt_dev.gap_async.adv_param, false,
+				      bt_dev.gap_async.own_addr_type);
+	}
+
+	return err;
+}
+
+struct ext_adv_create_args {
+	struct adv_async_param param;
+	const struct bt_le_ext_adv_cb *cb;
+	/* Where the application wants the set */
+	struct bt_le_ext_adv **adv;
+};
+
+BT_ASYNC_ARGS_CHECK(struct ext_adv_create_args);
+
+static int ext_adv_create_next(struct bt_async_op *op, int err)
+{
+	struct bt_le_ext_adv *adv = bt_dev.gap_async.adv;
+
+	err = ext_adv_param_next(op, err);
+	if (err != 0) {
+		adv_delete(adv);
+		return err;
+	}
+
+	*BT_ASYNC_ARGS(op, const struct ext_adv_create_args)->adv = adv;
+
+	return 0;
+}
+
+/* The set is that of the operation alone until it has completed */
+static const void *ext_adv_create_object(const struct bt_async_op *op)
+{
+	ARG_UNUSED(op);
+
+	return NULL;
+}
+
+static int ext_adv_create_async(struct bt_async_op *op)
+{
+	struct ext_adv_create_args *args = BT_ASYNC_ARGS(op, struct ext_adv_create_args);
+	const struct bt_le_adv_param *param = adv_async_param_get(&args->param);
+	struct bt_le_ext_adv *adv;
+	int err;
+
+	err = ext_adv_new(param, args->cb, &adv);
+	if (err != 0) {
+		return err;
+	}
+
+	err = ext_adv_param_plan(adv, param);
+	if (err != 0) {
+		adv_delete(adv);
+		return err;
+	}
+
+	return bt_gap_async_send(op, &ext_adv_seq, ext_adv_create_next);
+}
+
+int bt_priv_le_ext_adv_create_async(const struct bt_le_adv_param *param,
+				    const struct bt_le_ext_adv_cb *cb, struct bt_le_ext_adv **adv,
+				    struct bt_async_op *op)
+{
+	static const struct bt_async_proc proc = {
+		.start = ext_adv_create_async,
+		.abort = bt_gap_async_abort,
+		.object = ext_adv_create_object,
+	};
+	struct ext_adv_create_args args = {
+		.cb = cb,
+		.adv = adv,
+	};
+
+	if (param == NULL || adv == NULL) {
+		return -EINVAL;
+	}
+
+	adv_async_param_set(&args.param, param);
+
+	return bt_async_submit(op, &proc, &args, sizeof(args));
+}
+
+/* The set comes first in the arguments of every operation that is about one */
+static struct bt_le_ext_adv *ext_adv_async_get(const struct bt_async_op *op)
+{
+	return *BT_ASYNC_ARGS(op, struct bt_le_ext_adv *const);
+}
+
+static const void *ext_adv_async_object(const struct bt_async_op *op)
+{
+	return ext_adv_async_get(op);
+}
+
+static int ext_adv_submit(const struct bt_le_ext_adv *adv, struct bt_async_op *op,
+			  const struct bt_async_proc *proc, const void *args, size_t args_len)
+{
+	if (adv == NULL) {
+		LOG_DBG("adv is NULL");
+		return -EINVAL;
+	}
+
+	return bt_async_submit(op, proc, args, args_len);
+}
+
+/* An operation before this one may have deleted the set */
+static bool ext_adv_is_gone(const struct bt_le_ext_adv *adv)
+{
+	return !atomic_test_bit(adv->flags, BT_ADV_CREATED);
+}
+
+struct ext_adv_param_args {
+	struct bt_le_ext_adv *adv;
+	struct adv_async_param param;
+};
+
+BT_ASYNC_ARGS_CHECK(struct ext_adv_param_args);
+BUILD_ASSERT(offsetof(struct ext_adv_param_args, adv) == 0U);
+
+static int ext_adv_update_param_async(struct bt_async_op *op)
+{
+	struct ext_adv_param_args *args = BT_ASYNC_ARGS(op, struct ext_adv_param_args);
+	const struct bt_le_adv_param *param = adv_async_param_get(&args->param);
+	struct bt_le_ext_adv *adv = args->adv;
+	int err;
+
+	if (ext_adv_is_gone(adv)) {
+		return -EINVAL;
+	}
+
+	err = ext_adv_update_param_check(adv, param);
+	if (err != 0) {
+		return err;
+	}
+
+	if (param->id != adv->id) {
+		atomic_clear_bit(adv->flags, BT_ADV_RPA_VALID);
+	}
+
+	err = ext_adv_param_plan(adv, param);
+	if (err != 0) {
+		return err;
+	}
+
+	return bt_gap_async_send(op, &ext_adv_seq, ext_adv_param_next);
+}
+
+int bt_le_ext_adv_update_param_async(struct bt_le_ext_adv *adv,
+				     const struct bt_le_adv_param *param, struct bt_async_op *op)
+{
+	static const struct bt_async_proc proc = {
+		.start = ext_adv_update_param_async,
+		.abort = bt_gap_async_abort,
+		.object = ext_adv_async_object,
+	};
+	struct ext_adv_param_args args = {
+		.adv = adv,
+	};
+
+	if (param == NULL) {
+		return -EINVAL;
+	}
+
+	adv_async_param_set(&args.param, param);
+
+	return ext_adv_submit(adv, op, &proc, &args, sizeof(args));
+}
+
+struct ext_adv_data_args {
+	struct bt_le_ext_adv *adv;
+	struct adv_async_data data;
+};
+
+BT_ASYNC_ARGS_CHECK(struct ext_adv_data_args);
+BUILD_ASSERT(offsetof(struct ext_adv_data_args, adv) == 0U);
+
+/* What keeps the set from having the data, or a step for it */
+static int ext_adv_data_plan(const struct bt_le_ext_adv *adv, const struct bt_data *data,
+			     size_t data_len, uint32_t step)
+{
+	const struct bt_ad ad = {
+		.data = data,
+		.len = data_len,
+	};
+	size_t len;
+	int err;
+
+	err = ext_adv_data_check(adv, &ad, 1U, &len);
+
+	if (err == 0 && !atomic_test_bit(adv->flags, BT_ADV_EXT_ADV)) {
+		err = adv_data_check(&ad);
+	}
+
+	bt_dev.gap_async.steps |= step;
+
+	return err;
+}
+
+static int ext_adv_set_data_next(struct bt_async_op *op, int err)
+{
+	ARG_UNUSED(op);
+
+	err = ext_adv_result(err);
+	if (err == 0) {
+		atomic_set_bit(bt_dev.gap_async.adv->flags, BT_ADV_DATA_SET);
+	}
+
+	return err;
+}
+
+static int ext_adv_set_data_async(struct bt_async_op *op)
+{
+	const struct ext_adv_data_args *args = BT_ASYNC_ARGS(op, const struct ext_adv_data_args);
+	const struct adv_async_data *data = &args->data;
+	struct bt_le_ext_adv *adv = args->adv;
+	bool ext_adv, scannable;
+	int err = 0;
+
+	if (ext_adv_is_gone(adv)) {
+		return -EINVAL;
+	}
+
+	ext_adv = atomic_test_bit(adv->flags, BT_ADV_EXT_ADV);
+	scannable = atomic_test_bit(adv->flags, BT_ADV_SCANNABLE);
+
+	if (ext_adv && ((scannable && data->ad_len > 0U) || (!scannable && data->sd_len > 0U))) {
+		return -ENOTSUP;
+	}
+
+	adv_plan(adv, 0U);
+	bt_dev.gap_async.adv_data = data;
+
+	if (!(ext_adv && scannable)) {
+		err = ext_adv_data_plan(adv, data->ad, data->ad_len, BT_GAP_ASYNC_ADV_DATA);
+	}
+
+	if (err == 0 && scannable) {
+		err = ext_adv_data_plan(adv, data->sd, data->sd_len, BT_GAP_ASYNC_SCAN_RSP);
+	}
+
+	return (err != 0) ? err : bt_gap_async_send(op, &ext_adv_seq, ext_adv_set_data_next);
+}
+
+int bt_le_ext_adv_set_data_async(struct bt_le_ext_adv *adv, const struct bt_data *ad, size_t ad_len,
+				 const struct bt_data *sd, size_t sd_len, struct bt_async_op *op)
+{
+	static const struct bt_async_proc proc = {
+		.start = ext_adv_set_data_async,
+		.abort = bt_gap_async_abort,
+		.object = ext_adv_async_object,
+	};
+	struct ext_adv_data_args args = {
+		.adv = adv,
+	};
+
+	if (!adv_async_data_set(&args.data, ad, ad_len, sd, sd_len)) {
+		return -EINVAL;
+	}
+
+	return ext_adv_submit(adv, op, &proc, &args, sizeof(args));
+}
+
+static int ext_adv_delete_next(struct bt_async_op *op, int err)
+{
+	struct bt_le_ext_adv *adv = bt_dev.gap_async.adv;
+
+	ARG_UNUSED(op);
+
+	if (err == 0) {
+		if (IS_ENABLED(CONFIG_BT_DECISION_BASED_ADV_FILTERING)) {
+			bt_le_decision_data_clear(adv);
+		}
+
+		adv_delete(adv);
+	}
+
+	return err;
+}
+
+static int ext_adv_delete_async(struct bt_async_op *op)
+{
+	struct bt_le_ext_adv *adv = ext_adv_async_get(op);
+
+	if (!BT_DEV_FEAT_LE_EXT_ADV(bt_dev.le.features)) {
+		return -ENOTSUP;
+	}
+
+	/* It is to be stopped first */
+	if (ext_adv_is_gone(adv) || adv_is_started(adv)) {
+		return -EINVAL;
+	}
+
+	adv_plan(adv, BT_GAP_ASYNC_SET_REMOVE);
+
+	return bt_gap_async_send(op, &ext_adv_seq, ext_adv_delete_next);
+}
+
+int bt_le_ext_adv_delete_async(struct bt_le_ext_adv *adv, struct bt_async_op *op)
+{
+	static const struct bt_async_proc proc = {
+		.start = ext_adv_delete_async,
+		.abort = bt_gap_async_abort,
+		.object = ext_adv_async_object,
+	};
+
+	return ext_adv_submit(adv, op, &proc, &adv, sizeof(adv));
+}
+#endif /* CONFIG_BT_EXT_ADV */
 #endif /* CONFIG_BT_ASYNC_API */

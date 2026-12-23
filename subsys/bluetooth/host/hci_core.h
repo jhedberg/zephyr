@@ -656,9 +656,9 @@ struct bt_dev {
 		struct k_work		work;
 	} async;
 
-	/* The commands of the operation that scans or connects, see gap_async.h. The start function
-	 * of the operation writes this before it sends them, on the Bluetooth workqueue, and the
-	 * encoders and the handlers of the responses go by it.
+	/* The commands of the operation that scans, advertises or connects, see gap_async.h. The
+	 * start function of the operation writes this before it sends them, on the Bluetooth
+	 * workqueue, and the encoders and the handlers of the responses go by it.
 	 */
 	struct {
 		struct bt_hci_cmd_op	cmd;
@@ -695,6 +695,15 @@ struct bt_dev {
 		struct bt_async_op	host_op;
 		struct bt_conn		*conn;
 #endif /* CONFIG_BT_CENTRAL */
+#if defined(CONFIG_BT_EXT_ADV)
+		/* The advertising set */
+		struct bt_le_ext_adv	*adv;
+		/* What the encoders put into the commands, in the arguments of the operation */
+		const struct bt_le_adv_param *adv_param;
+		const struct adv_async_data *adv_data;
+		/* The next part of data that takes several commands */
+		uint8_t			fragment;
+#endif /* CONFIG_BT_EXT_ADV */
 	} gap_async;
 #endif /* CONFIG_BT_ASYNC_API */
 
