@@ -56,12 +56,12 @@
  * bt_le_scan_stop() and the functions that create a connection return -EBUSY then. So do
  * bt_le_adv_start() without extended advertising or with @kconfig{CONFIG_BT_PRIVACY},
  * bt_le_adv_stop() without either, and bt_le_oob_get_local() and bt_le_ext_adv_oob_get_local() with
- * privacy, as the scanner and the advertiser have one random address in common. The functions for
- * an advertising set only return -EBUSY in the middle of an operation for the same set. All of that
- * also holds in the callbacks of the Host, which are invoked while the operation is carried out,
- * but not in the completion callback of the operation itself. A callback that takes long makes that
- * time longer. A later version may wait in place of returning -EBUSY, so the caller must not hold
- * what a callback of the Host waits for.
+ * privacy, as the scanner and the advertiser have one random address in common. All functions for
+ * an advertiser return -EBUSY in the middle of an operation for the same one. All of that also
+ * holds in the callbacks of the Host, which are invoked while the operation is carried out, but not
+ * in the completion callback of the operation itself. A callback that takes long makes that time
+ * longer. A later version may wait in place of returning -EBUSY, so the caller must not hold what a
+ * callback of the Host waits for.
  *
  * In the same way, an operation that scans, advertises or connects does not start while another
  * thread is in the middle of one of these functions, and what the Host does by itself with the
@@ -193,7 +193,7 @@ typedef void (*bt_async_done_t)(struct bt_async_op *op, int result);
  */
 #define BT_PRIV_ASYNC_WORDS(_ptrs, _bytes) ((_ptrs) + DIV_ROUND_UP(_bytes, sizeof(uintptr_t)))
 
-#if defined(CONFIG_BT_EXT_ADV) && defined(CONFIG_BT_BROADCASTER)
+#if defined(CONFIG_BT_BROADCASTER)
 #define BT_PRIV_ASYNC_ARG_WORDS BT_PRIV_ASYNC_WORDS(3, 26)
 #elif defined(CONFIG_BT_CENTRAL)
 #define BT_PRIV_ASYNC_ARG_WORDS BT_PRIV_ASYNC_WORDS(1, 36)

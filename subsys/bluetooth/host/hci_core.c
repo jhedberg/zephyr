@@ -7829,6 +7829,13 @@ int bt_disable(void)
 
 	hci_cmd_sent_purge();
 
+#if defined(CONFIG_BT_ASYNC_API) && defined(CONFIG_BT_BROADCASTER) && !defined(CONFIG_BT_EXT_ADV)
+	/* The Controller may have responded to commands of an operation since the first time. An
+	 * advertising set is cleared again before it is used, but not this advertiser.
+	 */
+	bt_adv_reset_adv_pool();
+#endif /* CONFIG_BT_ASYNC_API && CONFIG_BT_BROADCASTER && !CONFIG_BT_EXT_ADV */
+
 	/* Some functions rely on checking this bitfield */
 	ARRAY_FOR_EACH(bt_dev.supported_commands, i) {
 		atomic_clear(&bt_dev.supported_commands[i]);

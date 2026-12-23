@@ -56,6 +56,8 @@
 #define BT_GAP_ASYNC_ADV_START    BIT(12)
 #define BT_GAP_ASYNC_ADV_STOP     BIT(13)
 
+/* The controller has the advertising data */
+#define BT_GAP_ASYNC_ADV_DATA_SET  BIT(28)
 /* The address is an RPA */
 #define BT_GAP_ASYNC_ADDR_IS_RPA   BIT(29)
 /* The scanner can do with the address that there is if the controller refuses a new one, because
@@ -143,6 +145,15 @@ int bt_id_async_rpa_timeout_rsp(struct bt_hci_cmd_op *op, struct net_buf *rp);
 /* Plans the address for the scanner, as bt_id_set_scan_own_addr() */
 int bt_id_async_scan_own_addr(uint8_t *own_addr_type);
 
+/* For the two steps, with the legacy commands, around the one that gives another role a new address
+ * which the scanner has as well. They are planned if that runs.
+ */
+extern const struct bt_hci_cmd_state_set bt_le_scan_async_stopped;
+extern const struct bt_hci_cmd_state_set bt_le_scan_async_started;
+int bt_le_scan_async_enable_encode(struct net_buf *buf, struct bt_hci_cmd_op *op);
+int bt_le_scan_async_start_rsp(struct bt_hci_cmd_op *op, struct net_buf *rp);
+void bt_le_scan_async_pause(void);
+
 /* The random address of the advertising set that the operation is about, bt_dev.gap_async.adv */
 int bt_id_async_set_addr_encode(struct net_buf *buf, struct bt_hci_cmd_op *op);
 int bt_id_async_set_addr_rsp(struct bt_hci_cmd_op *op, struct net_buf *rp);
@@ -152,12 +163,17 @@ int bt_id_async_set_addr_rsp(struct bt_hci_cmd_op *op, struct net_buf *rp);
  */
 int bt_id_async_create_conn_own_addr(void);
 
-/* Plans the address for the parameters of a set, as bt_id_set_adv_own_addr(). The own address type
- * is in bt_dev.gap_async then.
+/* Plans the address for the parameters of an advertiser, as bt_id_set_adv_own_addr(). The own
+ * address type is in bt_dev.gap_async then.
  */
 int bt_id_async_adv_own_addr(struct bt_le_ext_adv *adv, uint32_t options, bool dir_adv);
 
 /* Plans a private address for a set, as bt_id_set_adv_private_addr() */
 int bt_id_async_set_private_addr(struct bt_le_ext_adv *adv, uint32_t options);
+
+/* Plans a new address for the scanner after bt_le_adv_stop(), if that runs and had the one of the
+ * advertiser
+ */
+void bt_id_async_adv_stopped(void);
 
 #endif /* ZEPHYR_SUBSYS_BLUETOOTH_HOST_GAP_ASYNC_H_ */

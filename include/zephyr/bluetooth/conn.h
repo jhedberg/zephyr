@@ -2076,8 +2076,8 @@ struct bt_conn_le_create_param {
  *  @param[out] conn         Valid connection object on success.
  *
  *  @return Zero on success or (negative) error code on failure.
- *  @retval -EBUSY An asynchronous operation that connects or scans is being carried out, see
- *                 @ref bt_async.
+ *  @retval -EBUSY An asynchronous operation that connects, scans or, without extended advertising
+ *                 or with privacy, advertises is being carried out, see @ref bt_async.
  *  @retval -EALREADY A connection is being created. With @kconfig{CONFIG_BT_ASYNC_API}, that is so
  *                    after bt_conn_disconnect() too, until the controller has told the end of the
  *                    attempt.

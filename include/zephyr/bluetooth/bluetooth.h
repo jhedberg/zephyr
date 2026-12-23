@@ -62,7 +62,7 @@ extern "C" {
  *
  * @defgroup bt_gap Generic Access Profile (GAP)
  * @since 1.0
- * @version 1.5.0
+ * @version 1.6.0
  * @ingroup bluetooth
  * @{
  */
@@ -1428,12 +1428,69 @@ struct bt_le_per_adv_param {
  *                       This error code is only guaranteed when using Zephyr
  *                       controller, for other controllers code returned in
  *                       this case may be -EIO.
- * @retval -EBUSY Without extended advertising or with privacy, an asynchronous operation that scans
- *                or connects is being carried out, see @ref bt_async.
+ * @retval -EBUSY An asynchronous operation that changes the advertiser is being carried out, or,
+ *                without extended advertising or with privacy, one that scans or connects, see
+ *                @ref bt_async.
  */
 int bt_le_adv_start(const struct bt_le_adv_param *param,
 		    const struct bt_data *ad, size_t ad_len,
 		    const struct bt_data *sd, size_t sd_len);
+
+/** @cond INTERNAL_HIDDEN */
+int bt_priv_le_adv_start_async(const struct bt_le_adv_param *param, const struct bt_data *ad,
+			       size_t ad_len, const struct bt_data *sd, size_t sd_len,
+			       struct bt_async_op *op);
+/** @endcond */
+
+/**
+ * @brief Start advertising, without waiting for the controller.
+ *
+ * An asynchronous operation, see @ref bt_async for what all of them have in common, and
+ * bt_le_scan_start_async() for the order. Needs @kconfig{CONFIG_BT_ASYNC_API}.
+ * It does what bt_le_adv_start() does, whose notes apply here too.
+ *
+ * The operation completes when the controller advertises, before @ref bt_conn_cb.connected is
+ * invoked for a connection that this leads to. The result is one of these, or another one that is
+ * common to all operations:
+ *
+ * - 0: The controller advertises.
+ * - -EALREADY: This advertiser is in use already. That goes on as it is.
+ * - -EINVAL: @p param is invalid, or needs an address that the scanner or the initiator does not
+ *   allow, or there is a connection to the peer already.
+ * - -ENOTSUP: As for bt_le_adv_start().
+ * - -ENOMEM: No connection object is free for connectable advertising, or no advertising set.
+ * - -EIO, -EACCES, -ENOBUFS or another error: The controller refused a command, or did not get it.
+ *
+ * A cancel keeps the advertiser from being started until the controller has been told to.
+ *
+ * @param dev    Controller, @ref BT_DEV_DEFAULT.
+ * @param param  Advertising parameters. They are copied, with the address of the peer.
+ * @param ad     Data to be used in advertisement packets. The elements, and the data that they
+ *               point to, are borrowed until the operation has completed. No more than 255
+ *               elements.
+ * @param ad_len Number of elements in @p ad.
+ * @param sd     Data to be used in scan response packets, borrowed like @p ad.
+ * @param sd_len Number of elements in @p sd.
+ * @param op     Operation to use.
+ *
+ * @retval 0          The operation is accepted, and completes once.
+ * @retval -EINVAL    Invalid @p dev, or no @p param, or @p op->done is NULL.
+ * @retval -ENOTSUP   The build has @kconfig{CONFIG_BT_MESH}.
+ * @retval -EBUSY     @p op is in progress.
+ * @retval -EHOSTDOWN Bluetooth is not enabled, is being disabled, or the controller has stopped
+ *                    responding.
+ */
+static inline int bt_le_adv_start_async(struct bt_dev *dev, const struct bt_le_adv_param *param,
+					const struct bt_data *ad, size_t ad_len,
+					const struct bt_data *sd, size_t sd_len,
+					struct bt_async_op *op)
+{
+	if (dev != BT_DEV_DEFAULT) {
+		return -EINVAL;
+	}
+
+	return bt_priv_le_adv_start_async(param, ad, ad_len, sd, sd_len, op);
+}
 
 /**
  * @brief Update advertising
@@ -1448,9 +1505,53 @@ int bt_le_adv_start(const struct bt_le_adv_param *param,
  * @return Zero on success or (negative) error code otherwise.
  * @retval -ENOTSUP The advertising data has the @ref BT_LE_AD_LIMITED flag and
  *                  @kconfig{CONFIG_BT_LIM_ADV} is disabled.
+ * @retval -EBUSY An asynchronous operation that changes the advertiser is being carried out, see
+ *                @ref bt_async.
  */
 int bt_le_adv_update_data(const struct bt_data *ad, size_t ad_len,
 			  const struct bt_data *sd, size_t sd_len);
+
+/** @cond INTERNAL_HIDDEN */
+int bt_priv_le_adv_update_data_async(const struct bt_data *ad, size_t ad_len,
+				     const struct bt_data *sd, size_t sd_len,
+				     struct bt_async_op *op);
+/** @endcond */
+
+/**
+ * @brief Update advertising, without waiting for the controller.
+ *
+ * An asynchronous operation, see @ref bt_async for what all of them have in common, and
+ * bt_le_scan_start_async() for the order. Needs @kconfig{CONFIG_BT_ASYNC_API}.
+ *
+ * The result is what bt_le_adv_update_data() returns, or another one that is common to all
+ * operations: -EINVAL or -EAGAIN if the advertiser is not in use. A cancel has no effect once the
+ * operation has started.
+ *
+ * @param dev    Controller, @ref BT_DEV_DEFAULT.
+ * @param ad     Data to be used in advertisement packets, borrowed until the operation has
+ *               completed as in bt_le_adv_start_async().
+ * @param ad_len Number of elements in @p ad.
+ * @param sd     Data to be used in scan response packets, borrowed like @p ad.
+ * @param sd_len Number of elements in @p sd.
+ * @param op     Operation to use.
+ *
+ * @retval 0          The operation is accepted, and completes once.
+ * @retval -EINVAL    Invalid @p dev, or @p op->done is NULL.
+ * @retval -ENOTSUP   The build has @kconfig{CONFIG_BT_MESH}.
+ * @retval -EBUSY     @p op is in progress.
+ * @retval -EHOSTDOWN Bluetooth is not enabled, is being disabled, or the controller has stopped
+ *                    responding.
+ */
+static inline int bt_le_adv_update_data_async(struct bt_dev *dev, const struct bt_data *ad,
+					      size_t ad_len, const struct bt_data *sd,
+					      size_t sd_len, struct bt_async_op *op)
+{
+	if (dev != BT_DEV_DEFAULT) {
+		return -EINVAL;
+	}
+
+	return bt_priv_le_adv_update_data_async(ad, ad_len, sd, sd_len, op);
+}
 
 /**
  * @brief Stop advertising
@@ -1458,10 +1559,44 @@ int bt_le_adv_update_data(const struct bt_data *ad, size_t ad_len,
  * Stops ongoing advertising.
  *
  * @return Zero on success or (negative) error code otherwise.
- * @retval -EBUSY As for bt_le_adv_start(), unless the build has @kconfig{CONFIG_BT_PRIVACY} or
- *                @kconfig{CONFIG_BT_SCAN_WITH_IDENTITY}.
+ * @retval -EBUSY An asynchronous operation that changes the advertiser is being carried out, or, as
+ *                for bt_le_adv_start(), one that scans or connects, unless the build has
+ *                @kconfig{CONFIG_BT_PRIVACY} or @kconfig{CONFIG_BT_SCAN_WITH_IDENTITY}. See
+ *                @ref bt_async.
  */
 int bt_le_adv_stop(void);
+
+/** @cond INTERNAL_HIDDEN */
+int bt_priv_le_adv_stop_async(struct bt_async_op *op);
+/** @endcond */
+
+/**
+ * @brief Stop advertising, without waiting for the controller.
+ *
+ * An asynchronous operation, see @ref bt_async for what all of them have in common, and
+ * bt_le_scan_start_async() for the order. Needs @kconfig{CONFIG_BT_ASYNC_API}.
+ *
+ * The result is 0 also if the advertiser was not in use, or an error if the controller refused the
+ * command or did not get it. A cancel has no effect once the operation has started.
+ *
+ * @param dev Controller, @ref BT_DEV_DEFAULT.
+ * @param op  Operation to use.
+ *
+ * @retval 0          The operation is accepted, and completes once.
+ * @retval -EINVAL    Invalid @p dev, or @p op->done is NULL.
+ * @retval -ENOTSUP   The build has @kconfig{CONFIG_BT_MESH}.
+ * @retval -EBUSY     @p op is in progress.
+ * @retval -EHOSTDOWN Bluetooth is not enabled, is being disabled, or the controller has stopped
+ *                    responding.
+ */
+static inline int bt_le_adv_stop_async(struct bt_dev *dev, struct bt_async_op *op)
+{
+	if (dev != BT_DEV_DEFAULT) {
+		return -EINVAL;
+	}
+
+	return bt_priv_le_adv_stop_async(op);
+}
 
 /**
  * @brief Create advertising set.
@@ -3105,7 +3240,8 @@ BUILD_ASSERT(BT_GAP_SCAN_FAST_WINDOW == BT_GAP_SCAN_FAST_INTERVAL_MIN,
  * @return Zero on success or error code otherwise, positive in case of
  *         protocol error or negative (POSIX) in case of stack internal error.
  * @retval -EBUSY if the scanner is already being started in a different thread, or an asynchronous
- *         operation that scans or connects is being carried out, see @ref bt_async.
+ *         operation that scans, connects or, without extended advertising or with privacy, starts
+ *         or stops advertising is being carried out, see @ref bt_async.
  * @retval -EINVAL if @ref BT_LE_SCAN_OPT_EXT_FILTER_POLICY is set and
  *         @kconfig{CONFIG_BT_SCAN_EXT_FILTER_POLICY} is disabled.
  * @retval -ENOTSUP if the Controller does not support LE, if

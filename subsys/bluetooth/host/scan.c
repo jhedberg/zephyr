@@ -2199,10 +2199,8 @@ static const void *scan_async_object(const struct bt_async_op *op)
 }
 
 /* The scanner in the commands of an operation, in place of scan_update() and what calls that */
-static const struct bt_hci_cmd_state_set bt_le_scan_async_stopped = {bt_dev.flags, BT_DEV_SCANNING,
-								     false};
-static const struct bt_hci_cmd_state_set bt_le_scan_async_started = {bt_dev.flags, BT_DEV_SCANNING,
-								     true};
+const struct bt_hci_cmd_state_set bt_le_scan_async_stopped = {bt_dev.flags, BT_DEV_SCANNING, false};
+const struct bt_hci_cmd_state_set bt_le_scan_async_started = {bt_dev.flags, BT_DEV_SCANNING, true};
 
 /* The encoders of the steps. The one that enables the scanner is the same as the one that disables
  * it.
@@ -2234,7 +2232,7 @@ static int ext_scan_param_encode(struct net_buf *buf, struct bt_hci_cmd_op *op)
 }
 #endif /* CONFIG_BT_EXT_ADV */
 
-static int bt_le_scan_async_enable_encode(struct net_buf *buf, struct bt_hci_cmd_op *op)
+int bt_le_scan_async_enable_encode(struct net_buf *buf, struct bt_hci_cmd_op *op)
 {
 	ARG_UNUSED(op);
 	scan_enable_add(buf, bt_dev.gap_async.step == BT_GAP_ASYNC_SCAN_START, wants_filter_dup());
@@ -2251,7 +2249,7 @@ static int legacy_scan_param_encode(struct net_buf *buf, struct bt_hci_cmd_op *o
 }
 
 /* The scanner runs with the parameters that it was given. They only count while it runs. */
-static int bt_le_scan_async_start_rsp(struct bt_hci_cmd_op *op, struct net_buf *rp)
+int bt_le_scan_async_start_rsp(struct bt_hci_cmd_op *op, struct net_buf *rp)
 {
 	ARGS_UNUSED(op, rp);
 
@@ -2300,6 +2298,15 @@ static const struct bt_hci_cmd_step legacy_scan_steps[] = {
 };
 
 static const struct bt_hci_cmd_seq legacy_scan_seq = BT_GAP_ASYNC_SEQ_INIT(legacy_scan_steps);
+
+void bt_le_scan_async_pause(void)
+{
+	if (atomic_test_bit(bt_dev.flags, BT_DEV_SCANNING)) {
+		(void)memcpy(&bt_dev.gap_async.scan_param, &scan_state.used_scan_param,
+			     sizeof(bt_dev.gap_async.scan_param));
+		bt_dev.gap_async.steps |= BT_GAP_ASYNC_SCAN_STOP | BT_GAP_ASYNC_SCAN_START;
+	}
+}
 
 static int scan_async_send(struct bt_async_op *op, bt_gap_async_next_t next)
 {

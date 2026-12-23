@@ -695,17 +695,21 @@ struct bt_dev {
 		struct bt_async_op	host_op;
 		struct bt_conn		*conn;
 #endif /* CONFIG_BT_CENTRAL */
-#if defined(CONFIG_BT_EXT_ADV)
-		/* The advertising set */
+#if defined(CONFIG_BT_BROADCASTER)
+		/* The advertiser, or the advertising set */
 		struct bt_le_ext_adv	*adv;
 		/* What the encoders put into the commands, in the arguments of the operation */
 		const struct bt_le_adv_param *adv_param;
 		const struct adv_async_data *adv_data;
 		/* The next part of data that takes several commands */
 		uint8_t			fragment;
+		/* Why the controller has refused the address that the scanner has as well, or 0 */
+		int			addr_err;
+#if defined(CONFIG_BT_EXT_ADV)
 		/* The limits of the set that is started */
 		struct bt_le_ext_adv_start_param adv_start;
 #endif /* CONFIG_BT_EXT_ADV */
+#endif /* CONFIG_BT_BROADCASTER */
 	} gap_async;
 #endif /* CONFIG_BT_ASYNC_API */
 

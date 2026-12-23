@@ -939,8 +939,8 @@ static void lim_adv_timeout_update(struct bt_le_ext_adv *adv, const struct bt_da
 }
 #endif /* CONFIG_BT_LIM_ADV */
 
-int bt_le_adv_update_data(const struct bt_data *ad, size_t ad_len,
-			  const struct bt_data *sd, size_t sd_len)
+BT_ASYNC_INNER_FN(bt_le_adv_update_data)(
+	const struct bt_data *ad, size_t ad_len, const struct bt_data *sd, size_t sd_len)
 {
 	struct bt_le_ext_adv *adv = bt_le_adv_lookup_legacy();
 	struct bt_ad wrapper;
@@ -2825,6 +2825,15 @@ void bt_hci_le_scan_req_received(struct net_buf *buf)
 	 !IS_ENABLED(CONFIG_BT_SCAN_WITH_IDENTITY))
 
 /* The synchronous functions, next to operations */
+int bt_le_adv_update_data(const struct bt_data *ad, size_t ad_len,
+			  const struct bt_data *sd, size_t sd_len)
+{
+	int err = bt_async_sync_begin(BT_ASYNC_ADVERTISER, false);
+
+	return (err != 0) ? err : bt_async_sync_end(BT_ASYNC_INNER(bt_le_adv_update_data)(
+					  ad, ad_len, sd, sd_len));
+}
+
 int bt_le_adv_start(const struct bt_le_adv_param *param,
 		    const struct bt_data *ad, size_t ad_len,
 		    const struct bt_data *sd, size_t sd_len)
@@ -2893,6 +2902,8 @@ int bt_le_ext_adv_delete(struct bt_le_ext_adv *adv)
 
 	return (err != 0) ? err : bt_async_sync_end(BT_ASYNC_INNER(bt_le_ext_adv_delete)(adv));
 }
+#endif /* CONFIG_BT_EXT_ADV */
+
 /* The arguments of the operations. Each has a struct of its own, made of what it needs. */
 
 struct adv_async_param {
@@ -2947,6 +2958,7 @@ static void adv_plan(struct bt_le_ext_adv *adv, uint32_t steps)
 {
 	bt_dev.gap_async.adv = adv;
 	bt_dev.gap_async.fragment = 0U;
+	bt_dev.gap_async.addr_err = 0;
 	bt_dev.gap_async.steps = steps;
 }
 
@@ -2994,6 +3006,18 @@ static int adv_data_check(const struct bt_ad *ad)
 	return set_data_add_complete(data, sizeof(data), ad, 1U, &len);
 }
 
+/* Legacy advertising has its data in one command. The controller has that now, whatever becomes of
+ * the scan response data.
+ */
+static int adv_data_rsp(struct bt_hci_cmd_op *cmd, struct net_buf *buf)
+{
+	ARGS_UNUSED(cmd, buf);
+
+	bt_dev.gap_async.steps |= BT_GAP_ASYNC_ADV_DATA_SET;
+
+	return 0;
+}
+
 static int adv_enable_rsp(struct bt_hci_cmd_op *cmd, struct net_buf *buf)
 {
 	ARGS_UNUSED(cmd, buf);
@@ -3016,6 +3040,113 @@ static struct bt_ad adv_step_data(void)
 	};
 }
 
+static inline bool ext_adv_cmds_used(void)
+{
+	return IS_ENABLED(CONFIG_BT_EXT_ADV) && BT_DEV_FEAT_LE_EXT_ADV(bt_dev.le.features);
+}
+
+#if !defined(CONFIG_BT_EXT_ADV) || defined(CONFIG_BT_EXT_ADV_LEGACY_SUPPORT)
+/* The encoders of the steps with the legacy commands */
+static int adv_param_encode(struct net_buf *buf, struct bt_hci_cmd_op *cmd)
+{
+	ARG_UNUSED(cmd);
+	adv_param_add(buf, bt_dev.gap_async.adv_param,
+		      (bt_dev.gap_async.steps & BT_GAP_ASYNC_SCAN_RSP) != 0U,
+		      bt_dev.gap_async.own_addr_type);
+
+	return 0;
+}
+
+static int adv_data_encode(struct net_buf *buf, struct bt_hci_cmd_op *cmd)
+{
+	const struct bt_ad ad = adv_step_data();
+
+	ARG_UNUSED(cmd);
+
+	return adv_data_add(buf, &ad, 1U);
+}
+
+static int adv_enable_encode(struct net_buf *buf, struct bt_hci_cmd_op *cmd)
+{
+	ARG_UNUSED(cmd);
+	(void)net_buf_add_u8(buf, (bt_dev.gap_async.steps & BT_GAP_ASYNC_ADV_START) != 0U
+					  ? BT_HCI_LE_ADV_ENABLE
+					  : BT_HCI_LE_ADV_DISABLE);
+
+	return 0;
+}
+
+#if defined(CONFIG_BT_OBSERVER)
+#define ADV_SCAN_STOP_STEP                                                                         \
+	{                                                                                          \
+		.opcode = BT_HCI_OP_LE_SET_SCAN_ENABLE,                                            \
+		.plan = BT_GAP_ASYNC_SCAN_STOP,                                                    \
+		.encode = bt_le_scan_async_enable_encode,                                          \
+		.state = &bt_le_scan_async_stopped,                                                \
+	},
+#define ADV_SCAN_START_STEP                                                                        \
+	{                                                                                          \
+		.opcode = BT_HCI_OP_LE_SET_SCAN_ENABLE,                                            \
+		.plan = BT_GAP_ASYNC_SCAN_START,                                                   \
+		.encode = bt_le_scan_async_enable_encode,                                          \
+		.state = &bt_le_scan_async_started,                                                \
+		.rsp = bt_le_scan_async_start_rsp,                                                 \
+	},
+#else
+#define ADV_SCAN_STOP_STEP
+#define ADV_SCAN_START_STEP
+#endif /* CONFIG_BT_OBSERVER */
+
+/* In the order of the synchronous functions: the scanner gets the new address too if it runs. The
+ * enable command comes last, before the events of the advertiser.
+ */
+static const struct bt_hci_cmd_step adv_steps[] = {
+	ADV_SCAN_STOP_STEP
+	BT_ID_ASYNC_ADDR_STEPS
+	ADV_SCAN_START_STEP
+	{
+		.opcode = BT_HCI_OP_LE_SET_ADV_PARAM,
+		.plan = BT_GAP_ASYNC_ADV_PARAM,
+		.encode = adv_param_encode,
+	},
+	{
+		.opcode = BT_HCI_OP_LE_SET_ADV_DATA,
+		.plan = BT_GAP_ASYNC_ADV_DATA,
+		.encode = adv_data_encode,
+		.rsp = adv_data_rsp,
+	},
+	{
+		.opcode = BT_HCI_OP_LE_SET_SCAN_RSP_DATA,
+		.plan = BT_GAP_ASYNC_SCAN_RSP,
+		.encode = adv_data_encode,
+	},
+	{
+		.opcode = BT_HCI_OP_LE_SET_ADV_ENABLE,
+		.plan = BT_GAP_ASYNC_ADV_START,
+		.encode = adv_enable_encode,
+		.rsp = adv_enable_rsp,
+	},
+};
+
+static const struct bt_hci_cmd_seq adv_seq = BT_GAP_ASYNC_SEQ_INIT(adv_steps);
+
+/* The scanner gets a new address when the advertiser does not have that any more */
+static const struct bt_hci_cmd_step adv_stop_steps[] = {
+	{
+		.opcode = BT_HCI_OP_LE_SET_ADV_ENABLE,
+		.plan = BT_GAP_ASYNC_ADV_STOP,
+		.encode = adv_enable_encode,
+		.rsp = adv_enable_rsp,
+	},
+	ADV_SCAN_STOP_STEP
+	BT_ID_ASYNC_ADDR_STEPS
+	ADV_SCAN_START_STEP
+};
+
+static const struct bt_hci_cmd_seq adv_stop_seq = BT_GAP_ASYNC_SEQ_INIT(adv_stop_steps);
+#endif /* !CONFIG_BT_EXT_ADV || CONFIG_BT_EXT_ADV_LEGACY_SUPPORT */
+
+#if defined(CONFIG_BT_EXT_ADV)
 /* The encoders of ext_adv_steps */
 static int ext_adv_param_encode(struct net_buf *buf, struct bt_hci_cmd_op *cmd)
 {
@@ -3105,6 +3236,7 @@ static int ext_adv_enable_encode(struct net_buf *buf, struct bt_hci_cmd_op *cmd)
  * operation completes with the response to it, before the events of the set.
  */
 static const struct bt_hci_cmd_step ext_adv_steps[] = {
+	/* For the advertiser that is not a set of the application, with privacy */
 	BT_ID_ASYNC_ADDR_STEPS
 	{
 		.opcode = BT_HCI_OP_LE_SET_ADV_SET_RANDOM_ADDR,
@@ -3137,6 +3269,7 @@ static const struct bt_hci_cmd_step ext_adv_steps[] = {
 		.opcode = BT_HCI_OP_LE_SET_EXT_ADV_DATA,
 		.plan = BT_GAP_ASYNC_ADV_DATA,
 		.encode = ext_adv_data_encode,
+		.rsp = adv_data_rsp,
 		.flags = BT_HCI_CMD_STEP_REPEAT,
 	},
 	{
@@ -3159,7 +3292,336 @@ static const struct bt_hci_cmd_step ext_adv_steps[] = {
 };
 
 static const struct bt_hci_cmd_seq ext_adv_seq = BT_GAP_ASYNC_SEQ_INIT(ext_adv_steps);
+#endif /* CONFIG_BT_EXT_ADV */
 
+/* Sends what is planned for the advertiser that is not a set of the application */
+static int adv_async_send(struct bt_async_op *op, bt_gap_async_next_t next)
+{
+	const struct bt_hci_cmd_seq *seq = NULL;
+
+#if defined(CONFIG_BT_EXT_ADV)
+	seq = &ext_adv_seq;
+#endif /* CONFIG_BT_EXT_ADV */
+
+#if !defined(CONFIG_BT_EXT_ADV) || defined(CONFIG_BT_EXT_ADV_LEGACY_SUPPORT)
+	if (!ext_adv_cmds_used()) {
+		seq = (bt_dev.gap_async.steps & BT_GAP_ASYNC_ADV_STOP) != 0U ? &adv_stop_seq
+									     : &adv_seq;
+	}
+#endif /* !CONFIG_BT_EXT_ADV || CONFIG_BT_EXT_ADV_LEGACY_SUPPORT */
+
+	return bt_gap_async_send(op, seq, next);
+}
+
+/* Plans the steps for the data, as le_adv_update() does with legacy PDUs */
+static int adv_async_data_plan(const struct adv_async_data *args, bool scannable)
+{
+	const struct bt_ad ad = {
+		.data = args->ad,
+		.len = args->ad_len,
+	};
+	const struct bt_ad sd = {
+		.data = args->sd,
+		.len = args->sd_len,
+	};
+	int err;
+
+	bt_dev.gap_async.steps |= BT_GAP_ASYNC_ADV_DATA;
+	err = adv_data_check(&ad);
+	if (err == 0 && scannable) {
+		bt_dev.gap_async.steps |= BT_GAP_ASYNC_SCAN_RSP;
+		err = adv_data_check(&sd);
+	}
+
+	return err;
+}
+
+/* The scanner may have been stopped for an address that then was refused, as another role has it.
+ * It runs again after the operation.
+ */
+static void adv_async_scan_restore(void)
+{
+	if (IS_ENABLED(CONFIG_BT_OBSERVER)) {
+		(void)bt_le_scan_user_remove(BT_LE_SCAN_USER_NONE);
+	}
+}
+
+static int adv_start_next(struct bt_async_op *op, int err)
+{
+	struct bt_le_ext_adv *adv = bt_dev.gap_async.adv;
+
+	ARG_UNUSED(op);
+
+	if (err == -EHOSTDOWN) {
+		return err;
+	}
+
+	if (bt_dev.gap_async.addr_err != 0) {
+		err = bt_dev.gap_async.addr_err;
+	}
+
+	if (err != 0) {
+		LOG_DBG("Advertising is not started (%d)", err);
+		adv_async_conn_free(adv);
+		bt_le_adv_delete_legacy();
+		adv_async_scan_restore();
+
+		return err;
+	}
+
+	bt_id_save_adv_addr(adv, bt_dev.gap_async.own_addr_type);
+	if (bt_dev.gap_async.adv_param->peer == NULL) {
+		atomic_set_bit(adv->flags, BT_ADV_DATA_SET);
+	}
+
+	/* Advertising that ended can have left its timeout scheduled */
+	bt_le_lim_adv_cancel_timeout(adv);
+#if defined(CONFIG_BT_LIM_ADV)
+	lim_adv_timeout_update(adv, bt_dev.gap_async.adv_data->ad,
+			       bt_dev.gap_async.adv_data->ad_len);
+#endif /* CONFIG_BT_LIM_ADV */
+
+	return 0;
+}
+
+/* What bt_le_adv_start() changes before it sends the first command, and what it is to send */
+static int adv_start_plan(struct bt_le_ext_adv *adv, const struct bt_le_adv_param *param,
+			  const struct adv_async_data *data)
+{
+	/* Directed advertising has none */
+	const bool has_scan_data = data->sd != NULL && param->peer == NULL;
+	int err;
+
+	err = adv_start_check(adv, param);
+	if (err == 0 && ext_adv_cmds_used() && !valid_adv_tx_power(param)) {
+		err = -EINVAL;
+	}
+
+	if (err != 0) {
+		return err;
+	}
+
+	adv->id = param->id;
+	adv_target_addr_set(adv, param);
+	adv_plan(adv, BT_GAP_ASYNC_CAN_CANCEL | adv_param_step() | BT_GAP_ASYNC_ADV_START);
+	bt_dev.gap_async.adv_param = param;
+	bt_dev.gap_async.adv_data = data;
+
+	if (!ext_adv_cmds_used()) {
+		/* The advertiser gets a new address */
+		atomic_clear_bit(bt_dev.flags, BT_DEV_RPA_VALID);
+	}
+
+	err = bt_id_async_adv_own_addr(adv, param->options, param->peer != NULL);
+	if (err != 0) {
+		return err;
+	}
+
+	/* For what is planned below. The advertiser is not used before it is enabled. */
+	if (ext_adv_cmds_used()) {
+		ext_adv_param_applied(adv, param, has_scan_data, bt_dev.gap_async.own_addr_type);
+	} else {
+		adv_param_applied(adv, param, has_scan_data);
+	}
+
+#if defined(CONFIG_BT_EXT_ADV)
+	bt_dev.gap_async.adv_start = (struct bt_le_ext_adv_start_param){ 0 };
+	if (param->peer != NULL && (param->options & BT_LE_ADV_OPT_DIR_MODE_LOW_DUTY) == 0U) {
+		bt_dev.gap_async.adv_start.timeout = BT_GAP_ADV_HIGH_DUTY_CYCLE_MAX_TIMEOUT;
+		atomic_set_bit(adv->flags, BT_ADV_LIMITED);
+	}
+#endif /* CONFIG_BT_EXT_ADV */
+
+	if (param->peer == NULL) {
+		err = adv_async_data_plan(data, atomic_test_bit(adv->flags, BT_ADV_SCANNABLE));
+		if (err != 0) {
+			return err;
+		}
+	}
+
+	return adv_async_conn_add(adv);
+}
+
+struct adv_start_args {
+	struct adv_async_param param;
+	struct adv_async_data data;
+};
+
+BT_ASYNC_ARGS_CHECK(struct adv_start_args);
+
+static int adv_start_async(struct bt_async_op *op)
+{
+	struct adv_start_args *args = BT_ASYNC_ARGS(op, struct adv_start_args);
+	const struct bt_le_adv_param *param = adv_async_param_get(&args->param);
+	int err;
+
+	/* As in bt_le_adv_start() */
+	if (!IS_ENABLED(CONFIG_BT_LIM_ADV) && param->peer == NULL &&
+	    ad_is_limited(args->data.ad, args->data.ad_len)) {
+		return -ENOTSUP;
+	}
+
+	if (IS_ENABLED(CONFIG_BT_SMP)) {
+		/* Before anything is sent, as it is put off after that */
+		bt_id_pending_keys_update();
+	}
+
+	err = adv_create_legacy();
+	if (err != 0) {
+		return err;
+	}
+
+	err = adv_start_plan(bt_le_adv_lookup_legacy(), param, &args->data);
+	if (err != 0) {
+		bt_le_adv_delete_legacy();
+		return err;
+	}
+
+	return adv_async_send(op, adv_start_next);
+}
+
+/* There is one legacy advertiser, which does not have to be there yet */
+static const void *adv_async_object(const struct bt_async_op *op)
+{
+	ARG_UNUSED(op);
+
+	return BT_ASYNC_ADVERTISER;
+}
+
+int bt_priv_le_adv_start_async(const struct bt_le_adv_param *param, const struct bt_data *ad,
+			       size_t ad_len, const struct bt_data *sd, size_t sd_len,
+			       struct bt_async_op *op)
+{
+	static const struct bt_async_proc proc = {
+		.start = adv_start_async,
+		.abort = bt_gap_async_abort,
+		.object = adv_async_object,
+		.sets_addr = true,
+	};
+	struct adv_start_args args = { 0 };
+
+	if (param == NULL || !adv_async_data_set(&args.data, ad, ad_len, sd, sd_len)) {
+		return -EINVAL;
+	}
+
+	adv_async_param_set(&args.param, param);
+
+	return bt_async_submit(op, &proc, &args, sizeof(args));
+}
+
+static int adv_update_data_next(struct bt_async_op *op, int err)
+{
+	ARG_UNUSED(op);
+
+#if defined(CONFIG_BT_LIM_ADV)
+	/* Also if the scan response data then was refused */
+	if (err != -EHOSTDOWN && (bt_dev.gap_async.steps & BT_GAP_ASYNC_ADV_DATA_SET) != 0U) {
+		lim_adv_timeout_update(bt_dev.gap_async.adv, bt_dev.gap_async.adv_data->ad,
+				       bt_dev.gap_async.adv_data->ad_len);
+	}
+#endif /* CONFIG_BT_LIM_ADV */
+
+	return err;
+}
+
+static int adv_update_data_async(struct bt_async_op *op)
+{
+	const struct adv_async_data *args = BT_ASYNC_ARGS(op, const struct adv_async_data);
+	struct bt_le_ext_adv *adv = bt_le_adv_lookup_legacy();
+	int err;
+
+	if (adv == NULL) {
+		return -EINVAL;
+	}
+
+	if (!atomic_test_bit(adv->flags, BT_ADV_ENABLED)) {
+		return -EAGAIN;
+	}
+
+	/* As in bt_le_adv_update_data() */
+	if (!IS_ENABLED(CONFIG_BT_LIM_ADV) && !adv_is_directed(adv) &&
+	    ad_is_limited(args->ad, args->ad_len)) {
+		return -ENOTSUP;
+	}
+
+	adv_plan(adv, 0U);
+	bt_dev.gap_async.adv_data = args;
+	err = adv_async_data_plan(args, atomic_test_bit(adv->flags, BT_ADV_SCANNABLE));
+
+	return (err != 0) ? err : adv_async_send(op, adv_update_data_next);
+}
+
+int bt_priv_le_adv_update_data_async(const struct bt_data *ad, size_t ad_len,
+				     const struct bt_data *sd, size_t sd_len,
+				     struct bt_async_op *op)
+{
+	static const struct bt_async_proc proc = {
+		.start = adv_update_data_async,
+		.abort = bt_gap_async_abort,
+		.object = adv_async_object,
+	};
+	struct adv_async_data args = { 0 };
+
+	if (!adv_async_data_set(&args, ad, ad_len, sd, sd_len)) {
+		return -EINVAL;
+	}
+
+	return bt_async_submit(op, &proc, &args, sizeof(args));
+}
+
+static int adv_stop_next(struct bt_async_op *op, int err)
+{
+	if (err == -EHOSTDOWN) {
+		return err;
+	}
+
+	if (!atomic_test_bit(bt_dev.gap_async.adv->flags, BT_ADV_ENABLED)) {
+		/* What can have failed is to give the scanner a new address */
+		bt_le_adv_delete_legacy();
+		adv_async_scan_restore();
+
+		return 0;
+	}
+
+	return err;
+}
+
+static int adv_stop_async(struct bt_async_op *op)
+{
+	struct bt_le_ext_adv *adv = bt_le_adv_lookup_legacy();
+
+	if (adv == NULL) {
+		return 0;
+	}
+
+	bt_le_lim_adv_cancel_timeout(adv);
+	adv_plan(adv, BT_GAP_ASYNC_ADV_STOP);
+	if (!adv_begin_stop(adv)) {
+		/* What it was ended by, such as a connection, may still have to be handled */
+		return bt_gap_async_wait(op, adv_stop_next);
+	}
+
+	adv_async_conn_free(adv);
+	if (!ext_adv_cmds_used()) {
+		bt_id_async_adv_stopped();
+	}
+
+	return adv_async_send(op, adv_stop_next);
+}
+
+int bt_priv_le_adv_stop_async(struct bt_async_op *op)
+{
+	static const struct bt_async_proc proc = {
+		.start = adv_stop_async,
+		.abort = bt_gap_async_abort,
+		.object = adv_async_object,
+		.sets_addr = ADV_STOP_SETS_ADDR,
+	};
+
+	return bt_async_submit(op, &proc, NULL, 0U);
+}
+
+#if defined(CONFIG_BT_EXT_ADV)
 /* As le_ext_adv_param_set() */
 static int ext_adv_param_plan(struct bt_le_ext_adv *adv, const struct bt_le_adv_param *param)
 {

@@ -2089,7 +2089,7 @@ enum role_addr {
 	/* The identity address */
 	ROLE_ADDR_IDENTITY,
 };
-#if defined(CONFIG_BT_ASYNC_API) && (defined(CONFIG_BT_OBSERVER) || defined(CONFIG_BT_EXT_ADV))
+#if defined(CONFIG_BT_ASYNC_API) && (defined(CONFIG_BT_OBSERVER) || defined(CONFIG_BT_BROADCASTER))
 #if defined(CONFIG_BT_OBSERVER)
 static bool scan_addr_refusal_is_ignored(void);
 #endif /* CONFIG_BT_OBSERVER */
@@ -2116,7 +2116,17 @@ static void async_rpa_timeout_plan(void)
 }
 #endif /* CONFIG_BT_PRIVACY */
 
-#if defined(CONFIG_BT_OBSERVER)
+#if defined(CONFIG_BT_BROADCASTER) || !defined(CONFIG_BT_PRIVACY)
+static int async_nrpa_create(bt_addr_t *addr)
+{
+	int err = bt_rand(addr->val, sizeof(addr->val));
+
+	BT_ADDR_SET_NRPA(addr);
+
+	return err;
+}
+#endif /* CONFIG_BT_BROADCASTER || !CONFIG_BT_PRIVACY */
+
 /* As bt_id_set_private_addr() */
 static int async_private_addr_plan(uint8_t id)
 {
@@ -2139,19 +2149,16 @@ static int async_private_addr_plan(uint8_t id)
 #else
 	ARG_UNUSED(id);
 
-	err = bt_rand(addr.val, sizeof(addr.val));
+	err = async_nrpa_create(&addr);
 	if (err != 0) {
 		return err;
 	}
-
-	BT_ADDR_SET_NRPA(&addr);
 #endif /* CONFIG_BT_PRIVACY */
 
 	async_addr_plan(&addr, BT_GAP_ASYNC_ADDR);
 
 	return 0;
 }
-#endif /* CONFIG_BT_OBSERVER */
 
 int bt_id_async_addr_encode(struct net_buf *buf, struct bt_hci_cmd_op *op)
 {
@@ -2189,6 +2196,18 @@ int bt_id_async_addr_rsp(struct bt_hci_cmd_op *op, struct net_buf *rp)
 		return 0;
 	}
 #endif /* CONFIG_BT_OBSERVER */
+
+#if defined(CONFIG_BT_BROADCASTER)
+	if ((bt_dev.gap_async.steps & (BT_GAP_ASYNC_SCAN_START | BT_GAP_ASYNC_ADDR_FOR_SCAN)) ==
+	    BT_GAP_ASYNC_SCAN_START) {
+		/* That of the advertiser, for which the scanner was stopped: it goes on with the
+		 * address that it had, and nothing else is sent
+		 */
+		bt_dev.gap_async.steps = BT_GAP_ASYNC_SCAN_START;
+		bt_dev.gap_async.addr_err = bt_hci_status_to_errno(status);
+		return 0;
+	}
+#endif /* CONFIG_BT_BROADCASTER */
 
 	return bt_hci_status_to_errno(status);
 }
@@ -2252,7 +2271,15 @@ int bt_id_async_set_private_addr(struct bt_le_ext_adv *adv, uint32_t options)
 			return 0;
 		}
 
-		err = adv_rpa_get(adv, &addr);
+		if (adv == bt_le_adv_lookup_legacy() && adv->id == BT_ID_DEFAULT) {
+			/* It has the same RPA as the scanner */
+			bt_addr_copy(&bt_dev.gap_async.addr, &bt_dev.random_addr);
+			err = async_private_addr_plan(BT_ID_DEFAULT);
+			bt_addr_copy(&addr, &bt_dev.gap_async.addr);
+		} else {
+			err = adv_rpa_get(adv, &addr);
+		}
+
 		if (err != 0) {
 			return err;
 		}
@@ -2262,12 +2289,10 @@ int bt_id_async_set_private_addr(struct bt_le_ext_adv *adv, uint32_t options)
 #endif /* CONFIG_BT_PRIVACY */
 
 	if (use_nrpa) {
-		err = bt_rand(addr.val, sizeof(addr.val));
+		err = async_nrpa_create(&addr);
 		if (err != 0) {
 			return err;
 		}
-
-		BT_ADDR_SET_NRPA(&addr);
 	}
 
 	async_set_addr_plan(adv, &addr);
@@ -2302,7 +2327,7 @@ int bt_id_async_set_addr_rsp(struct bt_hci_cmd_op *op, struct net_buf *rp)
 	return 0;
 }
 #endif /* CONFIG_BT_EXT_ADV && CONFIG_BT_BROADCASTER */
-#endif /* CONFIG_BT_ASYNC_API && (CONFIG_BT_OBSERVER || CONFIG_BT_EXT_ADV) */
+#endif /* CONFIG_BT_ASYNC_API && (CONFIG_BT_OBSERVER || CONFIG_BT_BROADCASTER) */
 
 /* The scanner and the initiator share the random address with a legacy
  * advertiser, which can hold an NRPA there.
@@ -2730,7 +2755,63 @@ int bt_id_set_adv_own_addr(struct bt_le_ext_adv *adv, uint32_t options,
 	return 0;
 }
 
-#if defined(CONFIG_BT_ASYNC_API) && defined(CONFIG_BT_EXT_ADV) && defined(CONFIG_BT_BROADCASTER)
+#if defined(CONFIG_BT_ASYNC_API) && defined(CONFIG_BT_BROADCASTER)
+/* The scanner is to get a new address as well, if it runs with one that is not the identity */
+static void async_scan_addr_renew(void)
+{
+	if (IS_ENABLED(CONFIG_BT_OBSERVER) && !IS_ENABLED(CONFIG_BT_PRIVACY) &&
+	    !IS_ENABLED(CONFIG_BT_SCAN_WITH_IDENTITY)) {
+		bt_le_scan_async_pause();
+	}
+}
+
+void bt_id_async_adv_stopped(void)
+{
+	bt_addr_t addr;
+
+	async_scan_addr_renew();
+	if ((bt_dev.gap_async.steps & BT_GAP_ASYNC_SCAN_START) != 0U &&
+	    async_nrpa_create(&addr) == 0) {
+		async_addr_plan(&addr, BT_GAP_ASYNC_ADDR);
+	}
+}
+
+/* As bt_id_async_adv_own_addr(), if the advertiser has the address of the scanner */
+static int async_adv_common_addr_plan(const struct bt_le_ext_adv *adv, uint32_t options,
+				      enum role_addr addr)
+{
+	bt_addr_t nrpa;
+	int err;
+
+	if (addr == ROLE_ADDR_IDENTITY) {
+		async_addr_plan(&bt_dev.id_addr[adv->id].a, BT_GAP_ASYNC_ADDR);
+		return 0;
+	}
+
+	if (addr == ROLE_ADDR_KEEP) {
+		return 0;
+	}
+
+	if ((options & BT_LE_ADV_OPT_USE_NRPA) != 0U) {
+#if defined(CONFIG_BT_PRIVACY)
+		async_rpa_timeout_plan();
+#endif /* CONFIG_BT_PRIVACY */
+		err = async_nrpa_create(&nrpa);
+		if (err != 0) {
+			return err;
+		}
+
+		async_addr_plan(&nrpa, BT_GAP_ASYNC_ADDR);
+		return 0;
+	}
+
+	if ((options & BT_LE_ADV_OPT_CONN) == 0U) {
+		async_scan_addr_renew();
+	}
+
+	return async_private_addr_plan(adv->id);
+}
+
 int bt_id_async_adv_own_addr(struct bt_le_ext_adv *adv, uint32_t options, bool dir_adv)
 {
 	enum role_addr addr;
@@ -2742,6 +2823,11 @@ int bt_id_async_adv_own_addr(struct bt_le_ext_adv *adv, uint32_t options, bool d
 		return err;
 	}
 
+	if (adv_shares_addr()) {
+		return async_adv_common_addr_plan(adv, options, addr);
+	}
+
+#if defined(CONFIG_BT_EXT_ADV)
 	switch (addr) {
 	case ROLE_ADDR_PRIVATE:
 		return bt_id_async_set_private_addr(adv, options);
@@ -2751,8 +2837,11 @@ int bt_id_async_adv_own_addr(struct bt_le_ext_adv *adv, uint32_t options, bool d
 	default:
 		return 0;
 	}
+#else
+	return 0;
+#endif /* CONFIG_BT_EXT_ADV */
 }
-#endif /* CONFIG_BT_ASYNC_API && CONFIG_BT_EXT_ADV && CONFIG_BT_BROADCASTER */
+#endif /* CONFIG_BT_ASYNC_API && CONFIG_BT_BROADCASTER */
 
 void bt_id_save_adv_addr(struct bt_le_ext_adv *adv, uint8_t own_addr_type)
 {
