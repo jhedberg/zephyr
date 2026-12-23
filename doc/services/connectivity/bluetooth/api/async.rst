@@ -88,36 +88,49 @@ completion callback, which wakes it through that object.
 Memory
 ******
 
-The operation stays with the Host until it has completed. A timeout in the
-application does not change that, and neither does :c:func:`bt_async_cancel`,
-which only asks for an early end. An operation on the stack is therefore only for
-a function that waits until it has completed.
+The operation, and whatever the function documents as borrowed, stays with the
+Host until the operation has completed. A timeout in the application does not
+change that, and neither does :c:func:`bt_async_cancel`, which only asks for an
+early end. An operation on the stack is therefore only for a function that waits
+until it has completed.
 
 Order
 *****
 
 An operation that is submitted after a disconnect of the same connection waits until that
 has completed, and finds what it has left. A completion comes
-before the callbacks for what it leads to that the function names, such as the first
-report of a scan. All operations of a connection complete before its
+before the callbacks for what it leads to that the function names, such as the
+``connected`` callback. All operations of a connection complete before its
 ``disconnected`` callback, unless another thread submits them when it has just gone.
 
-Those that scan are carried out one at a time for each Controller, so the scanner can be
-stopped and started with other parameters without waiting for the first operation. The
-result of each operation is what the synchronous function would have returned if it had
+The operations that scan and create connections depend on each other: a Controller
+may not be able to initiate while it scans, and the two share an address. They are
+carried out one at a time for each Controller. A central can therefore submit two
+operations in the callback for a report, without waiting for the first one:
+
+.. code-block:: c
+
+   err = bt_le_scan_stop_async(BT_DEV_DEFAULT, &stop_op);
+   if (err == 0) {
+           err = bt_conn_le_connect_async(BT_DEV_DEFAULT, info->addr, BT_CONN_LE_CREATE_CONN,
+                                          BT_LE_CONN_PARAM_DEFAULT, &conn, &connect_op);
+   }
+
+The result of each operation is what the synchronous function would have returned if it had
 been called when the operations before it had completed.
 
-Disconnecting
-*************
+Connecting and disconnecting
+****************************
 
-:c:func:`bt_conn_disconnect_async` completes when the connection is down, before the
-``disconnected`` callback, or with the reason why it stays up.
-:c:func:`bt_conn_disconnect` returns when the disconnect has only been requested, and if
-the Controller refuses that, it is only logged.
+:c:func:`bt_conn_le_connect_async` completes when the connection is up, and
+:c:func:`bt_conn_disconnect_async` when it is down, each before the callback that tells of
+it, or with the reason why it is not. :c:func:`bt_conn_le_create` and
+:c:func:`bt_conn_disconnect` return when that has only been started.
 
-A cancel of a disconnect that has started does not keep the connection: the operation
-completes with ``-EINPROGRESS``, for an application that does not want to wait until a peer
-that does not respond is given up.
+An attempt to connect is given up with :c:func:`bt_async_cancel`. A cancel of a
+disconnect that has started does not keep the connection: the operation completes with
+``-EINPROGRESS``, for an application that does not want to wait until a peer that does
+not respond is given up.
 
 Synchronous functions
 *********************
@@ -126,12 +139,18 @@ A synchronous function does not wait for operations that were submitted before i
 get ahead of those that have not started. It is refused with ``-EBUSY`` if it would get into
 the middle of one that is being carried out. That also holds in the callbacks of the Host, as
 it goes on to invoke them while the Controller handles the commands of an operation. It is
-simplest to use either the synchronous or the asynchronous functions for scanning.
+simplest to use either the synchronous or the asynchronous functions for scanning and
+connecting.
+
+An attempt to connect that was given up ends with an event of the Controller. With
+:kconfig:option:`CONFIG_BT_ASYNC_API`, :c:func:`bt_conn_le_create` and
+:c:func:`bt_conn_le_create_synced` return ``-EALREADY`` until the Controller has told that, also in
+an application that only uses synchronous functions.
 
 API Reference
 *************
 
 .. doxygengroup:: bt_async
 
-The functions that scan and disconnect are described with the synchronous
-ones, in :ref:`bt_gap` and :ref:`bluetooth_connection_mgmt`.
+The functions that scan and create connections are described with the
+synchronous ones, in :ref:`bt_gap` and :ref:`bluetooth_connection_mgmt`.
