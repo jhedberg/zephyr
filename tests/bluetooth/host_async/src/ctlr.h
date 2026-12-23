@@ -83,6 +83,16 @@ void ctlr_disconn_complete(uint16_t handle, uint8_t reason);
 void ctlr_disconn_failed(uint16_t handle, uint8_t status);
 void ctlr_hold_disconn(bool is_held);
 
+/* Gets what the Host sends on a connection, if it is set: called in the thread that sends */
+typedef void (*ctlr_acl_fn)(uint16_t handle, bool is_start, const uint8_t *data, uint16_t len);
+extern ctlr_acl_fn ctlr_on_acl;
+
+/* An L2CAP PDU from the peer, in one ACL packet */
+void ctlr_l2cap_rx(uint16_t handle, uint16_t cid, const void *pdu, size_t len);
+
+/* While held, the Controller does not report the packets of the Host as completed */
+void ctlr_hold_completed(bool is_held);
+
 /* While silent, the Controller does not respond to commands */
 void ctlr_set_silent(bool is_silent);
 

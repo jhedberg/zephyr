@@ -15,6 +15,10 @@ common:
 
 tests:
   bluetooth.host_async: {}
+  # The TX callbacks of connections do not run on the system workqueue
+  bluetooth.host_async.tx_notify_wq:
+    extra_configs:
+      - CONFIG_BT_CONN_TX_NOTIFY_WQ=y
   # Mesh does not compile for 64 bits
   bluetooth.host_async.mesh:
     platform_exclude: native_sim/native/64

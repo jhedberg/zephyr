@@ -12,4 +12,6 @@ target_sources(app PRIVATE
   src/core.c
   src/ctlr.c
   src/disconnect.c
+  src/l2cap.c
+  src/peer.c
 )

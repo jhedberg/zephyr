@@ -25,6 +25,7 @@
 
 #include "ctlr.h"
 #include "host/conn_internal.h"
+#include "host/l2cap_internal.h"
 
 #define DT_DRV_COMPAT zephyr_bt_hci_test
 
@@ -50,6 +51,7 @@ static K_FIFO_DEFINE(rx_fifo);
 
 static atomic_t unreported[CTLR_HANDLE_COUNT];
 static atomic_t error_cnt;
+static bool is_completed_held;
 static bool is_disconn_held;
 static bool is_silent;
 
@@ -63,6 +65,7 @@ static atomic_t is_send_blocked;
 struct ctlr_cmd_script ctlr_script;
 
 ctlr_cmd_fn ctlr_on_cmd;
+ctlr_acl_fn ctlr_on_acl;
 static struct net_buf *held_rsp;
 
 void *ctlr_evt_create(struct net_buf **buf, uint8_t evt, uint8_t len)
@@ -285,6 +288,7 @@ static void acl_handle(struct net_buf *acl)
 {
 	struct bt_hci_acl_hdr *hdr = net_buf_pull_mem(acl, sizeof(*hdr));
 	uint16_t handle = sys_le16_to_cpu(hdr->handle);
+	uint8_t flags = bt_acl_flags(handle);
 
 	handle = bt_acl_handle(handle);
 	if (handle == 0U || handle > CTLR_HANDLE_COUNT) {
@@ -299,7 +303,13 @@ static void acl_handle(struct net_buf *acl)
 	}
 
 	(void)atomic_inc(&unreported[handle - 1U]);
-	completed_report();
+	if (ctlr_on_acl != NULL) {
+		ctlr_on_acl(handle, bt_acl_flags_pb(flags) != BT_ACL_CONT, acl->data, acl->len);
+	}
+
+	if (!is_completed_held) {
+		completed_report();
+	}
 }
 
 static int driver_open(const struct device *hci)
@@ -414,6 +424,29 @@ void ctlr_disconn_failed(uint16_t handle, uint8_t status)
 	disconn_evt_send(handle, status, 0U);
 }
 
+void ctlr_l2cap_rx(uint16_t handle, uint16_t cid, const void *pdu, size_t len)
+{
+	struct net_buf *buf = bt_buf_get_rx(BT_BUF_ACL_IN, K_FOREVER);
+	struct bt_hci_acl_hdr *acl = net_buf_add(buf, sizeof(*acl));
+	struct bt_l2cap_hdr *hdr = net_buf_add(buf, sizeof(*hdr));
+
+	acl->handle = sys_cpu_to_le16(bt_acl_handle_pack(handle, BT_ACL_START));
+	acl->len = sys_cpu_to_le16((uint16_t)(sizeof(*hdr) + len));
+	hdr->len = sys_cpu_to_le16((uint16_t)len);
+	hdr->cid = sys_cpu_to_le16(cid);
+	(void)net_buf_add_mem(buf, pdu, len);
+
+	k_fifo_put(&rx_fifo, buf);
+}
+
+void ctlr_hold_completed(bool is_held)
+{
+	is_completed_held = is_held;
+	if (!is_held) {
+		completed_report();
+	}
+}
+
 void ctlr_hold_disconn(bool is_held)
 {
 	is_disconn_held = is_held;
@@ -450,6 +483,7 @@ void ctlr_reset(void)
 
 	ctlr_block_send(false);
 	ctlr_script = (struct ctlr_cmd_script){ 0 };
+	is_completed_held = false;
 	is_disconn_held = false;
 	is_silent = false;
 }

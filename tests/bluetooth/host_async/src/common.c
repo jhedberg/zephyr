@@ -19,6 +19,7 @@
 #include "common.h"
 #include "ctlr.h"
 #include "host/hci_core.h"
+#include "peer.h"
 
 struct test_conn_record test_conn_events;
 
@@ -127,6 +128,7 @@ void test_before(void *fixture)
 	ARG_UNUSED(fixture);
 
 	ctlr_reset();
+	peer_reset();
 	test_conn_events = (struct test_conn_record){ 0 };
 
 	zassert_ok(bt_enable(NULL));
