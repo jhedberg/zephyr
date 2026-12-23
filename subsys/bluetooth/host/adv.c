@@ -338,6 +338,17 @@ int bt_le_adv_set_enable_legacy(struct bt_le_ext_adv *adv, bool enable)
 	return 0;
 }
 
+static void ext_adv_enable_add(struct net_buf *buf, const struct bt_le_ext_adv *adv, bool enable,
+			       const struct bt_le_ext_adv_start_param *param)
+{
+	net_buf_add_u8(buf, enable ? BT_HCI_LE_ADV_ENABLE : BT_HCI_LE_ADV_DISABLE);
+	net_buf_add_u8(buf, 1);
+
+	net_buf_add_u8(buf, adv->handle);
+	net_buf_add_le16(buf, param ? param->timeout : 0);
+	net_buf_add_u8(buf, param ? param->num_events : 0);
+}
+
 int bt_le_adv_set_enable_ext(struct bt_le_ext_adv *adv,
 			 bool enable,
 			 const struct bt_le_ext_adv_start_param *param)
@@ -351,18 +362,7 @@ int bt_le_adv_set_enable_ext(struct bt_le_ext_adv *adv,
 		return -ENOBUFS;
 	}
 
-	if (enable) {
-		net_buf_add_u8(buf, BT_HCI_LE_ADV_ENABLE);
-	} else {
-		net_buf_add_u8(buf, BT_HCI_LE_ADV_DISABLE);
-	}
-
-	net_buf_add_u8(buf, 1);
-
-	net_buf_add_u8(buf, adv->handle);
-	net_buf_add_le16(buf, param ? param->timeout : 0);
-	net_buf_add_u8(buf, param ? param->num_events : 0);
-
+	ext_adv_enable_add(buf, adv, enable, param);
 	bt_hci_cmd_state_set_init(buf, &state, adv->flags, BT_ADV_ENABLED, enable);
 
 	err = bt_hci_cmd_send_sync(BT_HCI_OP_LE_SET_EXT_ADV_ENABLE, net_buf_take_plain(&buf), NULL);
@@ -1878,6 +1878,22 @@ BT_ASYNC_INNER_FN(bt_le_ext_adv_update_param)(
 	return le_ext_adv_param_set(adv, param, false);
 }
 
+/* Whether a set that is started gets a private address, unless it has one that is still valid.
+ *
+ * With privacy that is also asked for when the set holds a valid RPA: it then only restarts the RPA
+ * timer, which stops at a rotation while nothing uses an RPA.
+ */
+static bool ext_adv_start_has_private_addr(const struct bt_le_ext_adv *adv)
+{
+	if (atomic_test_bit(adv->flags, BT_ADV_USE_IDENTITY) ||
+	    (atomic_test_bit(adv->flags, BT_ADV_CONNECTABLE) && !IS_ENABLED(CONFIG_BT_PRIVACY))) {
+		return false;
+	}
+
+	return !atomic_test_bit(adv->flags, BT_ADV_RANDOM_ADDR_UPDATED) ||
+	       atomic_test_bit(adv->flags, BT_PER_ADV_ENABLED) || IS_ENABLED(CONFIG_BT_PRIVACY);
+}
+
 BT_ASYNC_INNER_FN(bt_le_ext_adv_start)(
 	struct bt_le_ext_adv *adv, const struct bt_le_ext_adv_start_param *param)
 {
@@ -1910,23 +1926,12 @@ BT_ASYNC_INNER_FN(bt_le_ext_adv_start)(
 	atomic_set_bit_to(adv->flags, BT_ADV_LIMITED, param &&
 			  (param->timeout > 0 || param->num_events > 0));
 
-	/* With privacy the call is needed also when the set holds a valid RPA: it then only
-	 * restarts the RPA timer, which stops at a rotation while nothing uses an RPA.
-	 */
-	if (atomic_test_bit(adv->flags, BT_ADV_CONNECTABLE)) {
-		if (IS_ENABLED(CONFIG_BT_PRIVACY) &&
-		    !atomic_test_bit(adv->flags, BT_ADV_USE_IDENTITY)) {
-			atomic_clear_bit(adv->flags, BT_ADV_RANDOM_ADDR_UPDATED);
-			err = bt_id_set_adv_private_addr(adv, adv->options);
-		}
-	} else {
-		if (!atomic_test_bit(adv->flags, BT_ADV_USE_IDENTITY) &&
-		    (!atomic_test_and_clear_bit(adv->flags, BT_ADV_RANDOM_ADDR_UPDATED) ||
-		     atomic_test_bit(adv->flags, BT_PER_ADV_ENABLED) ||
-		     IS_ENABLED(CONFIG_BT_PRIVACY))) {
-			err = bt_id_set_adv_private_addr(adv, adv->options);
-		}
+	if (ext_adv_start_has_private_addr(adv)) {
+		err = bt_id_set_adv_private_addr(adv, adv->options);
 	}
+
+	/* The next start takes another one */
+	atomic_clear_bit(adv->flags, BT_ADV_RANDOM_ADDR_UPDATED);
 
 	/* A Resolvable Tag generated for another address would let observers link the two
 	 * addresses.
