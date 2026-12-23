@@ -12,9 +12,41 @@
 
 #include <zephyr/sys/atomic.h>
 
-/* The peer of every connection, which takes what the Host sends */
+/* The peer of every connection: a GATT server that responds to each ATT request at once, with
+ * the same attributes on all connections, unless a test tells it otherwise. It takes everything
+ * else that the Host sends.
+ */
+
+/* It has one value that can be read, that of a characteristic */
+#define PEER_SVC_UUID    0xfff0U
+#define PEER_CHRC_UUID   0xfff1U
+#define PEER_VAL_HANDLE  0x0003U
+
+#define PEER_VAL_MAX 128U
+
 struct peer_state {
-	/* The PDUs of the Host: how many, and the last one with its L2CAP channel */
+	/* The value of the characteristic, zeroes and with the length of a short read at first */
+	uint8_t val[PEER_VAL_MAX];
+	size_t val_len;
+	/* ATT_MTU that the peer supports */
+	uint16_t mtu;
+
+	/* The requests got since peer_reset() */
+	atomic_t req_count;
+
+	/* The peer does not respond to requests, but keeps the last one of a connection for
+	 * peer_respond()
+	 */
+	bool is_held;
+	/* Responds with this error to all requests, if it is not 0 */
+	uint8_t err;
+	/* Sends this instead of the response to the next request, if the length is not 0 */
+	uint8_t raw_rsp[23];
+	uint8_t raw_rsp_len;
+
+	/* The PDUs of the Host that are not ATT requests: how many, and the last one with its
+	 * L2CAP channel
+	 */
 	atomic_t other_count;
 	uint16_t other_cid;
 	uint16_t other_len;
@@ -22,6 +54,11 @@ struct peer_state {
 };
 
 extern struct peer_state peer;
+
+/* Responds to the request that the peer has kept for the connection. Returns false if there is
+ * none: a response that nobody has asked for would make the Host disconnect.
+ */
+bool peer_respond(uint16_t handle);
 
 void peer_reset(void);
 

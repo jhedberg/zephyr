@@ -1,0 +1,668 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 Silicon Laboratories Inc.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+
+#include <zephyr/bluetooth/async.h>
+#include <zephyr/bluetooth/att.h>
+#include <zephyr/bluetooth/bluetooth.h>
+#include <zephyr/bluetooth/conn.h>
+#include <zephyr/bluetooth/gatt.h>
+#include <zephyr/bluetooth/hci_types.h>
+#include <zephyr/bluetooth/l2cap.h>
+#include <zephyr/bluetooth/uuid.h>
+#include <zephyr/kernel.h>
+#include <zephyr/net_buf.h>
+#include <zephyr/sys/atomic.h>
+#include <zephyr/sys/byteorder.h>
+#include <zephyr/sys/util.h>
+#include <zephyr/ztest.h>
+
+#include "common.h"
+#include "ctlr.h"
+#include "host/att_internal.h"
+#include "host/conn_internal.h"
+#include "host/l2cap_internal.h"
+#include "peer.h"
+
+/* Longer than a peer may take to respond to an ATT request */
+#define PAST_ATT_TIMEOUT K_SECONDS(31)
+
+/* A value that takes several requests with the default ATT_MTU */
+#define LONG_LEN 50U
+
+/* An enhanced bearer of the peer */
+#define EATT_CID 0x0041U
+#define EATT_MTU BT_L2CAP_ECRED_MIN_MTU
+
+static struct bt_conn *conn;
+
+/* What the callbacks were told */
+static uint8_t data[PEER_VAL_MAX];
+static size_t data_len;
+static unsigned int data_cnt;
+/* Told the end or an error, or invoked at all if it should not be */
+static unsigned int unexpected_cnt;
+
+static uint8_t iter;
+static void (*in_data)(void);
+
+static void gatt_before(void *fixture)
+{
+	data_len = 0U;
+	data_cnt = 0U;
+	unexpected_cnt = 0U;
+	iter = BT_GATT_ITER_CONTINUE;
+	in_data = NULL;
+
+	test_before(fixture);
+	conn = test_connect(0U);
+}
+
+static void gatt_after(void *fixture)
+{
+	test_after(fixture);
+	bt_conn_drop(&conn);
+	zexpect_equal(unexpected_cnt, 0U, "A callback was told more than data");
+}
+
+static uint8_t read_func(struct bt_conn *c, uint8_t err, struct bt_gatt_read_params *params,
+			 const void *buf, uint16_t len)
+{
+	if (c != conn || err != 0U || buf == NULL) {
+		unexpected_cnt++;
+		return BT_GATT_ITER_STOP;
+	}
+
+	data_cnt++;
+	if (data_len + len <= sizeof(data)) {
+		(void)memcpy(&data[data_len], buf, len);
+		data_len += len;
+	}
+
+	if (in_data != NULL) {
+		in_data();
+	}
+
+	return iter;
+}
+
+static struct bt_gatt_read_params read_params(void)
+{
+	return (struct bt_gatt_read_params){
+		.func = read_func,
+		.handle_count = 1U,
+		.single.handle = PEER_VAL_HANDLE,
+	};
+}
+
+static void long_value(void)
+{
+	peer.val_len = LONG_LEN;
+	for (size_t i = 0U; i < LONG_LEN; i++) {
+		peer.val[i] = (uint8_t)i;
+	}
+}
+
+static ZTEST(async_gatt, test_read)
+{
+	struct bt_gatt_read_params params = read_params();
+	struct test_op op;
+
+	test_op_init(&op);
+	peer.val[0] = 0x5aU;
+
+	zassert_ok(bt_gatt_read_async(conn, &params, &op.op));
+	zexpect_equal(test_op_wait(&op), 0);
+	zexpect_equal(data_cnt, 1U);
+	zexpect_equal(data_len, 4U);
+	zexpect_equal(data[0], 0x5aU);
+	zexpect_true(op.is_in_host);
+}
+
+static ZTEST(async_gatt, test_read_long)
+{
+	struct bt_gatt_read_params params = read_params();
+	struct test_op op;
+
+	test_op_init(&op);
+	long_value();
+
+	zassert_ok(bt_gatt_read_async(conn, &params, &op.op));
+	zexpect_equal(test_op_wait(&op), 0);
+	zexpect_equal(data_cnt, 3U);
+	zexpect_equal(data_len, LONG_LEN);
+	zexpect_mem_equal(data, peer.val, LONG_LEN);
+}
+
+static ZTEST(async_gatt, test_read_stop)
+{
+	struct bt_gatt_read_params params = read_params();
+	struct test_op op;
+
+	test_op_init(&op);
+	long_value();
+	iter = BT_GATT_ITER_STOP;
+
+	zassert_ok(bt_gatt_read_async(conn, &params, &op.op));
+	zexpect_equal(test_op_wait(&op), 0);
+	zexpect_equal(data_cnt, 1U);
+	test_settle();
+	zexpect_equal(atomic_get(&peer.req_count), 1);
+}
+
+static ZTEST(async_gatt, test_read_by_uuid)
+{
+	struct bt_gatt_read_params params = {
+		.func = read_func,
+		.by_uuid = {
+			.start_handle = BT_ATT_FIRST_ATTRIBUTE_HANDLE,
+			.end_handle = BT_ATT_LAST_ATTRIBUTE_HANDLE,
+			.uuid = BT_UUID_DECLARE_16(PEER_CHRC_UUID),
+		},
+	};
+	struct test_op op;
+
+	test_op_init(&op);
+
+	/* The peer ends the read with an error response, after the last value */
+	zassert_ok(bt_gatt_read_async(conn, &params, &op.op));
+	zexpect_equal(test_op_wait(&op), 0);
+	zexpect_equal(data_cnt, 1U);
+	zexpect_equal(atomic_get(&peer.req_count), 2);
+
+	/* Nothing to read at all */
+	params.by_uuid.start_handle = BT_ATT_FIRST_ATTRIBUTE_HANDLE;
+	params.by_uuid.uuid = BT_UUID_DECLARE_16(PEER_SVC_UUID);
+	zassert_ok(bt_gatt_read_async(conn, &params, &op.op));
+	zexpect_equal(test_op_wait(&op), BT_ATT_ERR_ATTRIBUTE_NOT_FOUND);
+	zexpect_equal(data_cnt, 1U);
+}
+
+static ZTEST(async_gatt, test_errors)
+{
+	struct bt_gatt_read_params params = read_params();
+	struct test_op op;
+
+	test_op_init(&op);
+
+	/* An error of the peer is positive, whatever its value */
+	peer.err = BT_ATT_ERR_READ_NOT_PERMITTED;
+	zassert_ok(bt_gatt_read_async(conn, &params, &op.op));
+	zexpect_equal(test_op_wait(&op), BT_ATT_ERR_READ_NOT_PERMITTED);
+	peer.err = 0xffU;
+	zassert_ok(bt_gatt_read_async(conn, &params, &op.op));
+	zexpect_equal(test_op_wait(&op), 0xff);
+	peer.err = 0U;
+
+	/* A response that is malformed is not an error that the peer has sent */
+	params = (struct bt_gatt_read_params){
+		.func = read_func,
+		.by_uuid = {
+			.start_handle = BT_ATT_FIRST_ATTRIBUTE_HANDLE,
+			.end_handle = BT_ATT_LAST_ATTRIBUTE_HANDLE,
+			.uuid = BT_UUID_DECLARE_16(PEER_CHRC_UUID),
+		},
+	};
+	/* Read By Type Response with a value of the attribute handle 0 */
+	(void)memcpy(peer.raw_rsp, (const uint8_t[]){0x09U, 0x04U, 0x00U, 0x00U, 0x01U, 0x02U}, 6U);
+	peer.raw_rsp_len = 6U;
+	zassert_ok(bt_gatt_read_async(conn, &params, &op.op));
+	zexpect_equal(test_op_wait(&op), -EBADMSG);
+	zexpect_equal(data_cnt, 0U);
+}
+
+static ZTEST(async_gatt, test_timeout)
+{
+	struct bt_gatt_read_params params = read_params();
+	struct bt_gatt_read_params second_params = read_params();
+	struct test_op op, second;
+
+	test_op_init(&op);
+	test_op_init(&second);
+	peer.is_held = true;
+
+	zassert_ok(bt_gatt_read_async(conn, &params, &op.op));
+	zassert_ok(bt_gatt_read_async(conn, &second_params, &second.op));
+	k_sleep(PAST_ATT_TIMEOUT);
+
+	zexpect_equal(op.count, 1U);
+	zexpect_equal(op.result, -ETIMEDOUT);
+	/* The Host has given up the connection for that */
+	zexpect_equal(second.count, 1U);
+	zexpect_equal(second.result, -ENOTCONN);
+	zexpect_equal(test_conn_events.disconnected, 1U);
+	zexpect_true(second.seq < test_conn_events.disconnected_seq);
+	zexpect_equal(atomic_get(&peer.req_count), 1);
+}
+
+/* More requests than the pools of the Host have room for */
+#define MANY (CONFIG_BT_ATT_TX_COUNT * 3)
+
+static ZTEST(async_gatt, test_many_from_one_thread)
+{
+	static struct bt_gatt_read_params params[MANY];
+	static struct test_op ops[MANY];
+
+	/* The peer responds only when all of them have been accepted */
+	peer.is_held = true;
+	ARRAY_FOR_EACH(ops, i) {
+		test_op_init(&ops[i]);
+		params[i] = read_params();
+		zassert_ok(bt_gatt_read_async(conn, &params[i], &ops[i].op));
+	}
+
+	test_settle();
+	zexpect_equal(atomic_get(&peer.req_count), 1);
+	peer.is_held = false;
+	zexpect_true(peer_respond(CTLR_HANDLE(0)));
+
+	ARRAY_FOR_EACH(ops, i) {
+		zexpect_equal(test_op_wait(&ops[i]), 0);
+		zexpect_true(i == 0U || ops[i - 1U].seq < ops[i].seq, "Out of order at %zu", i);
+	}
+
+	zexpect_equal(data_cnt, MANY);
+}
+
+static void sync_read_done(struct bt_conn *c, uint8_t err, struct bt_gatt_write_params *params)
+{
+}
+
+static ZTEST(async_gatt, test_buffers_held_by_sync_requests)
+{
+	static struct bt_gatt_write_params writes[CONFIG_BT_ATT_TX_COUNT];
+	struct bt_gatt_read_params params = read_params();
+	const uint8_t value = 0U;
+	struct test_op op;
+
+	test_op_init(&op);
+
+	/* The operation is queued ahead of synchronous requests that have all the buffers: they are
+	 * sent first, or none of them ever is
+	 */
+	peer.is_held = true;
+	ARRAY_FOR_EACH(writes, i) {
+		writes[i] = (struct bt_gatt_write_params){
+			.func = sync_read_done,
+			.handle = PEER_VAL_HANDLE,
+			.data = &value,
+			.length = sizeof(value),
+		};
+	}
+
+	for (size_t i = 0U; i < ARRAY_SIZE(writes) - 1U; i++) {
+		zassert_ok(bt_gatt_write(conn, &writes[i]));
+	}
+
+	zassert_ok(bt_gatt_read_async(conn, &params, &op.op));
+	test_settle();
+	zassert_ok(bt_gatt_write(conn, &writes[ARRAY_SIZE(writes) - 1U]));
+	peer.is_held = false;
+	zexpect_true(peer_respond(CTLR_HANDLE(0)));
+	zexpect_equal(test_op_wait(&op), 0);
+	test_settle();
+	zexpect_equal(atomic_get(&peer.req_count), CONFIG_BT_ATT_TX_COUNT + 1);
+}
+
+static ZTEST(async_gatt, test_same_params)
+{
+	struct bt_gatt_read_params params = read_params();
+	struct test_op a, b;
+
+	test_op_init(&a);
+	test_op_init(&b);
+	peer.is_held = true;
+
+	zassert_ok(bt_gatt_read_async(conn, &params, &a.op));
+	zexpect_equal(bt_gatt_read_async(conn, &params, &b.op), -EBUSY);
+	zexpect_equal(bt_gatt_read(conn, &params), -EBUSY);
+	test_settle();
+	zexpect_true(peer_respond(CTLR_HANDLE(0)));
+	zexpect_equal(test_op_wait(&a), 0);
+}
+
+static ZTEST(async_gatt, test_cancel_queued)
+{
+	struct bt_gatt_read_params params[3] = {read_params(), read_params(), read_params()};
+	struct test_op ops[3];
+
+	ARRAY_FOR_EACH(ops, i) {
+		test_op_init(&ops[i]);
+	}
+
+	peer.is_held = true;
+	ARRAY_FOR_EACH(ops, i) {
+		zassert_ok(bt_gatt_read_async(conn, &params[i], &ops[i].op));
+	}
+
+	/* The first one waits for its response, the others wait for the bearer */
+	test_settle();
+	bt_async_cancel(&ops[1].op);
+	zexpect_equal(test_op_wait(&ops[1]), -ECANCELED);
+
+	zexpect_true(peer_respond(CTLR_HANDLE(0)));
+	zexpect_equal(test_op_wait(&ops[0]), 0);
+	zexpect_true(peer_respond(CTLR_HANDLE(0)));
+	zexpect_equal(test_op_wait(&ops[2]), 0);
+	zexpect_equal(atomic_get(&peer.req_count), 2);
+	zexpect_equal(data_cnt, 2U);
+}
+
+static ZTEST(async_gatt, test_cancel_sent)
+{
+	struct bt_gatt_read_params params = read_params();
+	struct test_op op;
+
+	test_op_init(&op);
+	peer.is_held = true;
+
+	/* A read has no effect on the peer, so it can be given up. The late response is not taken
+	 * for that of the next request.
+	 */
+	zassert_ok(bt_gatt_read_async(conn, &params, &op.op));
+	test_settle();
+	bt_async_cancel(&op.op);
+	zexpect_equal(test_op_wait(&op), -ECANCELED);
+	zassert_ok(bt_gatt_read_async(conn, &params, &op.op));
+	test_settle();
+	zexpect_equal(atomic_get(&peer.req_count), 1);
+	zexpect_true(peer_respond(CTLR_HANDLE(0)));
+	test_settle();
+	zexpect_equal(data_cnt, 0U);
+	zexpect_equal(op.count, 1U);
+	zexpect_true(peer_respond(CTLR_HANDLE(0)));
+	zexpect_equal(test_op_wait(&op), 0);
+	zexpect_equal(data_cnt, 1U);
+}
+
+static ZTEST(async_gatt, test_security_needed)
+{
+	struct bt_gatt_read_params params[2] = {read_params(), read_params()};
+	struct test_op ops[2];
+
+	if (!IS_ENABLED(CONFIG_BT_ATT_RETRY_ON_SEC_ERR)) {
+		ztest_test_skip();
+	}
+
+	/* The Host asks for a higher security level and keeps the request for a second try, which
+	 * can be cancelled: the peer has not done anything
+	 */
+	test_op_init(&ops[0]);
+	test_op_init(&ops[1]);
+	peer.err = BT_ATT_ERR_AUTHENTICATION;
+	zassert_ok(bt_gatt_read_async(conn, &params[0], &ops[0].op));
+	zassert_ok(bt_gatt_read_async(conn, &params[1], &ops[1].op));
+	test_settle();
+	zexpect_equal(ops[0].count, 0U);
+	zexpect_equal(atomic_get(&peer.req_count), 1);
+
+	peer.err = 0U;
+	bt_async_cancel(&ops[0].op);
+	zexpect_equal(test_op_wait(&ops[0]), -ECANCELED);
+	zexpect_equal(test_op_wait(&ops[1]), 0);
+	zexpect_equal(atomic_get(&peer.req_count), 2);
+}
+
+static struct bt_async_op *op_to_cancel;
+
+static void cancel_in_data(void)
+{
+	bt_async_cancel(op_to_cancel);
+}
+
+static ZTEST(async_gatt, test_cancel_in_data_callback)
+{
+	struct bt_gatt_read_params params = read_params();
+	struct test_op op;
+
+	test_op_init(&op);
+	long_value();
+	op_to_cancel = &op.op;
+	in_data = cancel_in_data;
+
+	zassert_ok(bt_gatt_read_async(conn, &params, &op.op));
+	zexpect_equal(test_op_wait(&op), -ECANCELED);
+	test_settle();
+	zexpect_equal(data_cnt, 1U);
+	zexpect_equal(atomic_get(&peer.req_count), 1);
+}
+
+static ZTEST(async_gatt, test_disconnected)
+{
+	struct bt_gatt_read_params params[3] = {read_params(), read_params(), read_params()};
+	struct test_op ops[3], late;
+
+	ARRAY_FOR_EACH(ops, i) {
+		test_op_init(&ops[i]);
+	}
+	test_op_init(&late);
+	peer.is_held = true;
+
+	/* One with the peer, and two that wait for the bearer */
+	zassert_ok(bt_gatt_read_async(conn, &params[0], &ops[0].op));
+	zassert_ok(bt_gatt_read_async(conn, &params[1], &ops[1].op));
+	zassert_ok(bt_gatt_read_async(conn, &params[2], &ops[2].op));
+	test_settle();
+
+	ctlr_disconn_complete(CTLR_HANDLE(0), BT_HCI_ERR_CONN_TIMEOUT);
+	test_settle();
+	zassert_equal(test_conn_events.disconnected, 1U);
+
+	ARRAY_FOR_EACH(ops, i) {
+		zexpect_equal(ops[i].count, 1U);
+		zexpect_equal(ops[i].result, -ENOTCONN);
+		zexpect_true(ops[i].seq < test_conn_events.disconnected_seq);
+	}
+
+	/* The connection is not there any more, but its object is */
+	zassert_ok(bt_gatt_read_async(conn, &params[0], &late.op));
+	zexpect_equal(test_op_wait(&late), -ENOTCONN);
+}
+
+static int disconnect(struct test_op *op)
+{
+	return bt_conn_disconnect_async(conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN, &op->op);
+}
+
+static struct test_op after_ops[3];
+
+static void after_next(struct test_op *op)
+{
+	static struct bt_gatt_read_params read;
+
+	if (op == &after_ops[0]) {
+		read = read_params();
+		zexpect_ok(bt_gatt_read_async(conn, &read, &after_ops[1].op));
+	} else if (op == &after_ops[1]) {
+		zexpect_ok(disconnect(&after_ops[2]));
+	} else {
+		/* The last one */
+	}
+}
+
+/* A completion callback goes on with the next operation, and the connection is gone. All of them
+ * complete before the application is told that, and can release the memory that they are in.
+ */
+static ZTEST(async_gatt, test_submit_when_disconnected)
+{
+	struct bt_gatt_read_params read = read_params();
+
+	ARRAY_FOR_EACH_PTR(after_ops, op) {
+		test_op_init(op);
+		op->then = after_next;
+	}
+
+	peer.is_held = true;
+	zassert_ok(bt_gatt_read_async(conn, &read, &after_ops[0].op));
+	test_settle();
+	ctlr_disconn_complete(CTLR_HANDLE(0), BT_HCI_ERR_CONN_TIMEOUT);
+	test_settle();
+	zassert_equal(test_conn_events.disconnected, 1U);
+
+	zexpect_equal(after_ops[0].result, -ENOTCONN);
+	zexpect_equal(after_ops[1].result, -ENOTCONN);
+	zexpect_equal(after_ops[2].result, 0);
+	ARRAY_FOR_EACH(after_ops, i) {
+		zexpect_equal(after_ops[i].count, 1U, "Operation %zu", i);
+		zexpect_true(after_ops[i].seq < test_conn_events.disconnected_seq, "Operation %zu",
+			     i);
+	}
+}
+
+/* The parameters are those of an operation: every synchronous function refuses them, and changes
+ * nothing. Here the request waits for the bearer, so there is something to change.
+ */
+static ZTEST(async_gatt, test_params_of_operation)
+{
+	struct bt_gatt_read_params params = read_params();
+	struct bt_gatt_read_params read = read_params();
+	struct test_op first, op, second;
+
+	test_op_init(&first);
+	test_op_init(&op);
+	test_op_init(&second);
+	peer.is_held = true;
+
+	zassert_ok(bt_gatt_read_async(conn, &read, &first.op));
+	zassert_ok(bt_gatt_read_async(conn, &params, &op.op));
+	test_settle();
+
+	bt_gatt_cancel(conn, &params);
+	zexpect_equal(bt_gatt_read(conn, &params), -EBUSY);
+
+	/* Nor can another operation have them */
+	zexpect_equal(bt_gatt_read_async(conn, &params, &second.op), -EBUSY);
+
+	peer.is_held = false;
+	zexpect_true(peer_respond(CTLR_HANDLE(0)));
+	zexpect_equal(test_op_wait(&first), 0);
+	zexpect_equal(test_op_wait(&op), 0);
+	zexpect_equal(second.count, 0U);
+	zexpect_equal(data_cnt, 2U);
+}
+
+static uint8_t sync_read_func(struct bt_conn *c, uint8_t err, struct bt_gatt_read_params *params,
+			      const void *buf, uint16_t len)
+{
+	data_cnt += (buf != NULL) ? 1U : 0U;
+
+	return BT_GATT_ITER_CONTINUE;
+}
+
+/* The other way round: a synchronous procedure uses the parameters, and goes on with them. The
+ * operation does not become the one that the response is for.
+ */
+static ZTEST(async_gatt, test_params_of_sync_procedure)
+{
+	struct bt_gatt_read_params read = read_params();
+	struct test_op op;
+
+	test_op_init(&op);
+	read.func = sync_read_func;
+	peer.is_held = true;
+
+	zassert_ok(bt_gatt_read(conn, &read));
+	zassert_ok(bt_gatt_read_async(conn, &read, &op.op));
+	zexpect_equal(test_op_wait(&op), -EBUSY);
+	(void)memset(&op, 0xa5, sizeof(op));
+	zexpect_true(peer_respond(CTLR_HANDLE(0)));
+	test_settle();
+	zexpect_equal(data_cnt, 1U);
+}
+
+static ZTEST(async_gatt, test_no_connection_object)
+{
+	struct bt_gatt_read_params params = read_params();
+	struct test_op op;
+
+	test_op_init(&op);
+	zexpect_equal(bt_gatt_read_async(NULL, &params, &op.op), -EINVAL);
+	zexpect_equal(bt_conn_disconnect_async(NULL, BT_HCI_ERR_REMOTE_USER_TERM_CONN, &op.op),
+		      -EINVAL);
+}
+
+/* The peer connects an enhanced bearer, which gets requests before the other one. It is no part of
+ * what peer.c knows. Returns the CID that the Host has for it.
+ */
+static uint16_t eatt_up(void)
+{
+	const struct {
+		struct bt_l2cap_sig_hdr hdr;
+		uint16_t psm;
+		uint16_t mtu;
+		uint16_t mps;
+		uint16_t credits;
+		uint16_t scid;
+	} __packed pdu = {
+		.hdr = {
+			.code = BT_L2CAP_ECRED_CONN_REQ,
+			.ident = 1U,
+			.len = sys_cpu_to_le16(sizeof(pdu) - sizeof(pdu.hdr)),
+		},
+		.psm = sys_cpu_to_le16(BT_EATT_PSM),
+		.mtu = sys_cpu_to_le16(EATT_MTU),
+		/* An SDU with the largest ATT PDU in one packet */
+		.mps = sys_cpu_to_le16(EATT_MTU + BT_L2CAP_SDU_HDR_SIZE),
+		.credits = sys_cpu_to_le16(10U),
+		.scid = sys_cpu_to_le16(EATT_CID),
+	};
+
+	/* It needs an encrypted connection */
+	conn->sec_level = BT_SECURITY_L2;
+	ctlr_l2cap_rx(CTLR_HANDLE(0), BT_L2CAP_CID_LE_SIG, &pdu, sizeof(pdu));
+	test_settle();
+	zassert_equal(atomic_clear(&peer.other_count), 1);
+
+	return BT_L2CAP_LE_CHAN(bt_l2cap_le_lookup_tx_cid(conn, EATT_CID))->rx.cid;
+}
+
+/* The unenhanced bearer goes before the connection does. A cancel takes the requests back from ATT
+ * then as well, so that nothing uses the operations when the connection goes.
+ */
+static ZTEST(async_gatt, test_cancel_without_unenhanced_bearer)
+{
+	static const uint8_t unexpected = BT_ATT_OP_WRITE_RSP;
+	struct bt_gatt_read_params params[3];
+	struct test_op ops[3];
+
+	Z_TEST_SKIP_IFNDEF(CONFIG_BT_EATT);
+
+	(void)eatt_up();
+	peer.is_held = true;
+	ctlr_hold_disconn(true);
+
+	/* One for each bearer, and one that waits */
+	ARRAY_FOR_EACH(ops, i) {
+		test_op_init(&ops[i]);
+		params[i] = read_params();
+		zassert_ok(bt_gatt_read_async(conn, &params[i], &ops[i].op));
+	}
+
+	test_settle();
+	zassert_equal(peer.other_cid, EATT_CID);
+	zassert_equal(atomic_get(&peer.req_count), 1);
+
+	ctlr_l2cap_rx(CTLR_HANDLE(0), BT_L2CAP_CID_ATT, &unexpected, sizeof(unexpected));
+	test_settle();
+	zexpect_equal(ops[0].count, 0U);
+	zexpect_equal(ops[1].count, 1U);
+	zexpect_equal(ops[2].count, 0U);
+
+	bt_async_cancel(&ops[0].op);
+	bt_async_cancel(&ops[2].op);
+	zexpect_equal(test_op_wait(&ops[0]), -ECANCELED);
+	zexpect_equal(test_op_wait(&ops[2]), -ECANCELED);
+	(void)memset(ops, 0xa5, sizeof(ops));
+
+	ctlr_disconn_complete(CTLR_HANDLE(0), BT_HCI_ERR_LOCALHOST_TERM_CONN);
+	test_settle();
+	zexpect_equal(test_conn_events.disconnected, 1U);
+}
+
+ZTEST_SUITE(async_gatt, NULL, NULL, gatt_before, gatt_after, NULL);

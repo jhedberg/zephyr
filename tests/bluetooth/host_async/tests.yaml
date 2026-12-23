@@ -19,6 +19,10 @@ tests:
   bluetooth.host_async.tx_notify_wq:
     extra_configs:
       - CONFIG_BT_CONN_TX_NOTIFY_WQ=y
+  # As many connections as a gateway has, with several operations in progress on each
+  bluetooth.host_async.connections:
+    extra_configs:
+      - CONFIG_BT_MAX_CONN=20
   # Mesh does not compile for 64 bits
   bluetooth.host_async.mesh:
     platform_exclude: native_sim/native/64
@@ -26,6 +30,15 @@ tests:
       - CONFIG_BT_OBSERVER=y
       - CONFIG_BT_MESH=y
       - CONFIG_BT_EXT_ADV=n
+  # An enhanced ATT bearer next to the other one, with buffers for its ATT_MTU
+  bluetooth.host_async.eatt:
+    extra_configs:
+      - CONFIG_BT_L2CAP_ECRED=y
+      - CONFIG_BT_EATT=y
+      - CONFIG_BT_EATT_MAX=1
+      - CONFIG_BT_EATT_AUTO_CONNECT=n
+      - CONFIG_BT_BUF_ACL_RX_SIZE=100
+      - CONFIG_BT_L2CAP_TX_MTU=96
   bluetooth.host_async.build.central:
     build_only: true
     extra_configs:
