@@ -1577,7 +1577,11 @@ static int cmd_op_continue(struct bt_hci_cmd_op *op)
 
 	key = k_spin_lock(&bt_dev.cmd_lock);
 
-	op->step++;
+	/* A step that repeats goes on until its encoder has nothing to send */
+	if ((seq->steps[op->step].flags & BT_HCI_CMD_STEP_REPEAT) == 0U) {
+		op->step++;
+	}
+
 	if (op->step >= seq->num_steps) {
 		k_spin_unlock(&bt_dev.cmd_lock, key);
 		return 1;

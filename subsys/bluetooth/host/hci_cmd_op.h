@@ -174,6 +174,16 @@ struct bt_hci_cmd_op {
  */
 #define BT_HCI_CMD_STEP_OPTIONAL BIT(0)
 
+/** @brief Flag of a step that sends its command as often as it needs.
+ *
+ *  For something that is there several times, such as the advertising sets.
+ *  After the response to its command, the step is encoded again, and the
+ *  sequence goes on with the next step when the encoder returns
+ *  BT_HCI_CMD_SKIP. The encoder has to come to that point by itself, also
+ *  when the controller refuses the command of a step that is optional too.
+ */
+#define BT_HCI_CMD_STEP_REPEAT BIT(1)
+
 /** @brief One command of a sequence, see struct bt_hci_cmd_seq. */
 struct bt_hci_cmd_step {
 	/** Command OpCode */
@@ -184,7 +194,7 @@ struct bt_hci_cmd_step {
 	 *  handler is not called.
 	 */
 	uint8_t rp_len;
-	/** BT_HCI_CMD_STEP_OPTIONAL, or 0 */
+	/** BT_HCI_CMD_STEP_OPTIONAL and BT_HCI_CMD_STEP_REPEAT, or 0 */
 	uint8_t flags;
 	/** Parameter encoder, or NULL for a command without parameters. It
 	 *  may also return BT_HCI_CMD_SKIP, without having added anything,
