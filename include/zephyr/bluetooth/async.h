@@ -75,7 +75,8 @@
  * operations: their commands can mix, as those of two synchronous functions in two threads.
  *
  * While an operation has borrowed the parameters of a GATT procedure, all other functions refuse
- * them with -EBUSY. An operation completes with -EBUSY if a synchronous procedure is using them.
+ * them with -EBUSY. An operation completes with -EBUSY if a synchronous procedure is using them, or
+ * with -EALREADY if it is to subscribe with them.
  * The same holds for a synchronous write and an operation that writes, on one connection and in
  * several parts each: the later one is refused, or completes, with -EBUSY.
  *
@@ -104,11 +105,15 @@
  * Controller in the same image, something of the old run can still come after the next one has
  * started. The callbacks that are part of a procedure always come before its completion: those for
  * the data of a read and a discovery, and bt_gatt_cb.att_mtu_updated, also for the ATT_MTU that a
- * new connection starts with.
+ * new connection starts with. Notifications can come before and after the completion of a
+ * subscribe.
  *
  * All operations of a connection complete before its bt_conn_cb.disconnected callback, also those
  * that completion callbacks submit when it is gone: the application can release there the memory
- * that they are in. That is not so for one that another thread submits at that time, such as a work
+ * that they are in, and what they have borrowed. The parameters of a subscription are different, as
+ * those to a bonded peer stay with the Host, see bt_gatt_subscribe_async().
+ *
+ * That is not so for an operation that another thread submits at that time, such as a work
  * item or the main thread, which can complete after the callback. An application that releases its
  * operations in the callback makes sure that there is no such thread. As the Host waits for the
  * last operation, a completion callback must not answer every completion, whatever the result is,

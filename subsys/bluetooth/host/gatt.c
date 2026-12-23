@@ -3247,6 +3247,8 @@ enum gatt_async_kind {
 	/* In one request, whatever the ATT_MTU is, and one that may take several */
 	GATT_ASYNC_WRITE,
 	GATT_ASYNC_WRITE_LONG,
+	GATT_ASYNC_SUBSCRIBE,
+	GATT_ASYNC_UNSUBSCRIBE,
 };
 
 struct gatt_async_args {
@@ -3278,6 +3280,13 @@ BT_ASYNC_ARGS_CHECK(struct gatt_async_args);
  * next one that may need it waits.
  */
 #define GATT_ASYNC_LONG    BIT(3)
+/* The application has stopped the subscription before the peer has responded to it */
+#define GATT_ASYNC_STOPPED BIT(4)
+/* A subscribe or an unsubscribe, and which of the two: the next one of them waits, as it may be
+ * about the same descriptor
+ */
+#define GATT_ASYNC_CCC     BIT(5)
+#define GATT_ASYNC_UNSUB   BIT(6)
 
 static void gatt_async_abort(struct bt_async_op *op, int err);
 static const struct bt_async_proc gatt_async_proc;
@@ -3340,9 +3349,10 @@ static int gatt_async_req_send(struct bt_async_op *op, bt_att_func_t func,
 	__ASSERT_NO_MSG(req->func == NULL);
 
 	/* Between two requests of a procedure. An Execute Write Request is what ends one that
-	 * has been cancelled.
+	 * has been cancelled, and a subscription that has been stopped is taken back.
 	 */
-	if (bt_async_is_cancelled(op) && att_op != BT_ATT_OP_EXEC_WRITE_REQ) {
+	if (bt_async_is_cancelled(op) && att_op != BT_ATT_OP_EXEC_WRITE_REQ &&
+	    (op->_priv.step & GATT_ASYNC_STOPPED) == 0U) {
 		return -ECANCELED;
 	}
 
@@ -3394,6 +3404,10 @@ static int BT_ASYNC_INNER(bt_gatt_read)(struct bt_conn *conn,
 					struct bt_gatt_read_params *params);
 static int BT_ASYNC_INNER(bt_gatt_write)(struct bt_conn *conn,
 					 struct bt_gatt_write_params *params);
+static int BT_ASYNC_INNER(bt_gatt_subscribe)(struct bt_conn *conn,
+					     struct bt_gatt_subscribe_params *params);
+static int BT_ASYNC_INNER(bt_gatt_unsubscribe)(struct bt_conn *conn,
+					       struct bt_gatt_subscribe_params *params);
 #else
 /* A procedure that is not asynchronous. These and the ones below are macros so that they leave
  * nothing behind.
@@ -4584,6 +4598,35 @@ static bool check_subscribe_security_level(struct bt_conn *conn,
 	return true;
 }
 
+#if defined(CONFIG_BT_ASYNC_API)
+static bool gatt_async_will_unsubscribe(struct bt_async_op *op, const void *params)
+{
+	return gatt_async_has_match(op, params) && (op->_priv.step & GATT_ASYNC_STARTED) == 0U &&
+	       BT_ASYNC_ARGS(op, struct gatt_async_args)->kind == GATT_ASYNC_UNSUBSCRIBE;
+}
+
+/* The application wants no more notifications, but an operation has the parameters: one that is
+ * about to subscribe goes on until it has taken that back, see gatt_async_subscribe_stopped(), and
+ * one that is to unsubscribe does so when it has its turn. Returns false if there is none.
+ */
+static bool gatt_async_subscribe_stop(struct bt_conn *conn, struct gatt_sub *sub,
+				      struct bt_gatt_subscribe_params *params)
+{
+	struct bt_async_op *op = gatt_async_op(conn, params);
+
+	if (op == NULL) {
+		return bt_async_any(gatt_async_will_unsubscribe, params);
+	}
+
+	op->_priv.step |= GATT_ASYNC_STOPPED;
+	(void)sys_slist_find_and_remove(&sub->list, &params->node);
+
+	return true;
+}
+#else
+#define gatt_async_subscribe_stop(_conn, _sub, _params) false
+#endif /* CONFIG_BT_ASYNC_API */
+
 static void call_notify_cb_and_maybe_unsubscribe(struct bt_conn *conn, struct gatt_sub *sub,
 						 uint16_t handle, const void *data, uint16_t length)
 {
@@ -4605,8 +4648,9 @@ static void call_notify_cb_and_maybe_unsubscribe(struct bt_conn *conn, struct ga
 		}
 
 		if (check_subscribe_security_level(conn, params)) {
-			if (params->notify(conn, params, data, length) == BT_GATT_ITER_STOP) {
-				err = bt_gatt_unsubscribe(conn, params);
+			if (params->notify(conn, params, data, length) == BT_GATT_ITER_STOP &&
+			    !gatt_async_subscribe_stop(conn, sub, params)) {
+				err = BT_ASYNC_INNER(bt_gatt_unsubscribe)(conn, params);
 				if (err != 0) {
 					LOG_WRN("Failed to unsubscribe (err %d)", err);
 				}
@@ -4804,6 +4848,120 @@ int bt_gatt_exchange_mtu(struct bt_conn *conn,
 }
 
 #if defined(CONFIG_BT_ASYNC_API)
+static int gatt_write_ccc(struct bt_conn *conn, struct bt_gatt_subscribe_params *params,
+			  bt_att_func_t rsp);
+static void gatt_write_ccc_rsp(struct bt_conn *conn, int err, const void *pdu, uint16_t length,
+			       void *user_data);
+
+/* An asynchronous subscribe or unsubscribe has come to its end */
+static void gatt_async_subscribe_end(struct bt_conn *conn, struct bt_gatt_subscribe_params *params,
+				     struct bt_async_op *op, int err)
+{
+	bt_async_pin(op);
+
+	if ((op->_priv.step & GATT_ASYNC_UNSUB) != 0U) {
+		/* bt_gatt_unsubscribe() has removed the subscription, whatever the peer has
+		 * responded. The application is told before the operation completes.
+		 */
+		params->notify(conn, params, NULL, 0U);
+	} else if (err != 0 || params->value == 0U) {
+		struct gatt_sub *sub = gatt_sub_find(conn);
+
+		/* The subscription was added when the CCC value was sent, but has never been
+		 * established for the application: only the result tells. bt_unpair() has cleared
+		 * the value, and has told the application of that.
+		 */
+		if (sub != NULL) {
+			(void)sys_slist_find_and_remove(&sub->list, &params->node);
+			if (gatt_sub_is_empty(sub)) {
+				gatt_sub_free(sub);
+			}
+		}
+
+		err = (err != 0) ? err : -ECANCELED;
+	} else {
+		/* Subscribed */
+	}
+
+	gatt_async_end(op, err);
+	(void)bt_async_unpin(op);
+}
+
+/* The peer has responded to a request of a subscription. If the application has stopped that
+ * meanwhile, the peer is told next if it has accepted it, and the operation completes after that.
+ * Returns false if the application has not.
+ */
+static bool gatt_async_subscribe_stopped(struct bt_conn *conn,
+					 struct bt_gatt_subscribe_params *params,
+					 struct bt_async_op *op, int err)
+{
+	struct bt_gatt_subscribe_params *tmp;
+	bool has_subscription = false;
+	struct gatt_sub *sub;
+
+	if ((op->_priv.step & GATT_ASYNC_STOPPED) == 0U) {
+		return false;
+	}
+
+	sub = gatt_sub_find(conn);
+	if (sub != NULL) {
+		SYS_SLIST_FOR_EACH_CONTAINER(&sub->list, tmp, node) {
+			has_subscription |= tmp->value_handle == params->value_handle;
+		}
+	}
+
+	if (err == 0 && params->value != 0U && !has_subscription) {
+		params->value = 0U;
+		err = gatt_write_ccc(conn, params, gatt_write_ccc_rsp);
+		if (err == 0) {
+			return true;
+		}
+	}
+
+	if (sub != NULL && gatt_sub_is_empty(sub)) {
+		gatt_sub_free(sub);
+	}
+
+	/* A local error is why it has ended, and for all others there is no subscription */
+	gatt_async_end(op, (err < 0) ? err : -ECANCELED);
+
+	return true;
+}
+
+#if defined(CONFIG_BT_GATT_AUTO_DISCOVER_CCC)
+static uint8_t gatt_ccc_discover_cb(struct bt_conn *conn, const struct bt_gatt_attr *attr,
+				    struct bt_gatt_discover_params *params);
+
+/* The discovery is that of the CCC descriptor for an asynchronous subscribe, which ends when it
+ * has not found one. Returns false otherwise.
+ */
+static bool gatt_async_ccc_discover_end(struct bt_conn *conn,
+					struct bt_gatt_discover_params *params,
+					struct bt_async_op *op, int err)
+{
+	struct bt_gatt_subscribe_params *sub_params;
+
+	if (params->func != gatt_ccc_discover_cb) {
+		return false;
+	}
+
+	sub_params = params->sub_params;
+	(void)memset(params, 0, sizeof(*params));
+	gatt_async_subscribe_end(conn, sub_params, op, (err != 0) ? err : -ENOENT);
+
+	return true;
+}
+#else
+static bool gatt_async_ccc_discover_end(struct bt_conn *conn,
+					struct bt_gatt_discover_params *params,
+					struct bt_async_op *op, int err)
+{
+	ARGS_UNUSED(conn, params, op, err);
+
+	return false;
+}
+#endif /* CONFIG_BT_GATT_AUTO_DISCOVER_CCC */
+
 /* A discovery has come to its end. err is 0 at the end of the range, an ATT error of the peer or a
  * negative error number. Only an asynchronous discovery is told.
  */
@@ -4822,7 +4980,9 @@ static void gatt_discover_end(struct bt_conn *conn, struct bt_gatt_discover_para
 		err = 0;
 	}
 
-	gatt_async_end(op, err);
+	if (!gatt_async_ccc_discover_end(conn, params, op, err)) {
+		gatt_async_end(op, err);
+	}
 }
 
 /* Passes an attribute to the callback. Returns BT_GATT_ITER_STOP if the discovery is over, which an
@@ -4841,7 +5001,8 @@ static uint8_t gatt_discover_attr(struct bt_conn *conn, struct bt_gatt_discover_
 	bt_async_pin(op);
 
 	ret = params->func(conn, attr, params);
-	if (ret == BT_GATT_ITER_STOP) {
+	/* After the discovery of a CCC descriptor the operation goes on with the subscribe */
+	if (ret == BT_GATT_ITER_STOP && gatt_async_op(conn, params) == op) {
 		gatt_async_end(op, 0);
 	}
 
@@ -6787,6 +6948,18 @@ static void gatt_write_ccc_rsp(struct bt_conn *conn, int err,
 
 	atomic_clear_bit(params->flags, BT_GATT_SUBSCRIBE_FLAG_WRITE_PENDING);
 
+#if defined(CONFIG_BT_ASYNC_API)
+	struct bt_async_op *op = gatt_async_op(conn, params);
+
+	if (op != NULL) {
+		if (!gatt_async_subscribe_stopped(conn, params, op, err)) {
+			gatt_async_subscribe_end(conn, params, op, err);
+		}
+
+		return;
+	}
+#endif /* CONFIG_BT_ASYNC_API */
+
 	/* if write to CCC failed we remove subscription and notify app */
 	if (err) {
 		struct gatt_sub *sub;
@@ -6871,10 +7044,29 @@ static uint8_t gatt_ccc_discover_cb(struct bt_conn *conn,
 	}
 
 	if (params->type == BT_GATT_DISCOVER_DESCRIPTOR) {
+#if defined(CONFIG_BT_ASYNC_API)
+		struct bt_async_op *op = gatt_async_op(conn, params);
+#endif /* CONFIG_BT_ASYNC_API */
+
 		memset(params, 0, sizeof(*params));
 		sub_params->ccc_handle = attr->handle;
 
-		if (bt_gatt_subscribe(conn, sub_params)) {
+#if defined(CONFIG_BT_ASYNC_API)
+		if (op != NULL) {
+			int err;
+
+			/* The operation goes on with the subscription itself */
+			gatt_async_req(op)->user_data = sub_params;
+			err = BT_ASYNC_INNER(bt_gatt_subscribe)(conn, sub_params);
+			if (err != 0 || gatt_async_req(op)->func == NULL) {
+				gatt_async_subscribe_end(conn, sub_params, op, err);
+			}
+
+			return BT_GATT_ITER_STOP;
+		}
+#endif /* CONFIG_BT_ASYNC_API */
+
+		if (BT_ASYNC_INNER(bt_gatt_subscribe)(conn, sub_params)) {
 			sub_params->notify(conn, sub_params, NULL, 0);
 		}
 		/* else if no error occurred, then `bt_gatt_subscribe` will
@@ -6906,7 +7098,15 @@ static int gatt_ccc_discover(struct bt_conn *conn,
 	params->disc_params->chan_opt = params->chan_opt;
 #endif /* CONFIG_BT_EATT */
 
-	err = bt_gatt_discover(conn, params->disc_params);
+#if defined(CONFIG_BT_ASYNC_API)
+	struct bt_async_op *op = gatt_async_op(conn, params);
+
+	if (op != NULL) {
+		gatt_async_req(op)->user_data = params->disc_params;
+	}
+#endif /* CONFIG_BT_ASYNC_API */
+
+	err = BT_ASYNC_INNER(bt_gatt_discover)(conn, params->disc_params);
 	if (err) {
 		LOG_DBG("CCC Discovery failed (err %d)", err);
 		/* Not in progress, so a later subscribe can retry */
@@ -6918,8 +7118,7 @@ static int gatt_ccc_discover(struct bt_conn *conn,
 }
 #endif /* CONFIG_BT_GATT_AUTO_DISCOVER_CCC */
 
-int bt_gatt_subscribe(struct bt_conn *conn,
-		      struct bt_gatt_subscribe_params *params)
+BT_ASYNC_INNER_FN(bt_gatt_subscribe)(struct bt_conn *conn, struct bt_gatt_subscribe_params *params)
 {
 	struct gatt_sub *sub;
 	struct bt_gatt_subscribe_params *tmp;
@@ -7016,6 +7215,10 @@ int bt_gatt_resubscribe(uint8_t id, const bt_addr_le_t *peer,
 	__ASSERT(params->value, "invalid parameters\n");
 	__ASSERT(params->ccc_handle, "invalid parameters\n");
 
+	if (gatt_async_has(params)) {
+		return -EBUSY;
+	}
+
 	sub = gatt_sub_add_by_addr(id, peer);
 	if (!sub) {
 		return -ENOMEM;
@@ -7067,8 +7270,8 @@ static void gatt_cancel(struct bt_conn *conn, void *params, bool run_completion)
 	}
 }
 
-int bt_gatt_unsubscribe(struct bt_conn *conn,
-			struct bt_gatt_subscribe_params *params)
+BT_ASYNC_INNER_FN(bt_gatt_unsubscribe)(
+	struct bt_conn *conn, struct bt_gatt_subscribe_params *params)
 {
 	struct gatt_sub *sub;
 	struct bt_gatt_subscribe_params *tmp;
@@ -7222,6 +7425,14 @@ static int gatt_async_write(struct bt_conn *conn, struct bt_gatt_write_params *p
 		       : BT_ASYNC_INNER(bt_gatt_write)(conn, params);
 }
 
+/* The parameters are those of a subscription that there is already */
+static bool gatt_sub_exists(struct bt_conn *conn, const struct bt_gatt_subscribe_params *params)
+{
+	struct gatt_sub *sub = gatt_sub_find(conn);
+
+	return sub != NULL && sys_slist_find(&sub->list, (sys_snode_t *)&params->node, NULL);
+}
+
 /* A synchronous procedure has a request with the parameters */
 static bool gatt_params_have_req(struct bt_conn *conn, const void *params)
 {
@@ -7248,9 +7459,23 @@ static int gatt_async_start(struct bt_async_op *op)
 		params = op;
 	}
 
-	if (gatt_async_op(conn, params) != NULL || gatt_params_have_req(conn, params)) {
+	if (kind == GATT_ASYNC_SUBSCRIBE &&
+	    ((const struct bt_gatt_subscribe_params *)params)->value == 0U) {
+		/* The application has stopped the subscription that it had already with these
+		 * parameters, see gatt_async_subscribe_stop()
+		 */
+		return -ECANCELED;
+	}
+
+	if (kind == GATT_ASYNC_SUBSCRIBE && gatt_sub_exists(conn, params)) {
+		/* Also if the Host is just about to tell the peer so again, for a bond */
+		return -EALREADY;
+	}
+
+	if (gatt_async_op(conn, params) != NULL ||
+	    (kind != GATT_ASYNC_UNSUBSCRIBE && gatt_params_have_req(conn, params))) {
 		/* The parameters tell which procedure a response is for, and another one is using
-		 * them
+		 * them. bt_gatt_unsubscribe() cancels the request of a subscribe itself.
 		 */
 		return -EBUSY;
 	}
@@ -7258,6 +7483,11 @@ static int gatt_async_start(struct bt_async_op *op)
 	/* They are this operation's until it completes */
 	req->user_data = params;
 	op->_priv.step |= GATT_ASYNC_STARTED;
+
+	if (kind == GATT_ASYNC_SUBSCRIBE || kind == GATT_ASYNC_UNSUBSCRIBE) {
+		op->_priv.step |= GATT_ASYNC_CCC;
+		op->_priv.step |= (kind == GATT_ASYNC_UNSUBSCRIBE) ? GATT_ASYNC_UNSUB : 0U;
+	}
 
 	if (conn->state != BT_CONN_CONNECTED) {
 		err = -ENOTCONN;
@@ -7276,13 +7506,24 @@ static int gatt_async_start(struct bt_async_op *op)
 		case GATT_ASYNC_WRITE_LONG:
 			err = gatt_async_write(conn, params, op);
 			break;
+		case GATT_ASYNC_SUBSCRIBE:
+			err = BT_ASYNC_INNER(bt_gatt_subscribe)(conn, params);
+			if (err != 0 && gatt_sub_find(conn) != NULL) {
+				/* Nothing is left of it if there is no other subscription */
+				gatt_sub_remove(conn, gatt_sub_find(conn), NULL, NULL);
+			}
+			break;
+		case GATT_ASYNC_UNSUBSCRIBE:
+			err = BT_ASYNC_INNER(bt_gatt_unsubscribe)(conn, params);
+			break;
 		default:
 			err = -EINVAL;
 			break;
 		}
 	}
 
-	if (err != 0) {
+	/* A subscription may need no request */
+	if (err != 0 || (req->func == NULL && kind != GATT_ASYNC_EXCHANGE_MTU)) {
 		gatt_async_end(op, err);
 	}
 
@@ -7297,11 +7538,13 @@ static bool gatt_async_has_effect(const struct bt_att_req *req)
 }
 
 /* The peer has the parts of a write, and drops them only when it is told so: if this request does
- * not, it writes them
+ * not, it writes them. Or the Host has removed a subscription, and the peer is told that.
  */
 static bool gatt_async_must_be_sent(const struct bt_att_req *req)
 {
-	return req->att_op == BT_ATT_OP_EXEC_WRITE_REQ;
+	return req->att_op == BT_ATT_OP_EXEC_WRITE_REQ ||
+	       (req->func == gatt_write_ccc_rsp &&
+		((const struct bt_gatt_subscribe_params *)req->user_data)->value == 0U);
 }
 
 static void gatt_async_abort(struct bt_async_op *op, int err)
@@ -7344,12 +7587,19 @@ static void gatt_async_abort(struct bt_async_op *op, int err)
 }
 
 /* The requests of several procedures wait in the queue of ATT, but only one write at a time can
- * have the queue of the peer
+ * have the queue of the peer, and the subscriptions change one after the other
  */
 static bool gatt_async_holds(const struct bt_async_op *op, const struct bt_async_op *next)
 {
-	return (op->_priv.step & GATT_ASYNC_LONG) != 0U &&
-	       BT_ASYNC_ARGS(next, const struct gatt_async_args)->kind == GATT_ASYNC_WRITE_LONG;
+	switch (BT_ASYNC_ARGS(next, const struct gatt_async_args)->kind) {
+	case GATT_ASYNC_WRITE_LONG:
+		return (op->_priv.step & GATT_ASYNC_LONG) != 0U;
+	case GATT_ASYNC_SUBSCRIBE:
+	case GATT_ASYNC_UNSUBSCRIBE:
+		return (op->_priv.step & GATT_ASYNC_CCC) != 0U;
+	default:
+		return false;
+	}
 }
 
 static const struct bt_async_proc gatt_async_proc = {
@@ -7386,6 +7636,24 @@ int bt_gatt_write(struct bt_conn *conn, struct bt_gatt_write_params *params)
 	}
 
 	return BT_ASYNC_INNER(bt_gatt_write)(conn, params);
+}
+
+int bt_gatt_subscribe(struct bt_conn *conn, struct bt_gatt_subscribe_params *params)
+{
+	if (gatt_async_has(params)) {
+		return -EBUSY;
+	}
+
+	return BT_ASYNC_INNER(bt_gatt_subscribe)(conn, params);
+}
+
+int bt_gatt_unsubscribe(struct bt_conn *conn, struct bt_gatt_subscribe_params *params)
+{
+	if (gatt_async_has(params)) {
+		return -EBUSY;
+	}
+
+	return BT_ASYNC_INNER(bt_gatt_unsubscribe)(conn, params);
 }
 
 static int gatt_async_submit(struct bt_conn *conn, void *params, enum gatt_async_kind kind,
@@ -7456,6 +7724,37 @@ int bt_gatt_write_async(struct bt_conn *conn, struct bt_gatt_write_params *param
 					 ? GATT_ASYNC_WRITE_LONG
 					 : GATT_ASYNC_WRITE,
 				 op);
+}
+
+int bt_gatt_subscribe_async(struct bt_conn *conn, struct bt_gatt_subscribe_params *params,
+			    struct bt_async_op *op)
+{
+	if (params == NULL || params->notify == NULL || params->value == 0U) {
+		return -EINVAL;
+	}
+
+#if defined(CONFIG_BT_GATT_AUTO_DISCOVER_CCC)
+	if (params->ccc_handle == BT_GATT_AUTO_DISCOVER_CCC_HANDLE &&
+	    params->disc_params == NULL) {
+		return -EINVAL;
+	}
+#else
+	if (params->ccc_handle == 0U) {
+		return -EINVAL;
+	}
+#endif /* CONFIG_BT_GATT_AUTO_DISCOVER_CCC */
+
+	return gatt_async_submit(conn, params, GATT_ASYNC_SUBSCRIBE, op);
+}
+
+int bt_gatt_unsubscribe_async(struct bt_conn *conn, struct bt_gatt_subscribe_params *params,
+			      struct bt_async_op *op)
+{
+	if (params == NULL) {
+		return -EINVAL;
+	}
+
+	return gatt_async_submit(conn, params, GATT_ASYNC_UNSUBSCRIBE, op);
 }
 #endif /* CONFIG_BT_ASYNC_API */
 
