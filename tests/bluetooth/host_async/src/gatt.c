@@ -39,6 +39,8 @@
 /* An enhanced bearer of the peer */
 #define EATT_CID 0x0041U
 #define EATT_MTU BT_L2CAP_ECRED_MIN_MTU
+/* What fits into a Prepare Write Request there */
+#define EATT_PART_LEN (EATT_MTU - 5U)
 
 static struct bt_conn *conn;
 
@@ -109,6 +111,11 @@ static uint8_t discover_func(struct bt_conn *c, const struct bt_gatt_attr *attr,
 	}
 
 	return iter;
+}
+
+static void write_func(struct bt_conn *c, uint8_t err, struct bt_gatt_write_params *params)
+{
+	unexpected_cnt++;
 }
 
 static struct bt_gatt_read_params read_params(void)
@@ -315,6 +322,126 @@ static ZTEST(async_gatt, test_discover)
 	zexpect_equal(test_op_wait(&op), -EINVAL);
 }
 
+static ZTEST(async_gatt, test_write)
+{
+	const uint8_t value[] = {0x01, 0x02, 0x03};
+	struct bt_gatt_write_params params = {
+		.func = write_func,
+		.handle = PEER_VAL_HANDLE,
+		.data = value,
+		.length = sizeof(value),
+	};
+	struct test_op op;
+
+	test_op_init(&op);
+
+	zassert_ok(bt_gatt_write_async(conn, &params, &op.op));
+	zexpect_equal(test_op_wait(&op), 0);
+	zexpect_equal(peer.val_len, sizeof(value));
+	zexpect_mem_equal(peer.val, value, sizeof(value));
+
+	params.func = NULL;
+	params.handle = PEER_SVC_HANDLE;
+	zassert_ok(bt_gatt_write_async(conn, &params, &op.op));
+	zexpect_equal(test_op_wait(&op), BT_ATT_ERR_INVALID_HANDLE);
+}
+
+static struct bt_gatt_write_params long_write_params(void)
+{
+	static uint8_t value[LONG_LEN];
+
+	for (size_t i = 0U; i < sizeof(value); i++) {
+		value[i] = (uint8_t)(i + 1U);
+	}
+
+	return (struct bt_gatt_write_params){
+		.handle = PEER_VAL_HANDLE,
+		.data = value,
+		.length = sizeof(value),
+	};
+}
+
+static ZTEST(async_gatt, test_write_long)
+{
+	struct bt_gatt_write_params params = long_write_params();
+	const void *value = params.data;
+	struct test_op op;
+
+	test_op_init(&op);
+
+	zassert_ok(bt_gatt_write_async(conn, &params, &op.op));
+	zexpect_equal(test_op_wait(&op), 0);
+	zexpect_equal(peer.val_len, LONG_LEN);
+	zexpect_mem_equal(peer.val, value, LONG_LEN);
+}
+
+static ZTEST(async_gatt, test_write_long_twice)
+{
+	struct bt_gatt_write_params params[2] = {long_write_params(), long_write_params()};
+	const size_t second_len = LONG_LEN - 10U;
+	struct test_op ops[2];
+
+	/* The peer has one queue for the parts, and executes all of it: they must not mix */
+	params[1].length = second_len;
+	ARRAY_FOR_EACH(ops, i) {
+		test_op_init(&ops[i]);
+		zassert_ok(bt_gatt_write_async(conn, &params[i], &ops[i].op));
+	}
+
+	zexpect_equal(test_op_wait(&ops[0]), 0);
+	zexpect_equal(peer.req_log[3], BT_ATT_OP_EXEC_WRITE_REQ);
+	zexpect_equal(test_op_wait(&ops[1]), 0);
+	zexpect_equal(peer.val_len, second_len);
+}
+
+/* A write in parts only keeps another one waiting */
+static ZTEST(async_gatt, test_read_during_long_write)
+{
+	struct bt_gatt_write_params write = long_write_params();
+	struct bt_gatt_read_params read = read_params();
+	struct test_op write_op, read_op;
+
+	test_op_init(&write_op);
+	test_op_init(&read_op);
+	peer.is_held = true;
+	zassert_ok(bt_gatt_write_async(conn, &write, &write_op.op));
+	zassert_ok(bt_gatt_read_async(conn, &read, &read_op.op));
+	test_settle();
+	peer.is_held = false;
+	zexpect_true(peer_respond(CTLR_HANDLE(0)));
+	zexpect_equal(test_op_wait(&write_op), 0);
+	zexpect_equal(peer.req_log[1], BT_ATT_OP_READ_REQ);
+	zexpect_equal(read_op.count, 1U);
+	zexpect_equal(peer.val_len, LONG_LEN);
+}
+
+static ZTEST(async_gatt, test_write_long_refused)
+{
+	struct bt_gatt_write_params params = long_write_params();
+	unsigned int count;
+	struct test_op op;
+
+	test_op_init(&op);
+
+	/* The peer takes the first part and refuses the second */
+	peer.is_held = true;
+	zassert_ok(bt_gatt_write_async(conn, &params, &op.op));
+	test_settle();
+	zexpect_true(peer_respond(CTLR_HANDLE(0)));
+	test_settle();
+	peer.is_held = false;
+	peer.err = BT_ATT_ERR_PREPARE_QUEUE_FULL;
+	peer.err_op = BT_ATT_OP_PREPARE_WRITE_REQ;
+	zexpect_true(peer_respond(CTLR_HANDLE(0)));
+	zexpect_equal(test_op_wait(&op), BT_ATT_ERR_PREPARE_QUEUE_FULL);
+
+	/* It has been told to drop the first part before the operation has completed */
+	count = atomic_get(&peer.req_count);
+	zassert_equal(count, 3U);
+	zexpect_equal(peer.req_log[count - 1U], BT_ATT_OP_EXEC_WRITE_REQ);
+	zexpect_equal(peer.val_len, 4U, "The peer has written the value");
+}
+
 static ZTEST(async_gatt, test_exchange_mtu)
 {
 	struct test_op op;
@@ -446,6 +573,7 @@ static ZTEST(async_gatt, test_cancel_queued)
 static ZTEST(async_gatt, test_cancel_sent)
 {
 	struct bt_gatt_read_params params = read_params();
+	struct bt_gatt_write_params write = long_write_params();
 	struct test_op op;
 
 	test_op_init(&op);
@@ -468,6 +596,39 @@ static ZTEST(async_gatt, test_cancel_sent)
 	zexpect_true(peer_respond(CTLR_HANDLE(0)));
 	zexpect_equal(test_op_wait(&op), 0);
 	zexpect_equal(data_cnt, 1U);
+
+	/* A write may have been done */
+	write.length = 1U;
+	zassert_ok(bt_gatt_write_async(conn, &write, &op.op));
+	test_settle();
+	bt_async_cancel(&op.op);
+	test_settle();
+	zexpect_equal(op.count, 2U);
+	zexpect_true(peer_respond(CTLR_HANDLE(0)));
+	zexpect_equal(test_op_wait(&op), 0);
+}
+
+static ZTEST(async_gatt, test_cancel_long_write)
+{
+	struct bt_gatt_write_params params = long_write_params();
+	struct test_op op;
+
+	test_op_init(&op);
+	peer.is_held = true;
+
+	zassert_ok(bt_gatt_write_async(conn, &params, &op.op));
+	test_settle();
+	bt_async_cancel(&op.op);
+	zexpect_true(peer_respond(CTLR_HANDLE(0)));
+	test_settle();
+
+	/* The peer has the first part, and drops it */
+	zassert_equal(atomic_get(&peer.req_count), 2);
+	zexpect_equal(peer.req_log[1], BT_ATT_OP_EXEC_WRITE_REQ);
+	zexpect_equal(op.count, 0U, "Completed before the peer has dropped the part");
+	zexpect_true(peer_respond(CTLR_HANDLE(0)));
+	zexpect_equal(test_op_wait(&op), -ECANCELED);
+	zexpect_equal(peer.val_len, 4U);
 }
 
 static ZTEST(async_gatt, test_security_needed)
@@ -547,17 +708,22 @@ static ZTEST(async_gatt, test_cancel_exchange_mtu)
 static ZTEST(async_gatt, test_disconnected)
 {
 	struct bt_gatt_read_params params[3] = {read_params(), read_params(), read_params()};
-	struct test_op ops[3], late;
+	struct bt_gatt_write_params write = long_write_params();
+	struct test_op ops[3], write_op, late;
 
 	ARRAY_FOR_EACH(ops, i) {
 		test_op_init(&ops[i]);
 	}
+	test_op_init(&write_op);
 	test_op_init(&late);
 	peer.is_held = true;
 
-	/* One with the peer, and two that wait for the bearer */
+	/* One with the peer, one that waits for the bearer, one in a queue that a write in several
+	 * parts holds up, and that write
+	 */
 	zassert_ok(bt_gatt_read_async(conn, &params[0], &ops[0].op));
 	zassert_ok(bt_gatt_read_async(conn, &params[1], &ops[1].op));
+	zassert_ok(bt_gatt_write_async(conn, &write, &write_op.op));
 	zassert_ok(bt_gatt_read_async(conn, &params[2], &ops[2].op));
 	test_settle();
 
@@ -570,6 +736,8 @@ static ZTEST(async_gatt, test_disconnected)
 		zexpect_equal(ops[i].result, -ENOTCONN);
 		zexpect_true(ops[i].seq < test_conn_events.disconnected_seq);
 	}
+	zexpect_equal(write_op.count, 1U);
+	zexpect_equal(write_op.result, -ENOTCONN);
 
 	/* The connection is not there any more, but its object is */
 	zassert_ok(bt_gatt_read_async(conn, &params[0], &late.op));
@@ -807,6 +975,90 @@ static ZTEST(async_gatt, test_no_connection_object)
 		      -EINVAL);
 }
 
+static uint8_t write_err;
+static unsigned int written_cnt;
+
+static void written_func(struct bt_conn *c, uint8_t err, struct bt_gatt_write_params *params)
+{
+	write_err = err;
+	written_cnt++;
+}
+
+static struct bt_gatt_write_params write_params_of(const void *buf, uint16_t len)
+{
+	return (struct bt_gatt_write_params){
+		.func = written_func,
+		.handle = PEER_VAL_HANDLE,
+		.data = buf,
+		.length = len,
+	};
+}
+
+/* The peer sends the response to another kind of request, and the Host disconnects */
+static ZTEST(async_gatt, test_response_of_other_request)
+{
+	const uint8_t value = 1U;
+	struct bt_gatt_write_params params = write_params_of(&value, sizeof(value));
+	struct test_op op;
+
+	test_op_init(&op);
+	peer.raw_rsp[0] = BT_ATT_OP_READ_RSP;
+	peer.raw_rsp_len = 2U;
+	zassert_ok(bt_gatt_write_async(conn, &params, &op.op));
+	zexpect_equal(test_op_wait(&op), -ENOTCONN);
+	test_settle();
+	zexpect_equal(test_conn_events.disconnected, 1U);
+}
+
+/* The peer has one queue for the parts of long writes, and an operation gets it for itself: the one
+ * that comes later is refused, whether it is synchronous or not
+ */
+static ZTEST(async_gatt, test_long_writes)
+{
+	static uint8_t value[LONG_LEN];
+	const uint8_t short_value = 1U;
+	struct bt_gatt_write_params params = write_params_of(value, sizeof(value));
+	struct bt_gatt_write_params sync = write_params_of(value, sizeof(value));
+	struct bt_gatt_write_params sync_short = write_params_of(&short_value, 1U);
+	struct test_op op;
+
+	test_op_init(&op);
+	written_cnt = 0U;
+	(void)memset(value, 0x33, sizeof(value));
+	peer.is_held = true;
+
+	zassert_ok(bt_gatt_write_async(conn, &params, &op.op));
+	test_settle();
+	zexpect_equal(bt_gatt_write(conn, &sync), -EBUSY);
+	/* One in a single request does not use the queue */
+	zexpect_ok(bt_gatt_write(conn, &sync_short));
+	peer.is_held = false;
+	zexpect_true(peer_respond(CTLR_HANDLE(0)));
+	zexpect_equal(test_op_wait(&op), 0);
+	test_settle();
+	zexpect_equal(written_cnt, 1U);
+
+	/* The other way round */
+	peer.is_held = true;
+	sync = write_params_of(value, sizeof(value));
+	params = write_params_of(value, sizeof(value));
+	zassert_ok(bt_gatt_write(conn, &sync));
+	zassert_ok(bt_gatt_write_async(conn, &params, &op.op));
+	zexpect_equal(test_op_wait(&op), -EBUSY);
+	peer.is_held = false;
+	zexpect_true(peer_respond(CTLR_HANDLE(0)));
+	test_settle();
+	zexpect_equal(written_cnt, 2U);
+	zexpect_equal(write_err, 0U);
+
+	/* It is free again */
+	zassert_ok(bt_gatt_write_async(conn, &params, &op.op));
+	zexpect_equal(test_op_wait(&op), 0);
+	zexpect_ok(bt_gatt_write(conn, &sync));
+	test_settle();
+	zexpect_equal(written_cnt, 3U);
+}
+
 /* The peer connects an enhanced bearer, which gets requests before the other one. It is no part of
  * what peer.c knows. Returns the CID that the Host has for it.
  */
@@ -885,4 +1137,143 @@ static ZTEST(async_gatt, test_cancel_without_unenhanced_bearer)
 	zexpect_equal(test_conn_events.disconnected, 1U);
 }
 
+/* The peer stops responding in the middle of a write in parts */
+static ZTEST(async_gatt, test_long_write_timeout)
+{
+	struct bt_gatt_write_params params = long_write_params();
+	struct test_op op;
+
+	test_op_init(&op);
+	peer.is_held = true;
+	zassert_ok(bt_gatt_write_async(conn, &params, &op.op));
+	test_settle();
+	zexpect_true(peer_respond(CTLR_HANDLE(0)));
+	(void)k_sleep(PAST_ATT_TIMEOUT);
+	zexpect_equal(op.count, 1U);
+	zexpect_equal(op.result, -ETIMEDOUT);
+}
+
+/* The bearer goes in the middle of a write in two parts, and the connection stays: the peer is told
+ * on the other one to drop what it has got, also if that is open for the request on its way
+ */
+static void long_write_loses_bearer(unsigned int responses)
+{
+	static const uint8_t value[2U * EATT_PART_LEN];
+	struct {
+		uint16_t sdu_len;
+		uint8_t op;
+		uint16_t handle;
+		uint16_t offset;
+		uint8_t value[EATT_PART_LEN];
+	} __packed rsp = {
+		.sdu_len = sys_cpu_to_le16(sizeof(rsp) - sizeof(rsp.sdu_len)),
+		.op = BT_ATT_OP_PREPARE_WRITE_RSP,
+		.handle = sys_cpu_to_le16(PEER_VAL_HANDLE),
+	};
+	struct {
+		struct bt_l2cap_sig_hdr hdr;
+		struct bt_l2cap_disconn_req req;
+	} __packed disconn = {
+		.hdr = {
+			.code = BT_L2CAP_DISCONN_REQ,
+			.ident = 2U,
+			.len = sys_cpu_to_le16(sizeof(disconn.req)),
+		},
+		.req.scid = sys_cpu_to_le16(EATT_CID),
+	};
+	struct bt_gatt_write_params params = {
+		.handle = PEER_VAL_HANDLE,
+		.data = value,
+		.length = sizeof(value),
+	};
+	struct test_op op;
+	uint16_t cid;
+
+	test_op_init(&op);
+	(void)atomic_clear(&peer.other_count);
+	(void)atomic_clear(&peer.req_count);
+	cid = eatt_up();
+	zassert_ok(bt_gatt_write_async(conn, &params, &op.op));
+	test_settle();
+	zassert_equal(peer.other_cid, EATT_CID);
+
+	for (unsigned int i = 0U; i < responses; i++) {
+		rsp.offset = sys_cpu_to_le16(i * EATT_PART_LEN);
+		ctlr_l2cap_rx(CTLR_HANDLE(0), cid, &rsp, sizeof(rsp));
+		test_settle();
+	}
+
+	zassert_equal(op.count, 0U, "%u", responses);
+	zassert_equal(atomic_get(&peer.req_count), 0);
+
+	disconn.req.dcid = sys_cpu_to_le16(cid);
+	ctlr_l2cap_rx(CTLR_HANDLE(0), BT_L2CAP_CID_LE_SIG, &disconn, sizeof(disconn));
+	zexpect_equal(test_op_wait(&op), -ECONNRESET);
+	zexpect_equal(atomic_get(&peer.req_count), 1, "%u", responses);
+	zexpect_equal(peer.req_log[0], BT_ATT_OP_EXEC_WRITE_REQ);
+	zexpect_equal(test_conn_events.disconnected, 0U);
+}
+
+static ZTEST(async_gatt, test_long_write_loses_bearer)
+{
+	Z_TEST_SKIP_IFNDEF(CONFIG_BT_EATT);
+
+	/* After the first and the second part, and after the request to execute them */
+	for (unsigned int responses = 0U; responses <= 2U; responses++) {
+		long_write_loses_bearer(responses);
+	}
+}
+
 ZTEST_SUITE(async_gatt, NULL, NULL, gatt_before, gatt_after, NULL);
+
+static uint8_t sync_long_value[LONG_LEN];
+static struct bt_gatt_write_params sync_long;
+static int sync_long_ret;
+
+static void sync_long_entry(void *p1, void *p2, void *p3)
+{
+	ARGS_UNUSED(p1, p2, p3);
+
+	sync_long_ret = bt_gatt_write(conn, &sync_long);
+}
+
+/* A synchronous long write waits for a request. The operation that comes meanwhile gets the queue
+ * of the peer.
+ */
+static ZTEST(async_gatt, test_long_write_during_sync)
+{
+	static struct bt_gatt_write_params writes[CONFIG_BT_ATT_TX_COUNT];
+	static K_THREAD_STACK_DEFINE(stack, 2048);
+	static struct k_thread thread;
+	static uint8_t value[LONG_LEN];
+	const uint8_t short_value = 1U;
+	struct bt_gatt_write_params params = write_params_of(value, sizeof(value));
+	struct test_op op;
+
+	test_op_init(&op);
+	written_cnt = 0U;
+	peer.is_held = true;
+
+	ARRAY_FOR_EACH_PTR(writes, write) {
+		*write = write_params_of(&short_value, sizeof(short_value));
+		zassert_ok(bt_gatt_write(conn, write));
+	}
+
+	sync_long = write_params_of(sync_long_value, sizeof(sync_long_value));
+	(void)k_thread_create(&thread, stack, K_THREAD_STACK_SIZEOF(stack), sync_long_entry, NULL,
+			      NULL, NULL, K_PRIO_PREEMPT(1), 0, K_NO_WAIT);
+	test_settle();
+	zassert_ok(bt_gatt_write_async(conn, &params, &op.op));
+	test_settle();
+
+	/* The first response frees the request that the thread waits for */
+	zexpect_true(peer_respond(CTLR_HANDLE(0)));
+	zassert_ok(k_thread_join(&thread, TEST_TIMEOUT));
+	zexpect_equal(sync_long_ret, -EBUSY, "%d", sync_long_ret);
+
+	peer.is_held = false;
+	zexpect_true(peer_respond(CTLR_HANDLE(0)));
+	zexpect_equal(test_op_wait(&op), 0);
+	test_settle();
+	zexpect_equal(written_cnt, CONFIG_BT_ATT_TX_COUNT);
+}

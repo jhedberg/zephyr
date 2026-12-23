@@ -35,12 +35,14 @@ static struct bt_conn *conns[CONFIG_BT_MAX_CONN];
 /* What the operations of a connection use */
 static struct {
 	struct bt_gatt_read_params read;
+	struct bt_gatt_write_params write;
 	struct bt_gatt_discover_params discover;
 	struct bt_gatt_read_params last_read;
 } params[CONFIG_BT_MAX_CONN];
 
 enum {
 	OP_READ,
+	OP_WRITE,
 	OP_DISCOVER,
 	OP_LAST_READ,
 	OP_DISCONNECT,
@@ -48,6 +50,8 @@ enum {
 };
 
 static struct test_op ops[CONFIG_BT_MAX_CONN][OP_CNT];
+
+static const uint8_t value[LONG_LEN];
 
 static uint8_t read_func(struct bt_conn *conn, uint8_t err, struct bt_gatt_read_params *p,
 			 const void *data, uint16_t len)
@@ -69,6 +73,11 @@ static void submit_all(unsigned int idx, bool with_disconnect)
 		.handle_count = 1U,
 		.single.handle = PEER_VAL_HANDLE,
 	};
+	params[idx].write = (struct bt_gatt_write_params){
+		.handle = PEER_VAL_HANDLE,
+		.data = value,
+		.length = sizeof(value),
+	};
 	params[idx].discover = (struct bt_gatt_discover_params){
 		.func = discover_func,
 		.start_handle = BT_ATT_FIRST_ATTRIBUTE_HANDLE,
@@ -82,6 +91,7 @@ static void submit_all(unsigned int idx, bool with_disconnect)
 	}
 
 	zassert_ok(bt_gatt_read_async(conns[idx], &params[idx].read, &ops[idx][OP_READ].op));
+	zassert_ok(bt_gatt_write_async(conns[idx], &params[idx].write, &ops[idx][OP_WRITE].op));
 	zassert_ok(bt_gatt_discover_async(conns[idx], &params[idx].discover,
 					  &ops[idx][OP_DISCOVER].op));
 	zassert_ok(bt_gatt_read_async(conns[idx], &params[idx].last_read,
@@ -173,6 +183,8 @@ static ZTEST(async_hostile, test_cancel_at_every_stage)
 
 		for (size_t i = 0U; i < OP_CNT; i++) {
 			bt_async_cancel(&ops[0][i].op);
+			/* And once more, which must not cancel the end of a write */
+			bt_async_cancel(&ops[0][i].op);
 		}
 
 		test_settle();
@@ -180,6 +192,11 @@ static ZTEST(async_hostile, test_cancel_at_every_stage)
 		respond(STAGE_CNT);
 		test_settle();
 		check_all(0U, true, -ECANCELED, stage);
+
+		/* No part of the write is left with the peer */
+		if (ops[0][OP_WRITE].result == -ECANCELED) {
+			zexpect_equal(peer.val_len, 4U, "The peer has written in %u", stage);
+		}
 
 		if (ops[0][OP_DISCONNECT].result != 0) {
 			ctlr_disconn_complete(CTLR_HANDLE(0), BT_HCI_ERR_CONN_TIMEOUT);

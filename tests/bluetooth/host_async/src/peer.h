@@ -29,7 +29,8 @@
 #define PEER_CCC_HANDLE  0x0004U
 #define PEER_SVC2_HANDLE 0x0005U
 
-#define PEER_VAL_MAX 128U
+#define PEER_VAL_MAX     128U
+#define PEER_REQ_LOG_MAX 32U
 
 struct peer_state {
 	/* The value of the characteristic, zeroes and with the length of a short read at first */
@@ -38,15 +39,17 @@ struct peer_state {
 	/* ATT_MTU that the peer supports */
 	uint16_t mtu;
 
-	/* The requests got since peer_reset() */
+	/* The requests got since peer_reset(), and their opcodes */
 	atomic_t req_count;
+	uint8_t req_log[PEER_REQ_LOG_MAX];
 
 	/* The peer does not respond to requests, but keeps the last one of a connection for
 	 * peer_respond()
 	 */
 	bool is_held;
-	/* Responds with this error to all requests, if it is not 0 */
+	/* Responds with this error to requests with the opcode err_op, or to all if that is 0 */
 	uint8_t err;
+	uint8_t err_op;
 	/* Sends this instead of the response to the next request, if the length is not 0 */
 	uint8_t raw_rsp[23];
 	uint8_t raw_rsp_len;

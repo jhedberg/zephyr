@@ -34,6 +34,8 @@ static struct {
 	size_t rx_len;
 	uint8_t req[CTLR_ACL_MAX_LEN];
 	size_t req_len;
+	uint8_t prep[PEER_VAL_MAX];
+	size_t prep_end;
 } links[CTLR_HANDLE_COUNT];
 
 NET_BUF_SIMPLE_DEFINE_STATIC(rsp, CTLR_ACL_MAX_LEN);
@@ -77,7 +79,7 @@ static bool rsp_services(uint16_t start, uint16_t uuid, bool has_uuids)
 	return is_found;
 }
 
-static uint8_t build_rsp(const uint8_t *req, size_t len)
+static uint8_t build_rsp(uint16_t conn_handle, const uint8_t *req, size_t len)
 {
 	const uint16_t arg = (len >= 3U) ? sys_get_le16(&req[1]) : 0U;
 	const size_t payload = peer.mtu - 1U;
@@ -158,6 +160,28 @@ static uint8_t build_rsp(const uint8_t *req, size_t len)
 
 		(void)net_buf_simple_add_u8(&rsp, BT_ATT_OP_WRITE_RSP);
 		return 0U;
+	case BT_ATT_OP_PREPARE_WRITE_REQ: {
+		const size_t offset = sys_get_le16(&req[3]);
+
+		if (offset + len - 5U > PEER_VAL_MAX) {
+			return BT_ATT_ERR_INVALID_OFFSET;
+		}
+
+		(void)memcpy(&links[conn_handle - 1U].prep[offset], &req[5], len - 5U);
+		links[conn_handle - 1U].prep_end = offset + len - 5U;
+		(void)net_buf_simple_add_mem(&rsp, req, len);
+		rsp.data[0] = BT_ATT_OP_PREPARE_WRITE_RSP;
+		return 0U;
+	}
+	case BT_ATT_OP_EXEC_WRITE_REQ:
+		if (req[1] == BT_ATT_FLAG_EXEC) {
+			peer.val_len = links[conn_handle - 1U].prep_end;
+			(void)memcpy(peer.val, links[conn_handle - 1U].prep, peer.val_len);
+		}
+
+		links[conn_handle - 1U].prep_end = 0U;
+		(void)net_buf_simple_add_u8(&rsp, BT_ATT_OP_EXEC_WRITE_RSP);
+		return 0U;
 	default:
 		return BT_ATT_ERR_NOT_SUPPORTED;
 	}
@@ -173,10 +197,10 @@ static void respond(uint16_t handle, const uint8_t *req, size_t len)
 		return;
 	}
 
-	if (peer.err != 0U) {
+	if (peer.err != 0U && (peer.err_op == 0U || peer.err_op == req[0])) {
 		err = peer.err;
 	} else {
-		err = build_rsp(req, len);
+		err = build_rsp(handle, req, len);
 	}
 
 	if (err != 0U) {
@@ -211,7 +235,11 @@ static bool is_request(uint8_t op)
 static void pdu_rx(uint16_t handle, uint16_t cid, const uint8_t *pdu, uint16_t len)
 {
 	if (cid == BT_L2CAP_CID_ATT && is_request(pdu[0])) {
-		(void)atomic_inc(&peer.req_count);
+		const atomic_val_t idx = atomic_inc(&peer.req_count);
+
+		if (idx < PEER_REQ_LOG_MAX) {
+			peer.req_log[idx] = pdu[0];
+		}
 
 		if (peer.is_held) {
 			(void)memcpy(links[handle - 1U].req, pdu, len);
