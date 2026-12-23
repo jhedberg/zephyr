@@ -11,4 +11,5 @@ target_sources(app PRIVATE
   src/common.c
   src/core.c
   src/ctlr.c
+  src/disconnect.c
 )
