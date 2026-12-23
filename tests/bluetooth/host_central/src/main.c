@@ -18,6 +18,7 @@
 #include <zephyr/bluetooth/gatt.h>
 #include <zephyr/bluetooth/hci.h>
 #include <zephyr/bluetooth/hci_types.h>
+#include <zephyr/bluetooth/uuid.h>
 #include <zephyr/device.h>
 #include <zephyr/devicetree.h>
 #include <zephyr/drivers/bluetooth.h>
@@ -580,6 +581,36 @@ static ZTEST(host_central, test_unexpected_response)
 	connect();
 	zassert_not_equal(value_write(confirm, sizeof(confirm)), 0U);
 	zassert_ok(k_sem_take(&disconnected_sem, TEST_TIMEOUT), "Not disconnected");
+}
+
+static uint8_t read_func(struct bt_conn *c, uint8_t err, struct bt_gatt_read_params *params,
+			 const void *data, uint16_t length)
+{
+	ARGS_UNUSED(c, params, data, length);
+
+	req_err = err;
+	k_sem_give(&req_done_sem);
+
+	return BT_GATT_ITER_CONTINUE;
+}
+
+/* A handle in the response that is outside of the range of the request, here 0 */
+static ZTEST(host_central, test_read_by_uuid_range)
+{
+	static const uint8_t rsp[] = {BT_ATT_OP_READ_TYPE_RSP, 0x03U, 0x00U, 0x00U, 0x5aU};
+	static const struct bt_uuid_16 uuid = BT_UUID_INIT_16(BT_UUID_GAP_DEVICE_NAME_VAL);
+	static struct bt_gatt_read_params params = {
+		.func = read_func,
+		.by_uuid.start_handle = BT_ATT_FIRST_ATTRIBUTE_HANDLE,
+		.by_uuid.end_handle = BT_ATT_LAST_ATTRIBUTE_HANDLE,
+		.by_uuid.uuid = &uuid.uuid,
+	};
+
+	connect();
+	zassert_ok(bt_gatt_read(conn, &params));
+	att_recv(rsp, sizeof(rsp));
+	zassert_ok(k_sem_take(&req_done_sem, TEST_TIMEOUT), "The read has not ended");
+	zassert_equal(req_err, BT_ATT_ERR_UNLIKELY, "Told error 0x%02x", req_err);
 }
 
 #if defined(CONFIG_BT_EXT_ADV)
