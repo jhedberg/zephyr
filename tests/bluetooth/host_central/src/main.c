@@ -15,6 +15,7 @@
 #include <zephyr/bluetooth/buf.h>
 #include <zephyr/bluetooth/conn.h>
 #include <zephyr/bluetooth/gap.h>
+#include <zephyr/bluetooth/gatt.h>
 #include <zephyr/bluetooth/hci.h>
 #include <zephyr/bluetooth/hci_types.h>
 #include <zephyr/device.h>
@@ -26,9 +27,12 @@
 #include <zephyr/sys/util.h>
 #include <zephyr/ztest.h>
 
+#include "host/att_internal.h"
+#include "host/conn_internal.h"
 #include "host/hci_core.h"
 #include "host/id.h"
 #include "host/keys.h"
+#include "host/l2cap_internal.h"
 
 #define DT_DRV_COMPAT zephyr_bt_hci_test
 
@@ -191,6 +195,7 @@ static int driver_send(const struct device *dev, struct net_buf *buf)
 
 	ARG_UNUSED(dev);
 
+	/* The requests to the peer are not looked at: each test sends one at a time */
 	if (net_buf_pull_u8(buf) == BT_HCI_H4_CMD) {
 		err = cmd_handle(buf);
 	}
@@ -506,6 +511,74 @@ static ZTEST(host_central, test_disconnect_fails)
 
 	disconn_status = BT_HCI_ERR_SUCCESS;
 	zassert_ok(bt_conn_disconnect(conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN));
+	zassert_ok(k_sem_take(&disconnected_sem, TEST_TIMEOUT), "Not disconnected");
+}
+
+/* An ATT PDU from the peer */
+static void att_recv(const uint8_t *pdu, uint16_t len)
+{
+	struct bt_l2cap_hdr *hdr;
+	struct bt_hci_acl_hdr *acl;
+	struct net_buf *buf;
+
+	/* The Host has sent the request */
+	k_sleep(K_TICKS(1));
+
+	buf = bt_buf_get_rx(BT_BUF_ACL_IN, K_FOREVER);
+	acl = net_buf_add(buf, sizeof(*acl));
+	acl->handle = sys_cpu_to_le16(bt_acl_handle_pack(TEST_CONN_HANDLE, BT_ACL_START));
+	acl->len = sys_cpu_to_le16(sizeof(*hdr) + len);
+	hdr = net_buf_add(buf, sizeof(*hdr));
+	hdr->len = sys_cpu_to_le16(len);
+	hdr->cid = sys_cpu_to_le16(BT_L2CAP_CID_ATT);
+	net_buf_add_mem(buf, pdu, len);
+	bt_hci_recv(hci_dev, buf);
+}
+
+static K_SEM_DEFINE(req_done_sem, 0, 1);
+static uint8_t req_err;
+
+static void write_func(struct bt_conn *c, uint8_t err, struct bt_gatt_write_params *params)
+{
+	ARGS_UNUSED(c, params);
+
+	req_err = err;
+	k_sem_give(&req_done_sem);
+}
+
+static uint8_t value_write(const uint8_t *rsp, uint16_t rsp_len)
+{
+	static const uint8_t value = 0x5aU;
+	static struct bt_gatt_write_params params;
+
+	params = (struct bt_gatt_write_params){
+		.func = write_func,
+		.handle = 0x0010U,
+		.data = &value,
+		.length = sizeof(value),
+	};
+	zassert_ok(bt_gatt_write(conn, &params));
+	att_recv(rsp, rsp_len);
+	zassert_ok(k_sem_take(&req_done_sem, TEST_TIMEOUT), "The write has not ended");
+
+	return req_err;
+}
+
+/* Only the opcode that belongs to a request ends it with success */
+static ZTEST(host_central, test_unexpected_response)
+{
+	static const uint8_t write_rsp[] = {BT_ATT_OP_WRITE_RSP};
+	static const uint8_t read_rsp[] = {BT_ATT_OP_READ_RSP, 0x5aU};
+	static const uint8_t confirm[] = {BT_ATT_OP_CONFIRM};
+
+	connect();
+	zassert_equal(value_write(write_rsp, sizeof(write_rsp)), 0U);
+	zassert_not_equal(value_write(read_rsp, sizeof(read_rsp)), 0U);
+	zassert_ok(k_sem_take(&disconnected_sem, TEST_TIMEOUT), "Not disconnected");
+	conn_put();
+
+	connect();
+	zassert_not_equal(value_write(confirm, sizeof(confirm)), 0U);
 	zassert_ok(k_sem_take(&disconnected_sem, TEST_TIMEOUT), "Not disconnected");
 }
 
