@@ -3002,9 +3002,22 @@ static struct bt_conn *find_pending_connect(uint8_t role, const bt_addr_le_t *pe
 	return NULL;
 }
 
+static void initiator_restart(struct bt_conn *conn)
+{
+	int err;
+
+	err = bt_le_create_conn(conn);
+	if (err != 0) {
+		LOG_ERR("Failed to restart initiator (err %d)", err);
+
+		/* Nothing would end the attempt any more */
+		conn->err = BT_HCI_ERR_UNSPECIFIED;
+		bt_conn_set_state(conn, BT_CONN_DISCONNECTED);
+	}
+}
+
 static void le_conn_complete_cancel(uint8_t err)
 {
-	int ret;
 	struct bt_conn *conn;
 
 	/* Handle create connection cancel.
@@ -3024,10 +3037,7 @@ static void le_conn_complete_cancel(uint8_t err)
 			bt_conn_set_state(conn, BT_CONN_SCAN_BEFORE_INITIATING);
 		} else {
 			/* Restart FAL initiator after RPA timeout. */
-			ret = bt_le_create_conn(conn);
-			if (ret) {
-				LOG_ERR("Failed to restart initiator");
-			}
+			initiator_restart(conn);
 		}
 	} else {
 		int busy_status = k_work_delayable_busy_get(&conn->deferred_work);
@@ -3038,10 +3048,7 @@ static void le_conn_complete_cancel(uint8_t err)
 			bt_conn_set_state(conn, BT_CONN_DISCONNECTED);
 		} else {
 			/* Restart initiator after RPA timeout. */
-			ret = bt_le_create_conn(conn);
-			if (ret) {
-				LOG_ERR("Failed to restart initiator");
-			}
+			initiator_restart(conn);
 		}
 	}
 
@@ -3393,6 +3400,29 @@ void bt_hci_le_enh_conn_complete_sync(struct bt_hci_evt_le_enh_conn_complete_v2 
 }
 #endif /* CONFIG_BT_PER_ADV_SYNC_RSP */
 
+/* The controller has given up the creation of a connection for a reason of its own */
+static void le_conn_complete_failed(uint8_t status)
+{
+	struct bt_conn *conn;
+	int err;
+
+	atomic_clear_bit(bt_dev.flags, BT_DEV_INITIATING);
+
+	conn = find_pending_connect(BT_HCI_ROLE_CENTRAL, NULL, NULL);
+	if (conn == NULL) {
+		return;
+	}
+
+	conn->err = status;
+	bt_conn_set_state(conn, BT_CONN_DISCONNECTED);
+	bt_conn_unref(conn);
+
+	err = bt_le_scan_user_remove(BT_LE_SCAN_USER_NONE);
+	if (err != 0) {
+		LOG_WRN("Error while updating the scanner (%d)", err);
+	}
+}
+
 static void enh_conn_complete_error_handle(uint8_t status)
 {
 	if (IS_ENABLED(CONFIG_BT_PERIPHERAL) && status == BT_HCI_ERR_ADV_TIMEOUT) {
@@ -3410,16 +3440,11 @@ static void enh_conn_complete_error_handle(uint8_t status)
 		return;
 	}
 
-	if (IS_ENABLED(CONFIG_BT_CENTRAL) && IS_ENABLED(CONFIG_BT_PER_ADV_RSP) &&
-	    status == BT_HCI_ERR_CONN_FAIL_TO_ESTAB) {
-		le_conn_complete_cancel(status);
-
-		atomic_clear_bit(bt_dev.flags, BT_DEV_INITIATING);
-
-		return;
-	}
-
 	LOG_WRN("Unexpected status 0x%02x %s", status, bt_hci_err_to_str(status));
+
+	if (IS_ENABLED(CONFIG_BT_CENTRAL) && atomic_test_bit(bt_dev.flags, BT_DEV_INITIATING)) {
+		le_conn_complete_failed(status);
+	}
 }
 
 static void le_enh_conn_complete(struct net_buf *buf)

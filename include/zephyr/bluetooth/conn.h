@@ -2070,6 +2070,10 @@ int bt_conn_le_create_synced(const struct bt_le_ext_adv *adv,
  *  procedure should be started again in the connected callback after a
  *  new connection has been established.
  *
+ *  If the Controller ends the procedure with an error, the connected callback
+ *  is invoked with that error, and with a connection object whose peer address
+ *  is BT_ADDR_LE_NONE. The procedure has to be started again then as well.
+ *
  *  The BT_CONN_LE_OPT_DECISIONS* options let the decision instructions select
  *  devices to connect to, either together with the filter accept list or in
  *  place of it. At most one of them can be set.
@@ -2429,6 +2433,11 @@ struct bt_conn_cb {
 	 *  - @p BT_HCI_ERR_ADV_TIMEOUT High duty cycle directed connectable
 	 *    advertiser started by @ref bt_le_adv_start failed to be connected
 	 *    within the timeout.
+	 *  - @p BT_HCI_ERR_UNSPECIFIED The Host has changed the private address
+	 *    that the connection is created with, and could not start to create
+	 *    it again.
+	 *  - Any other value: the Controller has ended the creation of the
+	 *    connection with this error.
 	 */
 	void (*connected)(struct bt_conn *conn, uint8_t err);
 

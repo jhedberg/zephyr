@@ -1682,10 +1682,14 @@ static void conn_state_actions(struct bt_conn *conn, bt_conn_state_t old_state,
 			bt_conn_unref(conn);
 			break;
 		case BT_CONN_INITIATING_FILTER_LIST:
-			/* this indicates LE Create Connection with filter
-			 * policy has been stopped. This can only be triggered
-			 * by the application, so don't notify.
+			/* LE Create Connection with the filter policy has
+			 * ended. The application is not told if it has asked
+			 * for that, or if the API function has failed.
 			 */
+			if (conn->err) {
+				notify_connected(conn);
+			}
+
 			bt_conn_unref(conn);
 			break;
 		case BT_CONN_ADV_CONNECTABLE:

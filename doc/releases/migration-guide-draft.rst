@@ -1480,6 +1480,11 @@ Bluetooth Host
   workqueue thread. Applications for these SoCs now need RAM for the stack of the thread, which
   is :kconfig:option:`CONFIG_BT_TX_PROCESSOR_STACK_SIZE` bytes, 1024 by default.
 
+* The :c:member:`bt_conn_cb.connected` callback is now also invoked when the Controller ends the
+  creation of a connection with an error of its own, and has that error. After
+  :c:func:`bt_conn_le_create_auto`, the application has not seen the connection object before, and
+  its peer address is ``BT_ADDR_LE_NONE``. To go on, the application has to call the function again.
+
 Bluetooth Mesh
 ==============
 
