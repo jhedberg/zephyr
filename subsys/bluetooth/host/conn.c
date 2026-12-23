@@ -2421,11 +2421,21 @@ static void schedule_auto_initiated_procedures(struct bt_conn *conn)
 	bt_work_submit(&procedures_on_connect);
 }
 
+#if defined(CONFIG_BT_ASYNC_API)
+static void disconnect_async_connected(struct bt_conn *conn);
+#else
+#define disconnect_async_connected(_conn)
+#endif /* CONFIG_BT_ASYNC_API */
+
 void bt_conn_connected(struct bt_conn *conn)
 {
 	schedule_auto_initiated_procedures(conn);
 	bt_l2cap_connected(conn);
 	notify_connected(conn);
+
+	if (IS_ENABLED(CONFIG_BT_ASYNC_API)) {
+		disconnect_async_connected(conn);
+	}
 }
 
 #if defined(CONFIG_BT_CLASSIC)
@@ -2823,6 +2833,14 @@ static int disconnect_async_start(struct bt_async_op *op)
 	const uint8_t reason = BT_ASYNC_ARGS(op, const struct disconnect_async_args)->reason;
 	int err;
 
+#if defined(CONFIG_BT_CENTRAL)
+	if (conn_is_attempt(conn)) {
+		/* If it comes up nevertheless, see bt_conn_connected() */
+		attempt_give_up(conn, reason);
+		return BT_ASYNC_PENDING;
+	}
+#endif /* CONFIG_BT_CENTRAL */
+
 	switch (conn->state) {
 	case BT_CONN_CONNECTED:
 		err = bt_conn_disconnect(conn, reason);
@@ -3082,6 +3100,20 @@ static int create_conn_cancel(struct bt_conn *conn)
 
 	return 0;
 }
+
+#if defined(CONFIG_BT_ASYNC_API)
+/* The connection has come up: disconnect it if that was asked for before */
+static void disconnect_async_connected(struct bt_conn *conn)
+{
+	const struct bt_async_op *op = bt_async_conn_find(conn, &disconnect_async_proc);
+
+	if (op != NULL) {
+		/* An error ends the operation. -ENOTCONN: it goes down without this. */
+		(void)conn_disconnect(conn, BT_ASYNC_ARGS(op, const struct disconnect_async_args)
+						    ->reason);
+	}
+}
+#endif /* CONFIG_BT_ASYNC_API */
 
 int bt_conn_disconnect(struct bt_conn *conn, uint8_t reason)
 {

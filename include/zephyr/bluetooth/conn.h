@@ -1843,17 +1843,22 @@ int bt_conn_disconnect(struct bt_conn *conn, uint8_t reason);
 /** @brief Disconnect a connection, and be told when it is down or why it is not.
  *
  *  An asynchronous operation, see @ref bt_async for what all of them have in common. Needs
- *  @kconfig{CONFIG_BT_ASYNC_API}. This is for an ACL connection that is established.
+ *  @kconfig{CONFIG_BT_ASYNC_API}. This is for an ACL connection, established or being created by
+ *  bt_conn_le_create() or bt_conn_le_create_synced(). An attempt to connect with
+ *  bt_conn_le_connect_async() is given up with bt_async_cancel().
  *
  *  Unlike bt_conn_disconnect(), which only requests that, the operation completes when the
  *  connection is down. If the peer does not respond, this can take as long as the supervision
  *  timeout of the connection. The result is one of these, or another one that is common to all
  *  operations:
  *
- *  - 0: The connection is down, whatever has ended it, or was so already.
+ *  - 0: The connection is down, whatever has ended it, or was so already. For one that was being
+ *    created by one of these two functions, the callback is @ref bt_conn_cb.connected with an
+ *    error. If it comes up before the controller has given up, it is disconnected.
  *  - -EIO, -EACCES, -ENOBUFS or another error: The controller refused the request, or did not get
  *    it. The connection stays up.
- *  - -EAGAIN: The connection is not established yet. bt_conn_disconnect() ends its creation.
+ *  - -EAGAIN: The connection is not established yet, and is one of BR/EDR, of
+ *    bt_conn_le_create_auto() or of a directed advertiser.
  *  - -EINPROGRESS: The operation was cancelled when the controller had accepted the request. The
  *    connection goes down without it, and only the callback tells when. Nothing tells of the rare
  *    case that the controller fails to disconnect it after all.
