@@ -27,6 +27,8 @@
 #include <zephyr/ztest.h>
 
 #include "host/hci_core.h"
+#include "host/id.h"
+#include "host/keys.h"
 
 #define DT_DRV_COMPAT zephyr_bt_hci_test
 
@@ -53,6 +55,8 @@ static struct test_cmd {
 	/* How often the controller has got it */
 	unsigned int count;
 } create_cmd, cancel_cmd;
+
+static bool is_scanning;
 
 static void *evt_create(struct net_buf **buf, uint8_t evt, uint8_t len)
 {
@@ -121,6 +125,14 @@ static void cmd_handle(struct net_buf *cmd)
 		break;
 	case BT_HCI_OP_LE_READ_SUPP_STATES:
 		(void)memset(((struct bt_hci_rp_le_read_supp_states *)rp)->le_states, 0xff, 8U);
+		break;
+	case BT_HCI_OP_LE_READ_RL_SIZE:
+		((struct bt_hci_rp_le_read_rl_size *)rp)->rl_size = CONFIG_BT_MAX_PAIRED - 1U;
+		break;
+	case BT_HCI_OP_LE_SET_SCAN_ENABLE:
+	case BT_HCI_OP_LE_SET_EXT_SCAN_ENABLE:
+		/* The first parameter of both */
+		is_scanning = cmd->data[0] != BT_HCI_LE_SCAN_DISABLE;
 		break;
 	default:
 		break;
@@ -213,6 +225,7 @@ static void before(void *fixture)
 							: BT_HCI_OP_LE_CREATE_CONN,
 	};
 	cancel_cmd = (struct test_cmd){ .opcode = BT_HCI_OP_LE_CREATE_CONN_CANCEL };
+	is_scanning = false;
 	k_sem_reset(&connected_sem);
 
 	zassert_ok(bt_enable(NULL));
@@ -304,4 +317,33 @@ static ZTEST(host_central, test_auto_creation_not_restarted)
 {
 	zassert_ok(create_auto());
 	restart_refused();
+}
+
+/* The Host resolves the addresses, as the resolving list of the controller is too small for the
+ * bonds. It then looks for the peer with the scanner before it creates the connection.
+ */
+static void host_resolving_set(void)
+{
+	for (uint8_t i = 0U; i < CONFIG_BT_MAX_PAIRED; i++) {
+		const bt_addr_le_t addr = {
+			.type = BT_ADDR_LE_RANDOM,
+			.a.val = {i, 0x22U, 0x33U, 0x44U, 0x55U, 0xc0U},
+		};
+		struct bt_keys *keys = bt_keys_get_type(BT_KEYS_IRK, BT_ID_DEFAULT, &addr);
+
+		zassert_not_null(keys);
+		(void)memset(keys->irk.val, i + 1U, sizeof(keys->irk.val));
+		bt_id_add(keys);
+	}
+}
+
+/* The timeout of a creation includes the time that the Host looks for the peer */
+static ZTEST(host_central, test_peer_not_found)
+{
+	host_resolving_set();
+	zassert_ok(create(50U));
+	zassert_true(is_scanning, "The Host does not look for the peer");
+
+	creation_end_expect(BT_HCI_ERR_UNKNOWN_CONN_ID);
+	zassert_equal(create_cmd.count, 0U, "Created without a peer");
 }
