@@ -204,7 +204,27 @@ struct bt_hci_cmd_step {
 	 *  the sequence, see bt_hci_cmd_rsp_t.
 	 */
 	bt_hci_cmd_rsp_t rsp;
+#if defined(CONFIG_BT_ASYNC_API)
+	/** For bt_hci_cmd_seq.plan. Only the sequences of the asynchronous API
+	 *  have one, and it makes every step larger.
+	 */
+	uint16_t plan;
+#endif /* CONFIG_BT_ASYNC_API */
 };
+
+/** @brief Decides whether a step of a sequence is taken.
+ *
+ *  Called right before the encoder of the step, as that is. For the commands
+ *  that depend on what the sequence is used for, so that their encoders only
+ *  add the parameters.
+ *
+ *  @param op   The operation, see bt_hci_cmd_encode_t for its context.
+ *  @param step The step.
+ *
+ *  @return 0 for the encoder to be called, or what an encoder returns to
+ *          leave its command out or to end the sequence.
+ */
+typedef int (*bt_hci_cmd_plan_t)(struct bt_hci_cmd_op *op, const struct bt_hci_cmd_step *step);
 
 /** @brief Description of a sequence of HCI commands.
  *
@@ -276,6 +296,8 @@ struct bt_hci_cmd_seq {
 	struct bt_hci_cmd_desc desc;
 	/** The commands, in the order in which they are sent: at least one */
 	const struct bt_hci_cmd_step *steps;
+	/** Decides which commands are sent, or NULL if only the encoders do */
+	bt_hci_cmd_plan_t plan;
 	/** Number of commands */
 	uint8_t num_steps;
 };

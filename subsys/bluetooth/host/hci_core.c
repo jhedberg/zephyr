@@ -1419,7 +1419,11 @@ static int cmd_op_encode(struct bt_hci_cmd_op *op, struct net_buf *buf)
 	while (op->step < seq->num_steps) {
 		const struct bt_hci_cmd_step *step = &seq->steps[op->step];
 
-		err = (step->encode != NULL) ? step->encode(buf, op) : 0;
+		err = (seq->plan != NULL) ? seq->plan(op, step) : 0;
+		if (err == 0 && step->encode != NULL) {
+			err = step->encode(buf, op);
+		}
+
 		if (err == 0) {
 			/* cmd_op_submit() refuses a single LE command when the
 			 * controller does not support LE. It cannot check the
