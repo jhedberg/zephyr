@@ -232,19 +232,17 @@ struct cmd_data {
 
 static struct cmd_data cmd_data[BT_BUF_CMD_TX_COUNT];
 
-#define cmd(buf) (&cmd_data[net_buf_id(buf)])
 #define acl(buf) ((struct bt_conn_rx *)net_buf_user_data(buf))
+
+static struct cmd_data *cmd(const struct net_buf *buf)
+{
+	return &cmd_data[net_buf_id(buf)];
+}
 
 /* Whether asynchronous commands wait for a command buffer */
 static bool cmd_ops_queued(void)
 {
 	return !sys_slist_is_empty(&bt_dev.cmd_op_queue);
-}
-
-/* Record that a command buffer carries no asynchronous operation */
-static void cmd_op_clear(struct net_buf *buf)
-{
-	cmd(buf)->op = NULL;
 }
 
 static bool drv_quirk_no_reset(void)
@@ -562,11 +560,7 @@ static void cmd_buf_prepare(struct net_buf *buf)
 {
 	net_buf_reserve(buf, BT_HCI_PKT_CMD_HDR_SIZE);
 
-	cmd(buf)->opcode = 0U;
-	cmd(buf)->err = 0U;
-	cmd(buf)->sync = NULL;
-	cmd(buf)->state = NULL;
-	cmd_op_clear(buf);
+	(void)memset(cmd(buf), 0, sizeof(struct cmd_data));
 }
 
 struct net_buf *bt_hci_cmd_alloc(k_timeout_t timeout)
@@ -774,10 +768,11 @@ static void cmd_op_complete(struct bt_hci_cmd_op *op, int result)
  */
 static struct bt_hci_cmd_op *cmd_op_detach(struct net_buf *buf)
 {
-	struct bt_hci_cmd_op *op = cmd(buf)->op;
+	struct cmd_data *data = cmd(buf);
+	struct bt_hci_cmd_op *op = data->op;
 
 	if (op != NULL) {
-		cmd(buf)->op = NULL;
+		data->op = NULL;
 		op->state = CMD_OP_SENT;
 	}
 
@@ -789,8 +784,10 @@ static struct bt_hci_cmd_op *cmd_op_detach(struct net_buf *buf)
  */
 static void cmd_op_sent(struct net_buf *buf)
 {
-	if (cmd(buf)->op != NULL) {
-		cmd(buf)->op->state = CMD_OP_SENT;
+	struct bt_hci_cmd_op *op = cmd(buf)->op;
+
+	if (op != NULL) {
+		op->state = CMD_OP_SENT;
 	}
 }
 
@@ -927,6 +924,7 @@ static void cmd_credit_update(uint8_t ncmd)
  */
 static void cmd_complete_local(struct net_buf *buf, int err)
 {
+	struct cmd_data *data = cmd(buf);
 	struct bt_hci_cmd_op *op;
 	k_spinlock_key_t key;
 
@@ -934,9 +932,9 @@ static void cmd_complete_local(struct net_buf *buf, int err)
 	op = cmd_op_detach(buf);
 	k_spin_unlock(&bt_dev.cmd_lock, key);
 
-	if (cmd(buf)->sync != NULL) {
-		cmd(buf)->err = (uint8_t)-err;
-		k_sem_give(cmd(buf)->sync);
+	if (data->sync != NULL) {
+		data->err = (uint8_t)-err;
+		k_sem_give(data->sync);
 	}
 
 	net_buf_unref(buf);
@@ -1018,10 +1016,11 @@ static void cmd_ops_take_buffered(sys_slist_t *queue, sys_slist_t *ops)
 	sys_slist_init(ops);
 
 	SYS_SLIST_FOR_EACH_CONTAINER(queue, buf, node) {
-		struct bt_hci_cmd_op *op = cmd(buf)->op;
+		struct cmd_data *data = cmd(buf);
+		struct bt_hci_cmd_op *op = data->op;
 
 		if (op != NULL) {
-			cmd(buf)->op = NULL;
+			data->op = NULL;
 			op->state = CMD_OP_DONE;
 			sys_slist_append(ops, &op->node);
 		}
@@ -1690,8 +1689,10 @@ static void cmd_ops_dispatch(void)
 			 */
 			err = -EHOSTDOWN;
 		} else {
-			cmd(buf)->opcode = (uint16_t)opcode;
-			cmd(buf)->op = op;
+			struct cmd_data *data = cmd(buf);
+
+			data->opcode = (uint16_t)opcode;
+			data->op = op;
 			op->state = CMD_OP_BUFFERED;
 
 			if (cmd_op_seq(op) != NULL) {
@@ -2034,6 +2035,7 @@ static int cmd_status_to_errno(uint8_t status)
 int bt_hci_cmd_send_sync(uint16_t opcode, struct net_buf *buf,
 			 struct net_buf **rsp)
 {
+	struct cmd_data *data;
 	struct k_sem sync_sem;
 	uint8_t status;
 	int err;
@@ -2064,7 +2066,8 @@ int bt_hci_cmd_send_sync(uint16_t opcode, struct net_buf *buf,
 	 * the cmd_complete/status handlers.
 	 */
 	k_sem_init(&sync_sem, 0, 1);
-	cmd(buf)->sync = &sync_sem;
+	data = cmd(buf);
+	data->sync = &sync_sem;
 
 	err = bt_hci_cmd_send(opcode, net_buf_ref(buf));
 	if (err) {
@@ -2079,7 +2082,7 @@ int bt_hci_cmd_send_sync(uint16_t opcode, struct net_buf *buf,
 	 */
 	(void)k_sem_take(&sync_sem, K_FOREVER);
 
-	err = -(int)cmd(buf)->err;
+	err = -(int)data->err;
 
 	if (cmd_sync_gave_up(opcode, err)) {
 		net_buf_unref(buf);
@@ -2093,7 +2096,7 @@ int bt_hci_cmd_send_sync(uint16_t opcode, struct net_buf *buf,
 		return err;
 	}
 
-	status = cmd(buf)->status;
+	status = data->status;
 	if (status) {
 		LOG_WRN("opcode 0x%04x status 0x%02x %s", opcode,
 			status, bt_hci_err_to_str(status));
@@ -4459,6 +4462,7 @@ static void hci_cmd_done(uint16_t opcode, uint8_t status, struct net_buf *evt_bu
 {
 	/* Original command buffer. */
 	struct net_buf *buf = NULL;
+	struct cmd_data *data = NULL;
 	struct bt_hci_cmd_op *op = NULL;
 	uint16_t expected = 0U;
 	k_spinlock_key_t key;
@@ -4480,7 +4484,12 @@ static void hci_cmd_done(uint16_t opcode, uint8_t status, struct net_buf *evt_bu
 	key = k_spin_lock(&bt_dev.cmd_lock);
 
 	buf = bt_dev.sent_cmd;
-	if (buf != NULL && cmd(buf)->opcode == opcode) {
+	if (buf != NULL) {
+		data = cmd(buf);
+		expected = data->opcode;
+	}
+
+	if (buf != NULL && expected == opcode) {
 		bt_dev.sent_cmd = NULL;
 		op = cmd_op_detach(buf);
 		/* Until what the response changes is in place, see
@@ -4489,7 +4498,6 @@ static void hci_cmd_done(uint16_t opcode, uint8_t status, struct net_buf *evt_bu
 		cmd_rsp_taken();
 		cmd_deadline_restart();
 	} else {
-		expected = (buf != NULL) ? cmd(buf)->opcode : 0U;
 		buf = NULL;
 	}
 
@@ -4557,8 +4565,8 @@ static void hci_cmd_done(uint16_t opcode, uint8_t status, struct net_buf *evt_bu
 		}
 	}
 
-	if (cmd(buf)->state && !status) {
-		struct bt_hci_cmd_state_set *update = cmd(buf)->state;
+	if (data->state && !status) {
+		struct bt_hci_cmd_state_set *update = data->state;
 
 		atomic_set_bit_to(update->target, update->bit, update->val);
 	}
@@ -4566,10 +4574,10 @@ static void hci_cmd_done(uint16_t opcode, uint8_t status, struct net_buf *evt_bu
 	cmd_rsp_applied();
 
 	/* If the command was synchronous wake up bt_hci_cmd_send_sync() */
-	if (cmd(buf)->sync) {
+	if (data->sync) {
 		LOG_DBG("sync cmd released");
-		cmd(buf)->status = status;
-		k_sem_give(cmd(buf)->sync);
+		data->status = status;
+		k_sem_give(data->sync);
 	}
 
 exit:
