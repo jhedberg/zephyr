@@ -660,7 +660,9 @@ static void le_force_rpa_timeout(void)
 #if defined(CONFIG_BT_PRIVACY)
 	struct k_work_sync sync;
 
+	bt_hci_rx_waits_for(k_work_queue_thread_get(&k_sys_work_q));
 	k_work_cancel_delayable_sync(&bt_dev.rpa_update, &sync);
+	bt_hci_rx_waits_for(NULL);
 #endif
 	(void)le_adv_rpa_timeout();
 	le_rpa_invalidate();

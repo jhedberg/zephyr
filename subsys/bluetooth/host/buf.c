@@ -53,6 +53,26 @@ NET_BUF_POOL_FIXED_DEFINE(hci_rx_pool, BT_BUF_RX_COUNT,
 			  NULL);
 #endif /* CONFIG_BT_HCI_ACL_FLOW_CONTROL */
 
+static struct net_buf *rx_buf_alloc(struct net_buf_pool *pool, enum bt_buf_type type,
+				    k_timeout_t timeout)
+{
+	atomic_t *needs = (type == BT_BUF_EVT) ? &bt_dev.rx_needs_evt : &bt_dev.rx_needs_acl;
+	struct net_buf *buf;
+
+	buf = net_buf_alloc(pool, K_NO_WAIT);
+	if (buf == NULL) {
+		(void)atomic_inc(needs);
+		bt_hci_rx_make_room(!K_TIMEOUT_EQ(timeout, K_NO_WAIT));
+		buf = net_buf_alloc(pool, timeout);
+		/* bt_disable() can have reset it, and this thread gone on */
+		if (atomic_get(needs) > 0) {
+			(void)atomic_dec(needs);
+		}
+	}
+
+	return buf;
+}
+
 struct net_buf *bt_buf_get_rx(enum bt_buf_type type, k_timeout_t timeout)
 {
 	struct net_buf *buf;
@@ -66,12 +86,12 @@ struct net_buf *bt_buf_get_rx(enum bt_buf_type type, k_timeout_t timeout)
 
 #if defined(CONFIG_BT_HCI_ACL_FLOW_CONTROL)
 	if (type == BT_BUF_EVT) {
-		buf = net_buf_alloc(&evt_pool, timeout);
+		buf = rx_buf_alloc(&evt_pool, type, timeout);
 	} else {
-		buf = net_buf_alloc(&acl_in_pool, timeout);
+		buf = rx_buf_alloc(&acl_in_pool, type, timeout);
 	}
 #else
-	buf = net_buf_alloc(&hci_rx_pool, timeout);
+	buf = rx_buf_alloc(&hci_rx_pool, type, timeout);
 #endif
 
 	if (buf) {

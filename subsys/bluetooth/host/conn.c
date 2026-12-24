@@ -426,6 +426,20 @@ static void bt_acl_recv(struct bt_conn *conn, struct net_buf *buf,
 	bt_l2cap_recv(conn, buf, true);
 }
 
+#if defined(CONFIG_BT_CONN_TX)
+/* Wait until the work of the connection has been done. The Bluetooth workqueue does
+ * not go on with received packets for that time.
+ */
+static void tx_complete_work_flush(struct bt_conn *conn)
+{
+	struct k_work_sync sync;
+
+	bt_hci_rx_waits_for(k_work_queue_thread_get(&k_sys_work_q));
+	(void)k_work_flush(&conn->tx_complete_work, &sync);
+	bt_hci_rx_waits_for(NULL);
+}
+#endif /* CONFIG_BT_CONN_TX */
+
 static void wait_for_tx_work(struct bt_conn *conn)
 {
 #if defined(CONFIG_BT_CONN_TX)
@@ -435,13 +449,12 @@ static void wait_for_tx_work(struct bt_conn *conn)
 	    k_current_get() == k_work_queue_thread_get(&k_sys_work_q)) {
 		tx_notify(conn);
 	} else {
-		struct k_work_sync sync;
 		int err;
 
 		err = k_work_submit(&conn->tx_complete_work);
 		__ASSERT(err >= 0, "couldn't submit (err %d)", err);
 
-		k_work_flush(&conn->tx_complete_work, &sync);
+		tx_complete_work_flush(conn);
 	}
 	LOG_DBG("done");
 #else

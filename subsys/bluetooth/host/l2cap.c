@@ -1279,6 +1279,8 @@ static void l2cap_chan_destroy(struct bt_l2cap_chan *chan)
 	 */
 	struct k_work_q *rtx_work_queue = le_chan->rtx_work.queue;
 
+	bt_hci_rx_waits_for(k_work_queue_thread_get(&k_sys_work_q));
+
 	if (rtx_work_queue == NULL || k_current_get() != &rtx_work_queue->thread) {
 		k_work_cancel_delayable_sync(&le_chan->rtx_work, &le_chan->rtx_sync);
 	} else {
@@ -1298,6 +1300,8 @@ static void l2cap_chan_destroy(struct bt_l2cap_chan *chan)
 	} else {
 		k_work_cancel(&le_chan->rx_work);
 	}
+
+	bt_hci_rx_waits_for(NULL);
 
 	/* Remove buffers on the SDU RX queue */
 	while ((buf = net_buf_get(&le_chan->rx_queue, K_NO_WAIT))) {

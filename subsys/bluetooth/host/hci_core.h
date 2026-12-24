@@ -34,6 +34,7 @@ enum {
 	BT_DEV_ENABLE,
 	BT_DEV_DISABLE,
 	BT_DEV_READY,
+	BT_DEV_RX_BLOCKED,  /* RX queue waits for the controller, see ctlr_wait_check() */
 	BT_DEV_PRESET_ID,
 	BT_DEV_HAS_PUB_KEY,
 	BT_DEV_PUB_KEY_BUSY,
@@ -407,8 +408,29 @@ struct bt_dev {
 	/* Last sent HCI command */
 	struct net_buf		*sent_cmd;
 
-	/* Queue for incoming HCI events & ACL data */
+	/* Queue for incoming HCI events & ACL data, protected by rx_lock */
 	sys_slist_t rx_queue;
+	struct k_spinlock	rx_lock;
+
+	/* The thread that the Bluetooth workqueue waits for before it goes on with
+	 * rx_queue, or NULL
+	 */
+	atomic_ptr_t		rx_waits_for;
+
+	/* Allocations of a buffer for an event or for ACL data that have failed at first and
+	 * are under way
+	 */
+	atomic_t		rx_needs_evt;
+	atomic_t		rx_needs_acl;
+
+	/* Packets dropped from rx_queue during the current wait */
+	atomic_t		rx_dropped;
+
+	/* RX_DISCARD() of the handle whose next continuations belong to a dropped PDU, or
+	 * 0. Protected by rx_lock, but for bt_disable(), which clears it when nothing is
+	 * received any more.
+	 */
+	uint16_t		rx_discard;
 
 	/* Queue for outgoing HCI commands */
 	struct k_fifo		cmd_tx_queue;
@@ -523,6 +545,25 @@ bool bt_addr_le_is_bonded(uint8_t id, const bt_addr_le_t *addr);
 const bt_addr_le_t *bt_lookup_id_addr(uint8_t id, const bt_addr_le_t *addr);
 
 int bt_send(struct net_buf *buf);
+
+/* Whether the caller runs on the workqueue that handles received packets */
+bool bt_is_work_thread(void);
+
+/* Set the thread that the Bluetooth workqueue is about to wait for, or NULL after that. It
+ * does not go on with received packets for that time. No effect in any other thread.
+ */
+static inline void bt_hci_rx_waits_for(k_tid_t thread)
+{
+	if (bt_is_work_thread()) {
+		(void)atomic_ptr_set(&bt_dev.rx_waits_for, thread);
+	}
+}
+
+/* Drop data from the RX queue if the driver needs a buffer to get on to what the Bluetooth
+ * workqueue waits for. This ends a connection only if the driver waits for the buffer. If
+ * not, it may still have packets that can be dropped instead.
+ */
+void bt_hci_rx_make_room(bool is_waiting);
 
 /* Don't require everyone to include keys.h */
 struct bt_keys;
