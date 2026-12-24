@@ -2846,7 +2846,9 @@ int bt_conn_cb_register(struct bt_conn_cb *cb);
 /**
  * @brief Unregister connection callbacks.
  *
- * Unregister the state of connections callbacks.
+ * Unregister the state of connections callbacks. No callback of the structure is
+ * invoked any more when this function returns, but one that another thread is in
+ * can still be running.
  *
  * @param cb Callback struct point to memory that remains valid.
  *

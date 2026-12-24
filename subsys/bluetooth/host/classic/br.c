@@ -13,6 +13,7 @@
 
 #include <common/bt_str.h>
 
+#include <host/cb_list.h>
 #include <host/hci_core.h>
 #include <host/conn_internal.h>
 #include <host/keys.h>
@@ -1786,7 +1787,8 @@ bool bt_br_bond_exists(const bt_addr_t *addr)
 static void unpair(const bt_addr_t *addr)
 {
 	struct bt_conn *conn = bt_conn_lookup_addr_br(addr);
-	struct bt_conn_auth_info_cb *listener, *next;
+	struct bt_conn_auth_info_cb *listener;
+	struct bt_cb_iter iter;
 
 	if (conn) {
 		bt_conn_disconnect(conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
@@ -1795,8 +1797,7 @@ static void unpair(const bt_addr_t *addr)
 
 	bt_keys_link_key_clear_addr(addr);
 
-	SYS_SLIST_FOR_EACH_CONTAINER_SAFE(&bt_auth_info_cbs, listener,
-					  next, node) {
+	BT_CB_LIST_FOREACH(&bt_auth_info_cbs, iter, listener, node) {
 		if (listener->br_bond_deleted) {
 			listener->br_bond_deleted(addr);
 		}

@@ -37,6 +37,7 @@
 #include <sys/types.h>
 
 #include "att_internal.h"
+#include "cb_list.h"
 #include "common/bt_str.h"
 #include "conn_internal.h"
 #include "gatt_internal.h"
@@ -223,8 +224,9 @@ static sys_slist_t att_br_cbs = SYS_SLIST_STATIC_INIT(&att_br_cbs);
 static void att_br_notify_connected(struct bt_conn *conn, int err)
 {
 	struct bt_att_br_cb *cb;
+	struct bt_cb_iter iter;
 
-	SYS_SLIST_FOR_EACH_CONTAINER(&att_br_cbs, cb, _node) {
+	BT_CB_LIST_FOREACH(&att_br_cbs, iter, cb, _node) {
 		if (cb->connected != NULL) {
 			cb->connected(conn, err);
 		}
@@ -234,8 +236,9 @@ static void att_br_notify_connected(struct bt_conn *conn, int err)
 static void att_br_notify_disconnected(struct bt_conn *conn)
 {
 	struct bt_att_br_cb *cb;
+	struct bt_cb_iter iter;
 
-	SYS_SLIST_FOR_EACH_CONTAINER(&att_br_cbs, cb, _node) {
+	BT_CB_LIST_FOREACH(&att_br_cbs, iter, cb, _node) {
 		if (cb->disconnected != NULL) {
 			cb->disconnected(conn);
 		}
@@ -5332,11 +5335,9 @@ int bt_att_br_cb_register(struct bt_att_br_cb *cb)
 		return -EINVAL;
 	}
 
-	if (sys_slist_find(&att_br_cbs, &cb->_node, NULL)) {
+	if (!bt_cb_list_add(&att_br_cbs, &cb->_node)) {
 		return -EEXIST;
 	}
-
-	sys_slist_append(&att_br_cbs, &cb->_node);
 
 	return 0;
 }

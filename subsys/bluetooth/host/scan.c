@@ -35,6 +35,7 @@
 #include <sys/types.h>
 
 #include "addr_internal.h"
+#include "cb_list.h"
 #include "common/bt_str.h"
 #include "conn_internal.h"
 #include "direction_internal.h"
@@ -727,7 +728,8 @@ static void create_legacy_adv_info(uint8_t evt_type, int8_t rssi,
 static void le_adv_recv(bt_addr_le_t *addr, struct bt_le_scan_recv_info *info,
 			struct net_buf_simple *buf, uint16_t len)
 {
-	struct bt_le_scan_cb *listener, *next;
+	struct bt_le_scan_cb *listener;
+	struct bt_cb_iter iter;
 	struct net_buf_simple_state state;
 	bt_addr_le_t id_addr;
 	bool explicit_scan = atomic_test_bit(scan_state.scan_flags, BT_LE_SCAN_USER_EXPLICIT_SCAN);
@@ -776,7 +778,7 @@ static void le_adv_recv(bt_addr_le_t *addr, struct bt_le_scan_recv_info *info,
 
 	info->addr = &id_addr;
 
-	SYS_SLIST_FOR_EACH_CONTAINER_SAFE(&scan_cbs, listener, next, node) {
+	BT_CB_LIST_FOREACH(&scan_cbs, iter, listener, node) {
 		if (listener->recv) {
 			net_buf_simple_save(buf, &state);
 
@@ -799,7 +801,8 @@ check_pending_conn:
 #if defined(CONFIG_BT_EXT_ADV)
 void bt_hci_le_scan_timeout(struct net_buf *buf)
 {
-	struct bt_le_scan_cb *listener, *next;
+	struct bt_le_scan_cb *listener;
+	struct bt_cb_iter iter;
 
 	int err = bt_le_scan_user_remove(BT_LE_SCAN_USER_EXPLICIT_SCAN);
 
@@ -819,7 +822,7 @@ void bt_hci_le_scan_timeout(struct net_buf *buf)
 	bt_id_pending_keys_update();
 #endif
 
-	SYS_SLIST_FOR_EACH_CONTAINER_SAFE(&scan_cbs, listener, next, node) {
+	BT_CB_LIST_FOREACH(&scan_cbs, iter, listener, node) {
 		if (listener->timeout) {
 			listener->timeout();
 		}
@@ -1155,9 +1158,10 @@ void bt_hci_le_per_adv_report_recv(struct bt_le_per_adv_sync *per_adv_sync,
 				   const struct bt_le_per_adv_sync_recv_info *info)
 {
 	struct net_buf_simple_state state;
-	struct bt_le_per_adv_sync_cb *listener, *tmp;
+	struct bt_le_per_adv_sync_cb *listener;
+	struct bt_cb_iter iter;
 
-	SYS_SLIST_FOR_EACH_CONTAINER_SAFE(&pa_sync_cbs, listener, tmp, node) {
+	BT_CB_LIST_FOREACH(&pa_sync_cbs, iter, listener, node) {
 		if (listener->recv) {
 			net_buf_simple_save(buf, &state);
 			listener->recv(per_adv_sync, info, buf);
@@ -1170,9 +1174,10 @@ void bt_hci_le_per_adv_report_recv(struct bt_le_per_adv_sync *per_adv_sync,
 static void bt_hci_le_per_adv_report_recv_failure(struct bt_le_per_adv_sync *per_adv_sync,
 						  const struct bt_le_per_adv_sync_recv_info *info)
 {
-	struct bt_le_per_adv_sync_cb *listener, *tmp;
+	struct bt_le_per_adv_sync_cb *listener;
+	struct bt_cb_iter iter;
 
-	SYS_SLIST_FOR_EACH_CONTAINER_SAFE(&pa_sync_cbs, listener, tmp, node) {
+	BT_CB_LIST_FOREACH(&pa_sync_cbs, iter, listener, node) {
 		if (listener->recv) {
 			listener->recv(per_adv_sync, info, NULL);
 		}
@@ -1334,14 +1339,15 @@ static void per_adv_sync_terminated(struct bt_le_per_adv_sync *per_adv_sync, uin
 		.sid = per_adv_sync->sid,
 		.reason = reason,
 	};
-	struct bt_le_per_adv_sync_cb *listener, *tmp;
+	struct bt_le_per_adv_sync_cb *listener;
+	struct bt_cb_iter iter;
 
 	/* Deleting before callback, so the caller will be able
 	 * to restart sync in the callback.
 	 */
 	per_adv_sync_delete(per_adv_sync);
 
-	SYS_SLIST_FOR_EACH_CONTAINER_SAFE(&pa_sync_cbs, listener, tmp, node) {
+	BT_CB_LIST_FOREACH(&pa_sync_cbs, iter, listener, node) {
 		if (listener->term) {
 			listener->term(per_adv_sync, &term_info);
 		}
@@ -1360,7 +1366,8 @@ static void bt_hci_le_per_adv_sync_established_common(struct net_buf *buf)
 
 	struct bt_le_per_adv_sync_synced_info sync_info;
 	struct bt_le_per_adv_sync *pending_per_adv_sync;
-	struct bt_le_per_adv_sync_cb *listener, *tmp;
+	struct bt_le_per_adv_sync_cb *listener;
+	struct bt_cb_iter iter;
 	bt_addr_le_t pending_id_addr;
 	bt_addr_le_t id_addr;
 	bool unexpected_evt;
@@ -1479,7 +1486,7 @@ static void bt_hci_le_per_adv_sync_established_common(struct net_buf *buf)
 	sync_info.recv_enabled =
 		!atomic_test_bit(pending_per_adv_sync->flags, BT_PER_ADV_SYNC_RECV_DISABLED);
 
-	SYS_SLIST_FOR_EACH_CONTAINER_SAFE(&pa_sync_cbs, listener, tmp, node) {
+	BT_CB_LIST_FOREACH(&pa_sync_cbs, iter, listener, node) {
 		if (listener->synced) {
 			listener->synced(pending_per_adv_sync, &sync_info);
 		}
@@ -1622,7 +1629,8 @@ static void bt_hci_le_past_received_common(struct net_buf *buf)
 #endif /* defined(CONFIG_BT_PER_ADV_SYNC_RSP) */
 
 	struct bt_le_per_adv_sync_synced_info sync_info;
-	struct bt_le_per_adv_sync_cb *listener, *tmp;
+	struct bt_le_per_adv_sync_cb *listener;
+	struct bt_cb_iter iter;
 	struct bt_le_per_adv_sync *per_adv_sync;
 	bt_addr_le_t id_addr;
 
@@ -1696,7 +1704,7 @@ static void bt_hci_le_past_received_common(struct net_buf *buf)
 	sync_info.response_slot_spacing = per_adv_sync->response_slot_spacing;
 #endif /* defined(CONFIG_BT_PER_ADV_SYNC_RSP) */
 
-	SYS_SLIST_FOR_EACH_CONTAINER_SAFE(&pa_sync_cbs, listener, tmp, node) {
+	BT_CB_LIST_FOREACH(&pa_sync_cbs, iter, listener, node) {
 		if (listener->synced) {
 			listener->synced(per_adv_sync, &sync_info);
 		}
@@ -1741,7 +1749,8 @@ void bt_hci_le_biginfo_adv_report(struct net_buf *buf)
 {
 	struct bt_hci_evt_le_biginfo_adv_report *evt;
 	struct bt_le_per_adv_sync *per_adv_sync;
-	struct bt_le_per_adv_sync_cb *listener, *tmp;
+	struct bt_le_per_adv_sync_cb *listener;
+	struct bt_cb_iter iter;
 	struct bt_iso_biginfo biginfo;
 
 	evt = net_buf_pull_mem(buf, sizeof(*evt));
@@ -1769,7 +1778,7 @@ void bt_hci_le_biginfo_adv_report(struct net_buf *buf)
 	biginfo.framing = evt->framing;
 	biginfo.encryption = evt->encryption ? true : false;
 
-	SYS_SLIST_FOR_EACH_CONTAINER_SAFE(&pa_sync_cbs, listener, tmp, node) {
+	BT_CB_LIST_FOREACH(&pa_sync_cbs, iter, listener, node) {
 		if (listener->biginfo) {
 			listener->biginfo(per_adv_sync, &biginfo);
 		}
@@ -1783,7 +1792,8 @@ static void bt_hci_le_df_connectionless_iq_report_common(uint8_t event, struct n
 
 	struct bt_df_per_adv_sync_iq_samples_report cte_report;
 	struct bt_le_per_adv_sync *per_adv_sync;
-	struct bt_le_per_adv_sync_cb *listener, *tmp;
+	struct bt_le_per_adv_sync_cb *listener;
+	struct bt_cb_iter iter;
 
 	if (event == BT_HCI_EVT_LE_CONNECTIONLESS_IQ_REPORT) {
 		err = hci_df_prepare_connectionless_iq_report(buf, &cte_report, &per_adv_sync);
@@ -1803,7 +1813,7 @@ static void bt_hci_le_df_connectionless_iq_report_common(uint8_t event, struct n
 		return;
 	}
 
-	SYS_SLIST_FOR_EACH_CONTAINER_SAFE(&pa_sync_cbs, listener, tmp, node) {
+	BT_CB_LIST_FOREACH(&pa_sync_cbs, iter, listener, node) {
 		if (listener->cte_report_cb) {
 			listener->cte_report_cb(per_adv_sync, &cte_report);
 		}
@@ -2082,18 +2092,16 @@ int bt_le_scan_stop(void)
 
 int bt_le_scan_cb_register(struct bt_le_scan_cb *cb)
 {
-	if (sys_slist_find(&scan_cbs, &cb->node, NULL)) {
+	if (!bt_cb_list_add(&scan_cbs, &cb->node)) {
 		return -EEXIST;
 	}
-
-	sys_slist_append(&scan_cbs, &cb->node);
 
 	return 0;
 }
 
 void bt_le_scan_cb_unregister(struct bt_le_scan_cb *cb)
 {
-	sys_slist_find_and_remove(&scan_cbs, &cb->node);
+	(void)bt_cb_list_remove(&scan_cbs, &cb->node);
 }
 
 #if defined(CONFIG_BT_PER_ADV_SYNC)
@@ -2355,11 +2363,9 @@ int bt_le_per_adv_sync_delete(struct bt_le_per_adv_sync *per_adv_sync)
 
 int bt_le_per_adv_sync_cb_register(struct bt_le_per_adv_sync_cb *cb)
 {
-	if (sys_slist_find(&pa_sync_cbs, &cb->node, NULL)) {
+	if (!bt_cb_list_add(&pa_sync_cbs, &cb->node)) {
 		return -EEXIST;
 	}
-
-	sys_slist_append(&pa_sync_cbs, &cb->node);
 
 	return 0;
 }
@@ -2370,7 +2376,7 @@ int bt_le_per_adv_sync_cb_unregister(struct bt_le_per_adv_sync_cb *cb)
 		return -EINVAL;
 	}
 
-	if (!sys_slist_find_and_remove(&pa_sync_cbs, &cb->node)) {
+	if (!bt_cb_list_remove(&pa_sync_cbs, &cb->node)) {
 		return -ENOENT;
 	}
 
@@ -2380,7 +2386,8 @@ int bt_le_per_adv_sync_cb_unregister(struct bt_le_per_adv_sync_cb *cb)
 static int bt_le_set_per_adv_recv_enable(struct bt_le_per_adv_sync *per_adv_sync, bool enable)
 {
 	struct bt_hci_cp_le_set_per_adv_recv_enable *cp;
-	struct bt_le_per_adv_sync_cb *listener, *tmp;
+	struct bt_le_per_adv_sync_cb *listener;
+	struct bt_cb_iter iter;
 	struct bt_le_per_adv_sync_state_info info;
 	struct net_buf *buf;
 	struct bt_hci_cmd_state_set state;
@@ -2431,7 +2438,7 @@ static int bt_le_set_per_adv_recv_enable(struct bt_le_per_adv_sync *per_adv_sync
 
 	info.recv_enabled = !atomic_test_bit(per_adv_sync->flags, BT_PER_ADV_SYNC_RECV_DISABLED);
 
-	SYS_SLIST_FOR_EACH_CONTAINER_SAFE(&pa_sync_cbs, listener, tmp, node) {
+	BT_CB_LIST_FOREACH(&pa_sync_cbs, iter, listener, node) {
 		if (listener->state_changed) {
 			listener->state_changed(per_adv_sync, &info);
 		}

@@ -47,6 +47,7 @@
 #endif /* CONFIG_BT_GATT_CACHING */
 
 #include "att_internal.h"
+#include "cb_list.h"
 #include "conn_internal.h"
 #include "common/bt_str.h"
 #include "gatt_internal.h"
@@ -1944,7 +1945,7 @@ submit:
 
 void bt_gatt_cb_register(struct bt_gatt_cb *cb)
 {
-	sys_slist_append(&callback_list, &cb->node);
+	(void)bt_cb_list_add(&callback_list, &cb->node);
 }
 
 int bt_gatt_cb_unregister(struct bt_gatt_cb *cb)
@@ -1953,7 +1954,7 @@ int bt_gatt_cb_unregister(struct bt_gatt_cb *cb)
 		return -EINVAL;
 	}
 
-	if (!sys_slist_find_and_remove(&callback_list, &cb->node)) {
+	if (!bt_cb_list_remove(&callback_list, &cb->node)) {
 		return -ENOENT;
 	}
 
@@ -6999,9 +7000,10 @@ void bt_gatt_connected(struct bt_conn *conn)
 
 void bt_gatt_att_max_mtu_changed(struct bt_conn *conn, uint16_t tx, uint16_t rx)
 {
-	struct bt_gatt_cb *cb, *tmp;
+	struct bt_gatt_cb *cb;
+	struct bt_cb_iter iter;
 
-	SYS_SLIST_FOR_EACH_CONTAINER_SAFE(&callback_list, cb, tmp, node) {
+	BT_CB_LIST_FOREACH(&callback_list, iter, cb, node) {
 		if (cb->att_mtu_updated) {
 			cb->att_mtu_updated(conn, tx, rx);
 		}
@@ -7011,9 +7013,10 @@ void bt_gatt_att_max_mtu_changed(struct bt_conn *conn, uint16_t tx, uint16_t rx)
 void bt_gatt_execute_write_ended(struct bt_conn *conn,
 				 enum bt_gatt_execute_write_outcome outcome, uint8_t att_err)
 {
-	struct bt_gatt_cb *cb, *tmp;
+	struct bt_gatt_cb *cb;
+	struct bt_cb_iter iter;
 
-	SYS_SLIST_FOR_EACH_CONTAINER_SAFE(&callback_list, cb, tmp, node) {
+	BT_CB_LIST_FOREACH(&callback_list, iter, cb, node) {
 		if (cb->execute_write_ended != NULL) {
 			cb->execute_write_ended(conn, outcome, att_err);
 		}
@@ -7031,7 +7034,8 @@ static uint8_t gatt_central_addr_res_rsp(struct bt_conn *conn, uint8_t err,
 {
 	enum bt_le_addr_res_support support = BT_LE_ADDR_RES_SUPPORT_UNKNOWN;
 	struct bt_keys *keys = bt_keys_find_addr(conn->id, &conn->le.dst);
-	struct bt_conn_auth_info_cb *listener, *next;
+	struct bt_conn_auth_info_cb *listener;
+	struct bt_cb_iter iter;
 	bool supported = false;
 	bool known = false;
 
@@ -7069,7 +7073,7 @@ static uint8_t gatt_central_addr_res_rsp(struct bt_conn *conn, uint8_t err,
 
 	params->func = NULL;
 
-	SYS_SLIST_FOR_EACH_CONTAINER_SAFE(&bt_auth_info_cbs, listener, next, node) {
+	BT_CB_LIST_FOREACH(&bt_auth_info_cbs, iter, listener, node) {
 		if (listener->addr_res_support_read != NULL) {
 			listener->addr_res_support_read(conn, support);
 		}

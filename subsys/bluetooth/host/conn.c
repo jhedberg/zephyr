@@ -45,6 +45,7 @@
 #include "adv.h"
 #include "att_internal.h"
 #include "buf_view.h"
+#include "cb_list.h"
 #include "classic/conn_br_internal.h"
 #include "classic/sco_internal.h"
 #include "classic/ssp.h"
@@ -162,13 +163,18 @@ sys_slist_t bt_auth_info_cbs = SYS_SLIST_STATIC_INIT(&bt_auth_info_cbs);
 #if defined(CONFIG_BT_CONN_DYNAMIC_CALLBACKS)
 static sys_slist_t conn_cbs = SYS_SLIST_STATIC_INIT(&conn_cbs);
 
-#define BT_CONN_CB_DYNAMIC_FOREACH(_cn) \
-	for (struct bt_conn_cb *_cn = SYS_SLIST_PEEK_HEAD_CONTAINER(&conn_cbs, _cn, _node); \
-	     _cn != NULL; \
-	     _cn = SYS_SLIST_PEEK_NEXT_CONTAINER(_cn, _node))
+#define BT_CONN_CB_DYNAMIC_FOREACH(_cn)                                                            \
+	struct bt_cb_iter _cn##_iter;                                                              \
+	struct bt_conn_cb *_cn;                                                                    \
+                                                                                                   \
+	BT_CB_LIST_FOREACH(&conn_cbs, _cn##_iter, _cn, _node)
+
+/* Called before a loop of BT_CONN_CB_DYNAMIC_FOREACH() is left early */
+#define BT_CONN_CB_DYNAMIC_FOREACH_END(_cn) bt_cb_iter_end(&_cn##_iter)
 #else
 #define BT_CONN_CB_DYNAMIC_FOREACH(_cn) \
 	for (struct bt_conn_cb *_cn = NULL; false; )
+#define BT_CONN_CB_DYNAMIC_FOREACH_END(_cn)
 #endif
 
 static struct bt_conn_tx conn_tx[CONFIG_BT_BUF_ACL_TX_COUNT];
@@ -2854,6 +2860,7 @@ bool bt_conn_le_param_req(struct bt_conn *conn, struct bt_le_conn_param *param)
 		}
 
 		if (!callback->le_param_req(conn, param)) {
+			BT_CONN_CB_DYNAMIC_FOREACH_END(callback);
 			return false;
 		}
 
@@ -2861,6 +2868,7 @@ bool bt_conn_le_param_req(struct bt_conn *conn, struct bt_le_conn_param *param)
 		 * double-check that it returned valid parameters.
 		 */
 		if (!bt_le_conn_params_valid(param)) {
+			BT_CONN_CB_DYNAMIC_FOREACH_END(callback);
 			return false;
 		}
 	}
@@ -3675,11 +3683,9 @@ bt_security_t bt_conn_get_security(const struct bt_conn *conn)
 
 int bt_conn_cb_register(struct bt_conn_cb *cb)
 {
-	if (sys_slist_find(&conn_cbs, &cb->_node, NULL)) {
+	if (!bt_cb_list_add(&conn_cbs, &cb->_node)) {
 		return -EEXIST;
 	}
-
-	sys_slist_append(&conn_cbs, &cb->_node);
 
 	return 0;
 }
@@ -3690,7 +3696,7 @@ int bt_conn_cb_unregister(struct bt_conn_cb *cb)
 		return -EINVAL;
 	}
 
-	if (!sys_slist_find_and_remove(&conn_cbs, &cb->_node)) {
+	if (!bt_cb_list_remove(&conn_cbs, &cb->_node)) {
 		return -ENOENT;
 	}
 
@@ -4662,13 +4668,9 @@ int bt_conn_le_read_all_remote_features(struct bt_conn *conn, uint8_t pages_requ
 void bt_conn_notify_frame_space_update_complete(struct bt_conn *conn,
 						struct bt_conn_le_frame_space_updated *params)
 {
-	if (IS_ENABLED(CONFIG_BT_CONN_DYNAMIC_CALLBACKS)) {
-		struct bt_conn_cb *callback;
-
-		SYS_SLIST_FOR_EACH_CONTAINER(&conn_cbs, callback, _node) {
-			if (callback->frame_space_updated != NULL) {
-				callback->frame_space_updated(conn, params);
-			}
+	BT_CONN_CB_DYNAMIC_FOREACH(callback) {
+		if (callback->frame_space_updated != NULL) {
+			callback->frame_space_updated(conn, params);
 		}
 	}
 
@@ -5443,11 +5445,9 @@ int bt_conn_auth_info_cb_register(struct bt_conn_auth_info_cb *cb)
 		return -EINVAL;
 	}
 
-	if (sys_slist_find(&bt_auth_info_cbs, &cb->node, NULL)) {
+	if (!bt_cb_list_add(&bt_auth_info_cbs, &cb->node)) {
 		return -EALREADY;
 	}
-
-	sys_slist_append(&bt_auth_info_cbs, &cb->node);
 
 	return 0;
 }
@@ -5458,7 +5458,7 @@ int bt_conn_auth_info_cb_unregister(struct bt_conn_auth_info_cb *cb)
 		return -EINVAL;
 	}
 
-	if (!sys_slist_find_and_remove(&bt_auth_info_cbs, &cb->node)) {
+	if (!bt_cb_list_remove(&bt_auth_info_cbs, &cb->node)) {
 		return -EALREADY;
 	}
 

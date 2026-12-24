@@ -37,6 +37,7 @@
 #include <zephyr/sys/clock.h>
 #include <zephyr/toolchain.h>
 
+#include "cb_list.h"
 #include "conn_internal.h"
 #include "common/bt_str.h"
 #include "crypto/bt_crypto.h"
@@ -1041,14 +1042,14 @@ static void smp_pairing_br_complete(struct bt_smp_br *smp, uint8_t status)
 	keys = bt_keys_find_addr(conn->id, &addr);
 
 	if (status) {
-		struct bt_conn_auth_info_cb *listener, *next;
+		struct bt_conn_auth_info_cb *listener;
+		struct bt_cb_iter iter;
 
 		if (keys) {
 			bt_keys_clear(keys);
 		}
 
-		SYS_SLIST_FOR_EACH_CONTAINER_SAFE(&bt_auth_info_cbs, listener,
-						  next, node) {
+		BT_CB_LIST_FOREACH(&bt_auth_info_cbs, iter, listener, node) {
 			if (listener->pairing_failed) {
 				listener->pairing_failed(smp->chan.chan.conn,
 							 security_err_get(status));
@@ -1056,7 +1057,8 @@ static void smp_pairing_br_complete(struct bt_smp_br *smp, uint8_t status)
 		}
 	} else {
 		bool bond_flag = !atomic_test_bit(conn->flags, BT_CONN_BR_NOBOND);
-		struct bt_conn_auth_info_cb *listener, *next;
+		struct bt_conn_auth_info_cb *listener;
+		struct bt_cb_iter iter;
 
 		if (keys) {
 			smp_br_id_add_replace(keys);
@@ -1066,8 +1068,7 @@ static void smp_pairing_br_complete(struct bt_smp_br *smp, uint8_t status)
 			bt_keys_store(keys);
 		}
 
-		SYS_SLIST_FOR_EACH_CONTAINER_SAFE(&bt_auth_info_cbs, listener,
-						  next, node) {
+		BT_CB_LIST_FOREACH(&bt_auth_info_cbs, iter, listener, node) {
 			if (listener->pairing_complete) {
 				listener->pairing_complete(smp->chan.chan.conn,
 							   bond_flag);
@@ -1995,7 +1996,8 @@ static void smp_pairing_complete(struct bt_smp *smp, uint8_t status)
 		}
 #endif /* CONFIG_BT_CLASSIC */
 		bool bond_flag = atomic_test_bit(smp->flags, SMP_FLAG_BOND);
-		struct bt_conn_auth_info_cb *listener, *next;
+		struct bt_conn_auth_info_cb *listener;
+		struct bt_cb_iter iter;
 
 		if (IS_ENABLED(CONFIG_BT_LOG_SNIFFER_INFO)) {
 			bt_keys_show_sniffer_info(conn->le.keys, NULL);
@@ -2005,8 +2007,7 @@ static void smp_pairing_complete(struct bt_smp *smp, uint8_t status)
 			bt_keys_store(conn->le.keys);
 		}
 
-		SYS_SLIST_FOR_EACH_CONTAINER_SAFE(&bt_auth_info_cbs, listener,
-						  next, node) {
+		BT_CB_LIST_FOREACH(&bt_auth_info_cbs, iter, listener, node) {
 			if (listener->pairing_complete) {
 				listener->pairing_complete(conn, bond_flag);
 			}
@@ -2035,11 +2036,10 @@ static void smp_pairing_complete(struct bt_smp *smp, uint8_t status)
 		 * have called the pairing_failed callback already.
 		 */
 		if (atomic_test_bit(smp->flags, SMP_FLAG_PAIRING)) {
-			struct bt_conn_auth_info_cb *listener, *next;
+			struct bt_conn_auth_info_cb *listener;
+			struct bt_cb_iter iter;
 
-			SYS_SLIST_FOR_EACH_CONTAINER_SAFE(&bt_auth_info_cbs,
-							  listener, next,
-							  node) {
+			BT_CB_LIST_FOREACH(&bt_auth_info_cbs, iter, listener, node) {
 				if (listener->pairing_failed) {
 					listener->pairing_failed(conn, security_err);
 				}

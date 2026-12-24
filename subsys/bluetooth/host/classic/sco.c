@@ -20,6 +20,7 @@
 #include <common/bt_str.h>
 
 #include <host/addr_internal.h>
+#include <host/cb_list.h>
 #include <host/hci_core.h>
 #include "br.h"
 #include <host/conn_internal.h>
@@ -81,8 +82,9 @@ int bt_sco_server_unregister(struct bt_sco_server *server)
 static void notify_connected(struct bt_conn *conn)
 {
 	struct bt_sco_conn_cb *callback;
+	struct bt_cb_iter iter;
 
-	SYS_SLIST_FOR_EACH_CONTAINER(&sco_conn_cbs, callback, _node) {
+	BT_CB_LIST_FOREACH(&sco_conn_cbs, iter, callback, _node) {
 		if (callback->connected) {
 			callback->connected(conn, conn->err);
 		}
@@ -98,8 +100,9 @@ static void notify_connected(struct bt_conn *conn)
 static void notify_disconnected(struct bt_conn *conn)
 {
 	struct bt_sco_conn_cb *callback;
+	struct bt_cb_iter iter;
 
-	SYS_SLIST_FOR_EACH_CONTAINER(&sco_conn_cbs, callback, _node) {
+	BT_CB_LIST_FOREACH(&sco_conn_cbs, iter, callback, _node) {
 		if (callback->disconnected) {
 			callback->disconnected(conn, conn->err);
 		}
@@ -542,11 +545,9 @@ int bt_sco_conn_cb_register(struct bt_sco_conn_cb *cb)
 		return -EINVAL;
 	}
 
-	if (sys_slist_find(&sco_conn_cbs, &cb->_node, NULL)) {
+	if (!bt_cb_list_add(&sco_conn_cbs, &cb->_node)) {
 		return -EEXIST;
 	}
-
-	sys_slist_append(&sco_conn_cbs, &cb->_node);
 
 	return 0;
 }
@@ -557,7 +558,7 @@ int bt_sco_conn_cb_unregister(struct bt_sco_conn_cb *cb)
 		return -EINVAL;
 	}
 
-	if (!sys_slist_find_and_remove(&sco_conn_cbs, &cb->_node)) {
+	if (!bt_cb_list_remove(&sco_conn_cbs, &cb->_node)) {
 		return -ENOENT;
 	}
 

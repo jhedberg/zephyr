@@ -17,6 +17,7 @@
 
 #include <common/bt_str.h>
 
+#include <host/cb_list.h>
 #include <host/keys.h>
 
 #include <host/hci_core.h>
@@ -228,19 +229,19 @@ static void ssp_pairing_complete(struct bt_conn *conn, uint8_t status)
 
 	if (!status) {
 		bool bond = !atomic_test_bit(conn->flags, BT_CONN_BR_NOBOND);
-		struct bt_conn_auth_info_cb *listener, *next;
+		struct bt_conn_auth_info_cb *listener;
+		struct bt_cb_iter iter;
 
-		SYS_SLIST_FOR_EACH_CONTAINER_SAFE(&bt_auth_info_cbs, listener,
-						  next, node) {
+		BT_CB_LIST_FOREACH(&bt_auth_info_cbs, iter, listener, node) {
 			if (listener->pairing_complete) {
 				listener->pairing_complete(conn, bond);
 			}
 		}
 	} else {
-		struct bt_conn_auth_info_cb *listener, *next;
+		struct bt_conn_auth_info_cb *listener;
+		struct bt_cb_iter iter;
 
-		SYS_SLIST_FOR_EACH_CONTAINER_SAFE(&bt_auth_info_cbs, listener,
-						  next, node) {
+		BT_CB_LIST_FOREACH(&bt_auth_info_cbs, iter, listener, node) {
 			if (listener->pairing_failed) {
 				listener->pairing_failed(conn, status);
 			}

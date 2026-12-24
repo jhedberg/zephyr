@@ -48,6 +48,7 @@
 
 #include "addr_internal.h"
 #include "adv.h"
+#include "cb_list.h"
 #include "classic/br.h"
 #include "common/hci_common_internal.h"
 #include "common/bt_str.h"
@@ -3834,10 +3835,10 @@ static void unpair(uint8_t id, const bt_addr_le_t *addr)
 	bt_gatt_le_bond_deleted(id, addr);
 
 	if (IS_ENABLED(CONFIG_BT_SMP) && was_bonded) {
-		struct bt_conn_auth_info_cb *listener, *next;
+		struct bt_conn_auth_info_cb *listener;
+		struct bt_cb_iter iter;
 
-		SYS_SLIST_FOR_EACH_CONTAINER_SAFE(&bt_auth_info_cbs, listener,
-						  next, node) {
+		BT_CB_LIST_FOREACH(&bt_auth_info_cbs, iter, listener, node) {
 			if (listener->bond_deleted) {
 				listener->bond_deleted(id, addr);
 			}

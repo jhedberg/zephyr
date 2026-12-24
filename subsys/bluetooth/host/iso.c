@@ -36,6 +36,7 @@
 
 #include "common/assert.h"
 #include "host/buf_view.h"
+#include "host/cb_list.h"
 #include "host/hci_core.h"
 #include "host/conn_internal.h"
 #include "iso_internal.h"
@@ -2667,8 +2668,9 @@ static void big_disconnect(struct bt_iso_big *big, uint8_t reason)
 
 	if (!sys_slist_is_empty(&iso_big_cbs)) {
 		struct bt_iso_big_cb *listener;
+		struct bt_cb_iter iter;
 
-		SYS_SLIST_FOR_EACH_CONTAINER(&iso_big_cbs, listener, _node) {
+		BT_CB_LIST_FOREACH(&iso_big_cbs, iter, listener, _node) {
 			if (listener->stopped != NULL) {
 				listener->stopped(big, reason);
 			}
@@ -2719,13 +2721,11 @@ int bt_iso_big_register_cb(struct bt_iso_big_cb *cb)
 		return -EINVAL;
 	}
 
-	if (sys_slist_find(&iso_big_cbs, &cb->_node, NULL)) {
+	if (!bt_cb_list_add(&iso_big_cbs, &cb->_node)) {
 		LOG_DBG("cb %p is already registered", cb);
 
 		return -EEXIST;
 	}
-
-	sys_slist_append(&iso_big_cbs, &cb->_node);
 
 	return 0;
 }
@@ -3145,8 +3145,9 @@ void hci_le_big_complete(struct net_buf *buf)
 
 	if (!sys_slist_is_empty(&iso_big_cbs)) {
 		struct bt_iso_big_cb *listener;
+		struct bt_cb_iter iter;
 
-		SYS_SLIST_FOR_EACH_CONTAINER(&iso_big_cbs, listener, _node) {
+		BT_CB_LIST_FOREACH(&iso_big_cbs, iter, listener, _node) {
 			if (listener->started != NULL) {
 				listener->started(big);
 			}
@@ -3371,8 +3372,9 @@ void hci_le_big_sync_established(struct net_buf *buf)
 
 	if (!sys_slist_is_empty(&iso_big_cbs)) {
 		struct bt_iso_big_cb *listener;
+		struct bt_cb_iter iter;
 
-		SYS_SLIST_FOR_EACH_CONTAINER(&iso_big_cbs, listener, _node) {
+		BT_CB_LIST_FOREACH(&iso_big_cbs, iter, listener, _node) {
 			if (listener->started != NULL) {
 				listener->started(big);
 			}
