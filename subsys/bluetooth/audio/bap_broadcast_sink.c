@@ -1204,11 +1204,12 @@ int bt_bap_broadcast_sink_create(struct bt_le_per_adv_sync *pa_sync, uint32_t br
 }
 
 struct sync_base_info_data {
-	struct bt_audio_codec_cfg codec_cfgs[CONFIG_BT_BAP_BROADCAST_SNK_STREAM_COUNT];
-	struct bt_audio_codec_cfg *subgroup_codec_cfg;
+	struct bt_bap_broadcast_sink *sink;
+	struct bt_bap_stream **streams;
+	const struct bt_audio_codec_cfg *subgroup_codec_cfg;
 	uint32_t sync_indexes_bitfield;
 	uint8_t subgroup_count;
-	uint8_t stream_count;
+	int err;
 };
 
 static bool merge_bis_and_subgroup_data_cb(struct bt_data *data, void *user_data)
@@ -1231,22 +1232,42 @@ static bool sync_base_subgroup_bis_index_cb(const struct bt_bap_base_subgroup_bi
 					    void *user_data)
 {
 	struct sync_base_info_data *data = user_data;
+	struct bt_bap_broadcast_sink *sink = data->sink;
 	struct bt_audio_codec_cfg *codec_cfg;
+	struct bt_bap_stream *stream;
 
 	/* Only process selected BISes */
 	if ((data->sync_indexes_bitfield & BT_ISO_BIS_INDEX_BIT(bis->index)) == 0) {
 		return true;
 	}
 
-	if (data->stream_count >= ARRAY_SIZE(data->codec_cfgs)) {
-		LOG_DBG("Could only store %u streams", data->stream_count);
+	if (sink->stream_count >= ARRAY_SIZE(sink->bis)) {
+		LOG_DBG("Could only store %u streams", sink->stream_count);
 
 		return false;
 	}
 
-	codec_cfg = &data->codec_cfgs[data->stream_count];
+	stream = data->streams[sink->stream_count];
+	if (stream == NULL) {
+		LOG_DBG("streams[%u] is NULL", sink->stream_count);
+		data->err = -EINVAL;
 
-	memcpy(codec_cfg, data->subgroup_codec_cfg, sizeof(struct bt_audio_codec_cfg));
+		return false;
+	}
+
+	data->err = bt_bap_broadcast_sink_setup_stream(sink, stream, data->subgroup_codec_cfg,
+						       sink->stream_count);
+	if (data->err != 0) {
+		LOG_DBG("Failed to setup streams[%u]: %d", sink->stream_count, data->err);
+
+		return false;
+	}
+
+	sink->bis[sink->stream_count].chan = bt_bap_stream_iso_chan_get(stream);
+	sys_slist_append(&sink->streams, &stream->_node);
+	sink->stream_count++;
+
+	codec_cfg = &stream->ep->codec_cfg;
 
 	if (bis->data_len > 0) {
 		/* Merge subgroup codec configuration with the BIS configuration
@@ -1255,9 +1276,6 @@ static bool sync_base_subgroup_bis_index_cb(const struct bt_bap_base_subgroup_bi
 		 */
 		if (codec_cfg->id == BT_HCI_CODING_FORMAT_LC3) {
 			int err;
-
-			memcpy(codec_cfg, data->subgroup_codec_cfg,
-			       sizeof(struct bt_audio_codec_cfg));
 
 			err = bt_audio_data_parse(bis->data, bis->data_len,
 						  merge_bis_and_subgroup_data_cb, codec_cfg);
@@ -1284,8 +1302,6 @@ static bool sync_base_subgroup_bis_index_cb(const struct bt_bap_base_subgroup_bi
 			codec_cfg->data_len += bis->data_len;
 		}
 	}
-
-	data->stream_count++;
 
 	return true;
 }
@@ -1343,11 +1359,14 @@ static int broadcast_sink_sync(struct bt_bap_broadcast_sink *sink, uint32_t inde
 			       struct bt_bap_stream *streams[],
 			       const uint8_t broadcast_code[BT_ISO_BROADCAST_CODE_SIZE])
 {
-	static struct sync_base_info_data data;
+	struct sync_base_info_data data = {
+		.sink = sink,
+		.streams = streams,
+		.sync_indexes_bitfield = indexes_bitfield,
+	};
 	struct bt_iso_big_sync_param param;
 	struct bt_iso_chan *bis_channels[CONFIG_BT_BAP_BROADCAST_SNK_STREAM_COUNT];
 	uint8_t bis_count;
-	uint8_t stream_count;
 	int err;
 	int ret;
 
@@ -1404,45 +1423,16 @@ static int broadcast_sink_sync(struct bt_bap_broadcast_sink *sink, uint32_t inde
 		return -EALREADY;
 	}
 
-	memset(&data, 0, sizeof(data));
-
-	data.sync_indexes_bitfield = indexes_bitfield;
-
+	sink->stream_count = 0U;
 	ret = bt_bap_base_foreach_subgroup((const struct bt_bap_base *)sink->base,
 					   sync_base_subgroup_cb, &data);
 	if (ret != 0) {
-		LOG_DBG("Failed to parse all subgroups: %d", ret);
-		return ret;
+		LOG_DBG("Failed to set up the streams of all subgroups: %d", ret);
+		broadcast_sink_cleanup_streams(sink);
+		return data.err != 0 ? data.err : ret;
 	}
 
-	stream_count = data.stream_count;
-
-	for (size_t i = 0U; i < stream_count; i++) {
-		if (streams[i] == NULL) {
-			LOG_DBG("streams[%zu] is NULL", i);
-			return -EINVAL;
-		}
-	}
-
-	sink->stream_count = 0U;
-	for (size_t i = 0U; i < stream_count; i++) {
-		struct bt_bap_stream *stream;
-		const struct bt_audio_codec_cfg *codec_cfg;
-
-		stream = streams[i];
-		codec_cfg = &data.codec_cfgs[i];
-
-		err = bt_bap_broadcast_sink_setup_stream(sink, stream, codec_cfg, i);
-		if (err != 0) {
-			LOG_DBG("Failed to setup streams[%zu]: %d", i, err);
-			broadcast_sink_cleanup_streams(sink);
-			return err;
-		}
-
-		sink->bis[i].chan = bt_bap_stream_iso_chan_get(stream);
-		sys_slist_append(&sink->streams, &stream->_node);
-		sink->stream_count++;
-
+	for (uint8_t i = 0U; i < sink->stream_count; i++) {
 		bis_channels[i] = sink->bis[i].chan;
 	}
 
@@ -1466,7 +1456,7 @@ static int broadcast_sink_sync(struct bt_bap_broadcast_sink *sink, uint32_t inde
 	}
 
 	sink->indexes_bitfield = indexes_bitfield;
-	for (size_t i = 0U; i < stream_count; i++) {
+	for (uint8_t i = 0U; i < sink->stream_count; i++) {
 		struct bt_bap_ep *ep = streams[i]->ep;
 
 		broadcast_sink_set_ep_state(ep, BT_BAP_EP_STATE_QOS_CONFIGURED);
