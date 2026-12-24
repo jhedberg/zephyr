@@ -2560,7 +2560,8 @@ int bt_bap_broadcast_sink_create(struct bt_le_per_adv_sync *pa_sync, uint32_t br
  *                           The string "Broadcast Code" shall be
  *                           [42 72 6F 61 64 63 61 73 74 20 43 6F 64 65 00 00]
  *
- * @return 0 in case of success or negative value in case of error.
+ * @return 0 in case of success or negative value in case of error, which is -EALREADY if the sink
+ *         is synced or syncing already.
  */
 int bt_bap_broadcast_sink_sync(struct bt_bap_broadcast_sink *sink, uint32_t indexes_bitfield,
 			       struct bt_bap_stream *streams[],

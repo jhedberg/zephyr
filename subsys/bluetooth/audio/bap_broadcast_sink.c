@@ -1339,7 +1339,7 @@ static bool sync_base_subgroup_cb(const struct bt_bap_base_subgroup *subgroup, v
 	return true;
 }
 
-int bt_bap_broadcast_sink_sync(struct bt_bap_broadcast_sink *sink, uint32_t indexes_bitfield,
+static int broadcast_sink_sync(struct bt_bap_broadcast_sink *sink, uint32_t indexes_bitfield,
 			       struct bt_bap_stream *streams[],
 			       const uint8_t broadcast_code[BT_ISO_BROADCAST_CODE_SIZE])
 {
@@ -1350,11 +1350,6 @@ int bt_bap_broadcast_sink_sync(struct bt_bap_broadcast_sink *sink, uint32_t inde
 	uint8_t stream_count;
 	int err;
 	int ret;
-
-	if (sink == NULL) {
-		LOG_DBG("sink is NULL");
-		return -EINVAL;
-	}
 
 	if (indexes_bitfield == 0U || indexes_bitfield > BIT_MASK(BT_ISO_BIS_INDEX_MAX)) {
 		LOG_DBG("Invalid indexes_bitfield: 0x%08X", indexes_bitfield);
@@ -1402,6 +1397,11 @@ int bt_bap_broadcast_sink_sync(struct bt_bap_broadcast_sink *sink, uint32_t inde
 		LOG_DBG("Request BIS indexes (0x%08X) contains bits not present in BASE (0x%08X)",
 			indexes_bitfield, sink->valid_indexes_bitfield);
 		return -EINVAL;
+	}
+
+	if (!sys_slist_is_empty(&sink->streams)) {
+		LOG_DBG("Sink %p is already synced or syncing", sink);
+		return -EALREADY;
 	}
 
 	memset(&data, 0, sizeof(data));
@@ -1473,6 +1473,32 @@ int bt_bap_broadcast_sink_sync(struct bt_bap_broadcast_sink *sink, uint32_t inde
 	}
 
 	return 0;
+}
+
+int bt_bap_broadcast_sink_sync(struct bt_bap_broadcast_sink *sink, uint32_t indexes_bitfield,
+			       struct bt_bap_stream *streams[],
+			       const uint8_t broadcast_code[BT_ISO_BROADCAST_CODE_SIZE])
+{
+	int err;
+
+	if (sink == NULL) {
+		LOG_DBG("sink is NULL");
+		return -EINVAL;
+	}
+
+	/* The sink waits for the Controller while it starts to sync. A BIGInfo report can make the
+	 * application call this in another thread meanwhile.
+	 */
+	if (atomic_test_and_set_bit(sink->flags, BT_BAP_BROADCAST_SINK_FLAG_BIG_SYNC_STARTING)) {
+		LOG_DBG("Sink %p is already syncing", sink);
+		return -EALREADY;
+	}
+
+	err = broadcast_sink_sync(sink, indexes_bitfield, streams, broadcast_code);
+
+	atomic_clear_bit(sink->flags, BT_BAP_BROADCAST_SINK_FLAG_BIG_SYNC_STARTING);
+
+	return err;
 }
 
 int bt_bap_broadcast_sink_stop(struct bt_bap_broadcast_sink *sink)

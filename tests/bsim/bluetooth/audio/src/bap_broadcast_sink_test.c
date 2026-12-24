@@ -825,6 +825,13 @@ static void test_broadcast_sync(const uint8_t broadcast_code[BT_ISO_BROADCAST_CO
 		return;
 	}
 
+	/* This must leave the sync that has been started alone */
+	err = bt_bap_broadcast_sink_sync(g_sink, bis_index_bitfield, streams, broadcast_code);
+	if (err != -EALREADY) {
+		FAIL("Unexpected return value for a sink that is syncing: %d\n", err);
+		return;
+	}
+
 	stream_sync_cnt = sys_count_bits(&bis_index_bitfield, sizeof(bis_index_bitfield));
 }
 

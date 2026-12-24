@@ -144,6 +144,9 @@ enum bt_bap_broadcast_sink_flag {
 	/** The Scan Delegator Source ID is valid */
 	BT_BAP_BROADCAST_SINK_FLAG_SRC_ID_VALID,
 
+	/** A call of bt_bap_broadcast_sink_sync() is under way */
+	BT_BAP_BROADCAST_SINK_FLAG_BIG_SYNC_STARTING,
+
 	/** Total number of flags */
 	BT_BAP_BROADCAST_SINK_FLAG_NUM_FLAGS,
 };
