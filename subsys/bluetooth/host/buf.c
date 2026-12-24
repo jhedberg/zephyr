@@ -102,6 +102,11 @@ struct net_buf *bt_buf_get_rx(enum bt_buf_type type, k_timeout_t timeout)
 	return buf;
 }
 
+bool bt_buf_is_discardable(const struct net_buf *buf)
+{
+	return net_buf_pool_get(buf->pool_id) == &discardable_pool;
+}
+
 struct net_buf *bt_buf_get_evt(uint8_t evt, bool discardable,
 			       k_timeout_t timeout)
 {

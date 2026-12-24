@@ -258,6 +258,37 @@ static bool acl_flow_control_in_effect(void)
 	       BT_CMD_TEST(bt_dev.supported_commands, 10, 5);
 }
 
+/* Drop the oldest advertising report on the RX queue. These may be missed at any time. One
+ * in a discardable buffer does not make room, as the driver does not wait for such a buffer.
+ */
+static void rx_queue_drop_report(sys_slist_t *dropped)
+{
+	struct net_buf *buf;
+
+	SYS_SLIST_FOR_EACH_CONTAINER(&bt_dev.rx_queue, buf, node) {
+		const struct bt_hci_evt_hdr *hdr = (const void *)buf->data;
+
+		if (bt_buf_get_type(buf) != BT_BUF_EVT || buf->len <= sizeof(*hdr) ||
+		    hdr->evt != BT_HCI_EVT_LE_META_EVENT ||
+		    bt_buf_is_discardable(buf)) {
+			continue;
+		}
+
+		/* The subevent code */
+		switch (buf->data[sizeof(*hdr)]) {
+		case BT_HCI_EVT_LE_EXT_ADVERTISING_REPORT:
+			atomic_set_bit(bt_dev.flags, BT_DEV_ADV_REPORTS_LOST);
+			__fallthrough;
+		case BT_HCI_EVT_LE_ADVERTISING_REPORT:
+		case BT_HCI_EVT_LE_DIRECT_ADV_REPORT:
+			rx_queue_drop(buf, dropped);
+			return;
+		default:
+			break;
+		}
+	}
+}
+
 void bt_hci_rx_make_room(bool is_waiting)
 {
 	/* Without the option for the flow control, events and ACL data share their buffers */
@@ -276,11 +307,15 @@ void bt_hci_rx_make_room(bool is_waiting)
 
 	key = k_spin_lock(&bt_dev.rx_lock);
 
+	if (IS_ENABLED(CONFIG_BT_OBSERVER) && (evt || (shared && acl))) {
+		rx_queue_drop_report(&dropped);
+	}
+
 	/* With the flow control in effect, the controller would not get the credit of a dropped
 	 * packet back
 	 */
-	if (IS_ENABLED(CONFIG_BT_CONN) && (acl || (shared && evt)) &&
-	    !acl_flow_control_in_effect()) {
+	if (IS_ENABLED(CONFIG_BT_CONN) && sys_slist_is_empty(&dropped) &&
+	    (acl || (shared && evt)) && !acl_flow_control_in_effect()) {
 		rx_queue_drop_acl(&dropped, is_waiting);
 	}
 
