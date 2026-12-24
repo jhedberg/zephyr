@@ -2032,12 +2032,33 @@ static int cmd_status_to_errno(uint8_t status)
 	}
 }
 
+/* What a caller that has waited for a command returns: result is the status of
+ * the controller, or a negative error number for a command that got none.
+ */
+static int cmd_result(uint16_t opcode, int result)
+{
+	if (cmd_sync_gave_up(opcode, result)) {
+		return -ETIMEDOUT;
+	}
+
+	if (result < 0) {
+		LOG_WRN("opcode 0x%04x not completed (err %d)", opcode, result);
+		return result;
+	}
+
+	if (result > 0) {
+		LOG_WRN("opcode 0x%04x status 0x%02x %s", opcode, result,
+			bt_hci_err_to_str((uint8_t)result));
+	}
+
+	return cmd_status_to_errno((uint8_t)result);
+}
+
 int bt_hci_cmd_send_sync(uint16_t opcode, struct net_buf *buf,
 			 struct net_buf **rsp)
 {
 	struct cmd_data *data;
 	struct k_sem sync_sem;
-	uint8_t status;
 	int err;
 
 	if (!buf) {
@@ -2082,27 +2103,10 @@ int bt_hci_cmd_send_sync(uint16_t opcode, struct net_buf *buf,
 	 */
 	(void)k_sem_take(&sync_sem, K_FOREVER);
 
-	err = -(int)data->err;
-
-	if (cmd_sync_gave_up(opcode, err)) {
-		net_buf_unref(buf);
-		return -ETIMEDOUT;
-	}
-
+	err = cmd_result(opcode, (data->err != 0U) ? -(int)data->err : (int)data->status);
 	if (err != 0) {
-		LOG_WRN("opcode 0x%04x not completed (err %d)", opcode, err);
 		net_buf_unref(buf);
-
 		return err;
-	}
-
-	status = data->status;
-	if (status) {
-		LOG_WRN("opcode 0x%04x status 0x%02x %s", opcode,
-			status, bt_hci_err_to_str(status));
-		net_buf_unref(buf);
-
-		return cmd_status_to_errno(status);
 	}
 
 	LOG_DBG("rsp %p opcode 0x%04x len %u", buf, opcode, buf->len);
@@ -2118,23 +2122,7 @@ int bt_hci_cmd_send_sync(uint16_t opcode, struct net_buf *buf,
 
 int bt_hci_cmd_op_result(const struct bt_hci_cmd_op *op, int result)
 {
-	uint16_t opcode = cmd_op_opcode(op);
-
-	if (cmd_sync_gave_up(opcode, result)) {
-		return -ETIMEDOUT;
-	}
-
-	if (result < 0) {
-		LOG_WRN("opcode 0x%04x not completed (err %d)", opcode, result);
-		return result;
-	}
-
-	if (result > 0) {
-		LOG_WRN("opcode 0x%04x status 0x%02x %s", opcode, result,
-			bt_hci_err_to_str((uint8_t)result));
-	}
-
-	return cmd_status_to_errno((uint8_t)result);
+	return cmd_result(cmd_op_opcode(op), result);
 }
 
 int bt_hci_cmd_wait(struct bt_hci_cmd_future *future)
