@@ -482,3 +482,67 @@ static ZTEST(bt_direct_adv_recv, test_scan_filter_policy)
 	check_filter_policy(BT_LE_SCAN_OPT_EXT_FILTER_POLICY | BT_LE_SCAN_OPT_FILTER_ACCEPT_LIST,
 			    fal ? BT_HCI_LE_SCAN_FP_EXT_FILTER : BT_HCI_LE_SCAN_FP_EXT_NO_FILTER);
 }
+
+static K_SEM_DEFINE(blocking_sem, 0, 1);
+static K_SEM_DEFINE(unblock_sem, 0, 1);
+
+static void blocking_recv(const struct bt_le_scan_recv_info *info, struct net_buf_simple *buf)
+{
+	ARGS_UNUSED(info, buf);
+
+	k_sem_give(&blocking_sem);
+	(void)k_sem_take(&unblock_sem, K_FOREVER);
+}
+
+static unsigned int removed_recv_count;
+
+static void removed_recv(const struct bt_le_scan_recv_info *info, struct net_buf_simple *buf)
+{
+	ARGS_UNUSED(info, buf);
+
+	removed_recv_count++;
+}
+
+static K_SEM_DEFINE(last_recv_sem, 0, 1);
+
+static void last_recv(const struct bt_le_scan_recv_info *info, struct net_buf_simple *buf)
+{
+	ARGS_UNUSED(info, buf);
+
+	k_sem_give(&last_recv_sem);
+}
+
+/* Callbacks are unregistered while one of an earlier structure runs on another thread: they are
+ * not invoked any more, and those of the structure behind them still are.
+ */
+static ZTEST(bt_direct_adv_recv, test_unregister_during_callback)
+{
+	static struct bt_le_scan_cb blocking_cb = {
+		.recv = blocking_recv,
+	};
+	static struct bt_le_scan_cb removed_cb = {
+		.recv = removed_recv,
+	};
+	static struct bt_le_scan_cb last_cb = {
+		.recv = last_recv,
+	};
+	int err;
+
+	zassert_ok(bt_le_scan_cb_register(&blocking_cb), "Failed to register scan callbacks");
+	zassert_ok(bt_le_scan_cb_register(&removed_cb), "Failed to register scan callbacks");
+	zassert_ok(bt_le_scan_cb_register(&last_cb), "Failed to register scan callbacks");
+
+	start_scan(BT_LE_SCAN_OPT_NONE);
+	send_adv_report(BT_GAP_ADV_TYPE_ADV_IND);
+	err = k_sem_take(&blocking_sem, K_SECONDS(1));
+	bt_le_scan_cb_unregister(&removed_cb);
+	k_sem_give(&unblock_sem);
+	zexpect_ok(err, "The first callback was not invoked");
+
+	err = k_sem_take(&last_recv_sem, K_SECONDS(1));
+	zexpect_ok(err, "The last callback was not invoked");
+	zexpect_equal(removed_recv_count, 0U, "An unregistered callback was invoked");
+
+	bt_le_scan_cb_unregister(&blocking_cb);
+	bt_le_scan_cb_unregister(&last_cb);
+}
