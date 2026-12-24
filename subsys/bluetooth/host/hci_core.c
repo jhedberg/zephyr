@@ -5687,49 +5687,40 @@ static int le_shorter_conn_int_host_feature_encode(struct net_buf *buf, struct b
 }
 #endif /* CONFIG_BT_SHORTER_CONNECTION_INTERVALS */
 
+/* Position of a command in the Supported_Commands of Read Local Supported Commands */
+#define SUPPORTED_CMD(_octet, _bit) (((_octet) * BITS_PER_BYTE) + (_bit))
+
 static int read_supported_commands_complete(struct bt_hci_cmd_op *op, struct net_buf *buf)
 {
+	static const uint16_t positions[BT_DEV_CMD_NUM] = {
+		[BT_DEV_CMD_WRITE_CONN_ACCEPT_TIMEOUT] = SUPPORTED_CMD(7U, 3U),
+		[BT_DEV_CMD_SET_CTL_TO_HOST_FLOW] = SUPPORTED_CMD(10U, 5U),
+		[BT_DEV_CMD_READ_ENC_KEY_SIZE] = SUPPORTED_CMD(20U, 4U),
+		[BT_DEV_CMD_LE_SET_HOST_CHAN_CLASSIF] = SUPPORTED_CMD(27U, 3U),
+		[BT_DEV_CMD_LE_RAND] = SUPPORTED_CMD(27U, 7U),
+		[BT_DEV_CMD_LE_READ_SUPP_STATES] = SUPPORTED_CMD(28U, 3U),
+		[BT_DEV_CMD_LE_SET_PRIVACY_MODE] = SUPPORTED_CMD(39U, 2U),
+		[BT_DEV_CMD_LE_READ_BUFFER_SIZE_V2] = SUPPORTED_CMD(41U, 5U),
+		[BT_DEV_CMD_SET_MIN_ENCRYPTION_KEY_SIZE] = SUPPORTED_CMD(45U, 7U),
+		[BT_DEV_CMD_LE_READ_ALL_LOCAL_SUPPORTED_FEATURES] = SUPPORTED_CMD(47U, 2U),
+		[BT_DEV_CMD_LE_CS_READ_LOCAL_SUPPORTED_CAPABILITIES_V2] = SUPPORTED_CMD(49U, 2U),
+		[BT_DEV_CMD_LE_SET_DECISION_DATA] = SUPPORTED_CMD(46U, 3U),
+		[BT_DEV_CMD_LE_SET_DECISION_INSTRUCTIONS] = SUPPORTED_CMD(46U, 4U),
+		[BT_DEV_CMD_LE_START_ENCRYPTION_V2] = SUPPORTED_CMD(50U, 4U),
+		[BT_DEV_CMD_SET_EVENT_MASK_PAGE_2] = SUPPORTED_CMD(22U, 2U),
+	};
 	struct bt_hci_rp_read_supported_commands *rp = (void *)buf->data;
-	const uint8_t *cmds = rp->commands;
 
 	ARG_UNUSED(op);
 
 	LOG_DBG("status 0x%02x %s", rp->status, bt_hci_err_to_str(rp->status));
 
-	atomic_set_bit_to(bt_dev.supported_commands, BT_DEV_CMD_WRITE_CONN_ACCEPT_TIMEOUT,
-			  BT_CMD_TEST(cmds, 7, 3) != 0U);
-	atomic_set_bit_to(bt_dev.supported_commands, BT_DEV_CMD_SET_CTL_TO_HOST_FLOW,
-			  BT_CMD_TEST(cmds, 10, 5) != 0U);
-	if (IS_ENABLED(CONFIG_BT_CLASSIC)) {
-		atomic_set_bit_to(bt_dev.supported_commands, BT_DEV_CMD_READ_ENC_KEY_SIZE,
-				  BT_CMD_TEST(cmds, 20, 4) != 0U);
+	for (size_t i = 0U; i < ARRAY_SIZE(positions); i++) {
+		const uint8_t octet = rp->commands[positions[i] / BITS_PER_BYTE];
+
+		atomic_set_bit_to(bt_dev.supported_commands, i,
+				  (octet & BIT(positions[i] % BITS_PER_BYTE)) != 0U);
 	}
-	atomic_set_bit_to(bt_dev.supported_commands, BT_DEV_CMD_LE_SET_HOST_CHAN_CLASSIF,
-			  BT_CMD_TEST(cmds, 27, 3) != 0U);
-	atomic_set_bit_to(bt_dev.supported_commands, BT_DEV_CMD_LE_RAND,
-			  BT_CMD_TEST(cmds, 27, 7) != 0U);
-	atomic_set_bit_to(bt_dev.supported_commands, BT_DEV_CMD_LE_READ_SUPP_STATES,
-			  BT_CMD_LE_STATES(cmds) != 0U);
-	atomic_set_bit_to(bt_dev.supported_commands, BT_DEV_CMD_LE_SET_PRIVACY_MODE,
-			  BT_CMD_TEST(cmds, 39, 2) != 0U);
-	atomic_set_bit_to(bt_dev.supported_commands, BT_DEV_CMD_LE_READ_BUFFER_SIZE_V2,
-			  BT_CMD_TEST(cmds, 41, 5) != 0U);
-	atomic_set_bit_to(bt_dev.supported_commands, BT_DEV_CMD_SET_MIN_ENCRYPTION_KEY_SIZE,
-			  BT_CMD_TEST(cmds, 45, 7) != 0U);
-	atomic_set_bit_to(bt_dev.supported_commands,
-			  BT_DEV_CMD_LE_READ_ALL_LOCAL_SUPPORTED_FEATURES,
-			  BT_READ_ALL_LOCAL_FEATURES_SUPPORTED(cmds) != 0U);
-	atomic_set_bit_to(bt_dev.supported_commands,
-			  BT_DEV_CMD_LE_CS_READ_LOCAL_SUPPORTED_CAPABILITIES_V2,
-			  BT_LE_CS_READ_LOCAL_SUPPORTED_CAPABILITIES_V2_SUPPORTED(cmds) != 0U);
-	atomic_set_bit_to(bt_dev.supported_commands, BT_DEV_CMD_LE_SET_DECISION_DATA,
-			  BT_LE_SET_DECISION_DATA_SUPPORTED(cmds) != 0U);
-	atomic_set_bit_to(bt_dev.supported_commands, BT_DEV_CMD_LE_SET_DECISION_INSTRUCTIONS,
-			  BT_LE_SET_DECISION_INSTRUCTIONS_SUPPORTED(cmds) != 0U);
-	atomic_set_bit_to(bt_dev.supported_commands, BT_DEV_CMD_SET_EVENT_MASK_PAGE_2,
-			  BT_SET_EVENT_MASK_PAGE_2_SUPPORTED(cmds) != 0U);
-	atomic_set_bit_to(bt_dev.supported_commands, BT_DEV_CMD_LE_START_ENCRYPTION_V2,
-			  BT_LE_START_ENCRYPTION_V2_SUPPORTED(cmds) != 0U);
 
 	return 0;
 }
