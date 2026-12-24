@@ -40,6 +40,7 @@ enum {
 	BT_DEV_DISABLE,
 	BT_DEV_READY,
 	BT_DEV_RX_BLOCKED,  /* RX queue waits for the controller, see ctlr_wait_check() */
+	BT_DEV_ADV_REPORTS_LOST, /* Extended advertising reports were dropped */
 	BT_DEV_PRESET_ID,
 	BT_DEV_HAS_PUB_KEY,
 
@@ -526,6 +527,9 @@ static inline void bt_hci_rx_waits_for(k_tid_t thread)
  * not, it may still have packets that can be dropped instead.
  */
 void bt_hci_rx_make_room(bool is_waiting);
+
+/* Whether the buffer is one that bt_buf_get_evt() has for discardable events */
+bool bt_buf_is_discardable(const struct net_buf *buf);
 
 /* Don't require everyone to include keys.h */
 struct bt_keys;
