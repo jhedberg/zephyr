@@ -318,11 +318,15 @@ static void l2cap_br_chan_destroy(struct bt_l2cap_chan *chan)
 	 */
 	struct k_work_q *rtx_work_queue = br_chan->rtx_work.queue;
 
+	bt_hci_rx_waits_for(k_work_queue_thread_get(&k_sys_work_q));
+
 	if (rtx_work_queue == NULL || k_current_get() != &rtx_work_queue->thread) {
 		k_work_cancel_delayable_sync(&br_chan->rtx_work, &br_chan->rtx_sync);
 	} else {
 		k_work_cancel_delayable(&br_chan->rtx_work);
 	}
+
+	bt_hci_rx_waits_for(NULL);
 
 #if defined(CONFIG_BT_L2CAP_RET_FC)
 	k_work_cancel_delayable(&br_chan->ret_work);
