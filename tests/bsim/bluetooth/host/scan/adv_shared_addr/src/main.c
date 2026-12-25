@@ -13,6 +13,8 @@
 #include <zephyr/bluetooth/hci.h>
 #include <babblekit/testcase.h>
 
+#include "ll.h"
+
 LOG_MODULE_REGISTER(bt_bsim_scan_adv_shared_addr, LOG_LEVEL_INF);
 
 /* Start scanning while a legacy advertiser is enabled. With legacy
@@ -52,21 +54,12 @@ static int scan_own_addr_type = -1;
 static int scan_random_addr_cmds;
 static uint16_t rejected_opcode;
 static int rejected_err;
-static bt_addr_t random_addr;
-static bool random_addr_set;
 
 int __real_bt_hci_cmd_send_sync(uint16_t opcode, struct net_buf *buf, struct net_buf **rsp);
 
 int __wrap_bt_hci_cmd_send_sync(uint16_t opcode, struct net_buf *buf, struct net_buf **rsp)
 {
-	bool set_random = opcode == BT_HCI_OP_LE_SET_RANDOM_ADDRESS && buf != NULL &&
-			  buf->len >= sizeof(bt_addr_t);
-	bt_addr_t addr;
 	int err;
-
-	if (set_random) {
-		memcpy(&addr, buf->data, sizeof(addr));
-	}
 
 	if (in_scan_start) {
 		if (opcode == BT_HCI_OP_LE_SET_RANDOM_ADDRESS) {
@@ -82,11 +75,6 @@ int __wrap_bt_hci_cmd_send_sync(uint16_t opcode, struct net_buf *buf, struct net
 	}
 
 	err = __real_bt_hci_cmd_send_sync(opcode, buf, rsp);
-
-	if (set_random && err == 0) {
-		bt_addr_copy(&random_addr, &addr);
-		random_addr_set = true;
-	}
 
 	if (err != 0 && in_scan_start && rejected_opcode == 0U) {
 		rejected_opcode = opcode;
@@ -130,7 +118,8 @@ static void start_adv_then_scan(bool public_identity, uint32_t adv_options,
 {
 	const struct bt_le_adv_param adv_param = BT_LE_ADV_PARAM_INIT(
 		adv_options, BT_GAP_ADV_FAST_INT_MIN_2, BT_GAP_ADV_FAST_INT_MAX_2, peer);
-	char addr_str[BT_ADDR_STR_LEN] = "none";
+	char addr_str[BT_ADDR_STR_LEN];
+	bt_addr_t random_addr = {0};
 	bt_addr_le_t id_addr;
 	size_t count = 1;
 	int err;
@@ -154,9 +143,9 @@ static void start_adv_then_scan(bool public_identity, uint32_t adv_options,
 	err = bt_le_scan_start(&scan_param, device_found);
 	in_scan_start = false;
 
-	if (random_addr_set) {
-		bt_addr_to_str(&random_addr, addr_str, sizeof(addr_str));
-	}
+	/* The random address of the Controller, whichever command of the Host has set it */
+	(void)ll_addr_read(BT_ADDR_LE_RANDOM, random_addr.val);
+	bt_addr_to_str(&random_addr, addr_str, sizeof(addr_str));
 
 	LOG_INF("scan_err %d rejected 0x%04x/%d own_type %d random_addr_cmds %d random %s", err,
 		rejected_opcode, rejected_err, scan_own_addr_type, scan_random_addr_cmds, addr_str);
@@ -172,7 +161,7 @@ static void start_adv_then_scan(bool public_identity, uint32_t adv_options,
 	} else {
 		TEST_ASSERT(scan_own_addr_type == BT_HCI_OWN_ADDR_RANDOM,
 			    "Scanner own address type %d, expected random", scan_own_addr_type);
-		TEST_ASSERT(random_addr_set && bt_addr_eq(&random_addr, &id_addr.a),
+		TEST_ASSERT(bt_addr_eq(&random_addr, &id_addr.a),
 			    "Random address %s is not the identity address", addr_str);
 	}
 

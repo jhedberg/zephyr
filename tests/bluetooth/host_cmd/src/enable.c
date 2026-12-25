@@ -1,0 +1,426 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 Silicon Laboratories Inc.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/* bt_enable() in its two forms, which go through the same sequences of
+ * commands: what each tells and when, which threads stay
+ * free while the controller takes its time over a command, a command that the
+ * controller refuses or need not support, calls while the callback form ends,
+ * a second call while the first is on its way, and the guess at the vendor HCI
+ * extensions.
+ */
+
+#include <errno.h>
+#include <stdint.h>
+#include <string.h>
+
+#include <zephyr/bluetooth/bluetooth.h>
+#include <zephyr/bluetooth/hci.h>
+#include <zephyr/bluetooth/hci_types.h>
+#include <zephyr/bluetooth/hci_vs.h>
+#include <zephyr/kernel.h>
+#include <zephyr/sys/util.h>
+#include <zephyr/ztest.h>
+
+#include "driver.h"
+#include "hci_core.h"
+
+/* A command that the initialization sends with every configuration of the
+ * suite, after the controller has been read
+ */
+#define HELD_OPCODE BT_HCI_OP_LE_SET_EVENT_MASK
+
+static K_SEM_DEFINE(ready_sem, 0, 1);
+static k_tid_t ready_thread;
+static int ready_err;
+
+static void ready(int err)
+{
+	ready_err = err;
+	ready_thread = k_current_get();
+	k_sem_give(&ready_sem);
+}
+
+/* Neither the system workqueue nor the Bluetooth workqueue waits for the
+ * controller: each flush fails the case if its queue is held up
+ */
+static void expect_workqueues_free(void)
+{
+	test_workq_flush(&k_sys_work_q);
+	test_bt_workq_flush();
+}
+
+/* Wait until the controller has been given the held command */
+static void expect_held(void)
+{
+	zassert_ok(test_held_wait(1U), "The controller did not get the command");
+	zassert_equal(test_held_count, 1U, "The controller got the command %u times",
+		      test_held_count);
+}
+
+/* bt_enable(NULL) from a work item */
+static int sync_err;
+static K_SEM_DEFINE(sync_done, 0, 1);
+
+static void sync_enable_handler(struct k_work *work)
+{
+	ARG_UNUSED(work);
+
+	sync_err = bt_enable(NULL);
+	k_sem_give(&sync_done);
+}
+
+static K_WORK_DEFINE(sync_enable_work, sync_enable_handler);
+
+/* Work that holds the system workqueue up until the gate is given, and what
+ * its wait for the gate returned
+ */
+static K_SEM_DEFINE(blocker_started, 0, 1);
+static K_SEM_DEFINE(blocker_gate, 0, 1);
+static int blocker_err;
+
+static void blocker_handler(struct k_work *work)
+{
+	ARG_UNUSED(work);
+
+	k_sem_give(&blocker_started);
+	blocker_err = k_sem_take(&blocker_gate, K_FOREVER);
+}
+
+static K_WORK_DEFINE(blocker_work, blocker_handler);
+
+static void before(void *fixture)
+{
+	ARG_UNUSED(fixture);
+
+	test_driver_reset();
+	k_sem_reset(&ready_sem);
+	k_sem_reset(&sync_done);
+	k_sem_reset(&blocker_started);
+	k_sem_reset(&blocker_gate);
+	ready_thread = NULL;
+	ready_err = -EINPROGRESS;
+	blocker_err = -EINPROGRESS;
+
+	/* Each case enables Bluetooth on its own */
+	if (bt_is_ready()) {
+		zassert_ok(bt_disable(), "Bluetooth disable failed");
+	}
+}
+
+static void after(void *fixture)
+{
+	int err;
+
+	ARG_UNUSED(fixture);
+
+	/* A case that failed may have left the system workqueue held up, or an
+	 * enable on its way that the controller holds up: let both go on, and
+	 * the enable end, before the next case. Which form of the enable it
+	 * was, and so what tells of its end, is not known here.
+	 */
+	k_sem_give(&blocker_gate);
+	test_held_respond();
+	test_settle();
+	zassert_false(atomic_test_bit(bt_dev.flags, BT_DEV_ENABLING), "An enable is on its way");
+
+	/* The suites that come later expect Bluetooth to be enabled. The
+	 * transport stays open after an initialization that failed, and is
+	 * closed after a case that disabled at its end.
+	 */
+	test_driver_reset();
+	if (!bt_is_ready()) {
+		err = bt_disable();
+		zassert_true(err == 0 || err == -EALREADY, "Bluetooth disable failed (%d)", err);
+		zassert_ok(bt_enable(NULL), "Bluetooth init failed");
+	}
+}
+
+ZTEST_SUITE(enable, NULL, NULL, before, after, NULL);
+
+/* While the controller takes its time over a command, no thread waits for it:
+ * bt_enable() has returned and the system workqueue is free. The callback is
+ * called from the system workqueue, as it always was, once the controller has
+ * responded and the rest is through.
+ */
+static ZTEST(enable, test_callback)
+{
+	test_held_opcode = HELD_OPCODE;
+
+	zassert_ok(bt_enable(ready), "Enabling failed");
+	expect_held();
+	expect_workqueues_free();
+	zassert_equal(k_sem_count_get(&ready_sem), 0U, "Told before the controller responded");
+	zassert_false(bt_is_ready(), "Ready before the controller responded");
+
+	test_held_respond();
+
+	zassert_ok(k_sem_take(&ready_sem, TEST_TIMEOUT), "The callback was not called");
+	zassert_ok(ready_err, "The callback got %d", ready_err);
+	zassert_equal(ready_thread, k_sys_work_q.thread_id, "Not called from the system workqueue");
+	zassert_true(bt_is_ready(), "Bluetooth is not ready");
+}
+
+/* The system workqueue takes no work while the application has it drained
+ * and plugged. The enable ends all the same, and the callback is called from
+ * another thread.
+ */
+static ZTEST(enable, test_callback_without_system_workqueue)
+{
+	int err;
+
+	zassert_true(k_work_queue_drain(&k_sys_work_q, true) >= 0, "Draining failed");
+
+	err = bt_enable(ready);
+	if (err == 0) {
+		err = k_sem_take(&ready_sem, TEST_TIMEOUT);
+	}
+
+	/* Before anything fails the case, for the cases that follow */
+	zassert_ok(k_work_queue_unplug(&k_sys_work_q), "Unplugging failed");
+
+	zassert_ok(err, "The callback was not called (%d)", err);
+	zassert_ok(ready_err, "The callback got %d", ready_err);
+	zassert_not_equal(ready_thread, k_sys_work_q.thread_id, "Called from the system workqueue");
+	zassert_true(bt_is_ready(), "Bluetooth is not ready");
+}
+
+/* A command of the initialization that the controller refuses ends it, and
+ * the callback gets what bt_enable(NULL) returns for that status.
+ */
+static ZTEST(enable, test_callback_refused)
+{
+	test_held_opcode = HELD_OPCODE;
+	test_held_status = BT_HCI_ERR_CMD_DISALLOWED;
+
+	zassert_ok(bt_enable(ready), "Enabling failed");
+	expect_held();
+	test_held_respond();
+
+	zassert_ok(k_sem_take(&ready_sem, TEST_TIMEOUT), "The callback was not called");
+	zassert_equal(ready_err, -EACCES, "The callback got %d", ready_err);
+	zassert_false(bt_is_ready(), "Ready after a failure");
+}
+
+/* And for the synchronous form, which waits for the stages in the caller */
+static ZTEST(enable, test_sync_refused)
+{
+	test_held_opcode = HELD_OPCODE;
+	test_held_status = BT_HCI_ERR_CMD_DISALLOWED;
+
+	zassert_true(k_work_submit(&sync_enable_work) >= 0, "Submitting work failed");
+	expect_held();
+	test_held_respond();
+
+	zassert_ok(k_sem_take(&sync_done, TEST_TIMEOUT), "bt_enable() did not return");
+	zassert_equal(sync_err, -EACCES, "bt_enable() returned %d", sync_err);
+	zassert_false(bt_is_ready(), "Ready after a failure");
+}
+
+/* The synchronous form keeps working where it did: on the system workqueue,
+ * and on the Bluetooth workqueue, which the asynchronous form goes from stage
+ * to stage on. The waiter goes from stage to stage by itself.
+ */
+static void expect_sync_enable_on(int (*submit)(struct k_work *work))
+{
+	test_held_opcode = HELD_OPCODE;
+
+	zassert_true(submit(&sync_enable_work) >= 0, "Submitting work failed");
+	expect_held();
+	zassert_equal(k_sem_count_get(&sync_done), 0U, "bt_enable() returned early");
+
+	test_held_respond();
+
+	zassert_ok(k_sem_take(&sync_done, TEST_TIMEOUT), "bt_enable() did not return");
+	zassert_ok(sync_err, "bt_enable() returned %d", sync_err);
+	zassert_true(bt_is_ready(), "Bluetooth is not ready");
+}
+
+static ZTEST(enable, test_sync_on_system_workqueue)
+{
+	expect_sync_enable_on(k_work_submit);
+}
+
+static ZTEST(enable, test_sync_on_bt_workqueue)
+{
+	expect_sync_enable_on(bt_work_submit);
+}
+
+/* A command that the controller need not support and refuses: here the
+ * public address, without which the Host creates a static random identity
+ * and gives it to the controller. Both forms succeed, also when the refusal
+ * is the last response of its sequence.
+ */
+static void expect_random_identity(void)
+{
+	bt_addr_le_t addrs[CONFIG_BT_ID_MAX];
+	size_t count = ARRAY_SIZE(addrs);
+	bool is_addr_set = false;
+
+	bt_id_get(addrs, &count);
+	zassert_equal(count, 1U, "%zu identities", count);
+	zassert_true(BT_ADDR_IS_STATIC(&addrs[0].a) && addrs[0].type == BT_ADDR_LE_RANDOM,
+		     "The identity is not a static random one");
+
+	zassert_true(test_log_len <= ARRAY_SIZE(test_log), "More commands than the log holds");
+	for (unsigned int idx = 0U; idx < test_log_len; idx++) {
+		is_addr_set = is_addr_set || test_log[idx] == BT_HCI_OP_LE_SET_RANDOM_ADDRESS;
+	}
+
+	zassert_true(is_addr_set, "The controller did not get the random address");
+}
+
+static ZTEST(enable, test_optional_refused)
+{
+	test_held_opcode = BT_HCI_OP_READ_BD_ADDR;
+	test_held_status = BT_HCI_ERR_UNKNOWN_CMD;
+	test_log_len = 0U;
+
+	zassert_ok(bt_enable(ready), "Enabling failed");
+	expect_held();
+	test_held_respond();
+
+	zassert_ok(k_sem_take(&ready_sem, TEST_TIMEOUT), "The callback was not called");
+	zassert_ok(ready_err, "The callback got %d", ready_err);
+	expect_random_identity();
+
+	zassert_ok(bt_disable(), "Bluetooth disable failed");
+	test_held_count = 0U;
+	test_log_len = 0U;
+
+	zassert_true(k_work_submit(&sync_enable_work) >= 0, "Submitting work failed");
+	expect_held();
+	test_held_respond();
+
+	zassert_ok(k_sem_take(&sync_done, TEST_TIMEOUT), "bt_enable() did not return");
+	zassert_ok(sync_err, "bt_enable() returned %d", sync_err);
+	expect_random_identity();
+}
+
+/* The callback form ends on the system workqueue, right before the callback:
+ * until then Bluetooth is not ready, bt_disable() asks to be retried and
+ * bt_enable() finds an enable on its way. The system workqueue is held up
+ * here after the controller has responded to everything.
+ */
+static ZTEST(enable, test_callback_pending)
+{
+	zassert_true(k_work_submit(&blocker_work) >= 0, "Submitting work failed");
+	zassert_ok(k_sem_take(&blocker_started, TEST_TIMEOUT), "The blocker did not start");
+
+	zassert_ok(bt_enable(ready), "Enabling failed");
+
+	/* The stages go through on the Bluetooth workqueue, and the end of
+	 * the enable is queued behind the blocker, which no event tells of
+	 */
+	test_settle();
+	zassert_true((k_work_busy_get(&bt_dev.init) & K_WORK_QUEUED) != 0,
+		     "The end of the enable was not queued");
+	zassert_false(bt_is_ready(), "Ready before the callback");
+	zassert_equal(bt_disable(), -EAGAIN, "bt_disable() did not ask to be retried");
+	zassert_equal(bt_enable(NULL), -EALREADY, "A second enable was accepted");
+
+	k_sem_give(&blocker_gate);
+
+	zassert_ok(k_sem_take(&ready_sem, TEST_TIMEOUT), "The callback was not called");
+	zassert_ok(blocker_err, "The blocker was let go by a reset");
+	zassert_ok(ready_err, "The callback got %d", ready_err);
+	zassert_true(bt_is_ready(), "Bluetooth is not ready");
+}
+
+/* With CONFIG_BT_HCI_VS_EXT_DETECT the Host sends vendor commands only to a
+ * controller of HCI 5.0 or later that has no public address, which is what
+ * the Zephyr controller is like
+ */
+static bool vs_sent(void)
+{
+	zassert_true(test_log_len <= ARRAY_SIZE(test_log), "More commands than the log holds");
+	for (unsigned int idx = 0U; idx < test_log_len; idx++) {
+		if (test_log[idx] == BT_HCI_OP_VS_READ_VERSION_INFO) {
+			return true;
+		}
+	}
+
+	return false;
+}
+
+static ZTEST(enable, test_vendor_guess)
+{
+	if (!IS_ENABLED(CONFIG_BT_HCI_VS_EXT_DETECT)) {
+		ztest_test_skip();
+	}
+
+	test_hci_version = BT_HCI_VERSION_5_4;
+	test_log_len = 0U;
+	zassert_ok(bt_enable(NULL), "Bluetooth init failed");
+	zassert_false(vs_sent(), "Vendor commands sent to a controller with a public address");
+
+	zassert_ok(bt_disable(), "Bluetooth disable failed");
+	test_hci_version = BT_HCI_VERSION_4_2;
+	test_has_no_public_addr = true;
+	test_log_len = 0U;
+	zassert_ok(bt_enable(NULL), "Bluetooth init failed");
+	zassert_false(vs_sent(), "Vendor commands sent to a controller older than HCI 5.0");
+
+	zassert_ok(bt_disable(), "Bluetooth disable failed");
+	test_hci_version = BT_HCI_VERSION_5_4;
+	test_log_len = 0U;
+	zassert_ok(bt_enable(NULL), "Bluetooth init failed");
+	zassert_true(vs_sent(), "No vendor commands sent to a controller without a public address");
+}
+
+/* A second call while the first is on its way is refused, in both forms, and
+ * the callback of the refused call is not called.
+ */
+static void refused(int err)
+{
+	ARG_UNUSED(err);
+
+	ztest_test_fail();
+}
+
+static ZTEST(enable, test_twice)
+{
+	test_held_opcode = HELD_OPCODE;
+
+	zassert_ok(bt_enable(ready), "Enabling failed");
+	expect_held();
+
+	zassert_equal(bt_enable(refused), -EALREADY, "A callback enable was accepted");
+	zassert_equal(bt_enable(NULL), -EALREADY, "A synchronous enable was accepted");
+	zassert_equal(k_sem_count_get(&ready_sem), 0U, "Told before the controller responded");
+
+	test_held_respond();
+
+	zassert_ok(k_sem_take(&ready_sem, TEST_TIMEOUT), "The callback was not called");
+	zassert_ok(ready_err, "The callback got %d", ready_err);
+}
+
+/* The forms send the same commands, as they go through the same stages */
+static void expect_same_commands(const uint16_t *expected, unsigned int expected_len)
+{
+	zassert_true(expected_len <= ARRAY_SIZE(test_log), "More commands than the log holds");
+	zassert_equal(test_log_len, expected_len, "%u commands, not %u", test_log_len,
+		      expected_len);
+	zassert_mem_equal(test_log, expected, expected_len * sizeof(test_log[0]),
+			  "The commands differ");
+}
+
+static ZTEST(enable, test_same_commands)
+{
+	uint16_t sync_log[ARRAY_SIZE(test_log)];
+	unsigned int sync_len;
+
+	test_log_len = 0U;
+	zassert_ok(bt_enable(NULL), "Bluetooth init failed");
+	sync_len = test_log_len;
+	(void)memcpy(sync_log, test_log, sizeof(sync_log));
+
+	zassert_ok(bt_disable(), "Bluetooth disable failed");
+	test_log_len = 0U;
+
+	zassert_ok(bt_enable(ready), "Enabling failed");
+	zassert_ok(k_sem_take(&ready_sem, TEST_TIMEOUT), "The callback was not called");
+	zassert_ok(ready_err, "The callback got %d", ready_err);
+	expect_same_commands(sync_log, sync_len);
+}
