@@ -15,7 +15,7 @@
  * @brief L2CAP
  * @defgroup bt_l2cap L2CAP
  * @since 1.0
- * @version 1.1.2
+ * @version 1.2.0
  * @ingroup bluetooth
  * @{
  */
@@ -1185,6 +1185,57 @@ int bt_l2cap_chan_disconnect(struct bt_l2cap_chan *chan);
  *  @return -other (from lower layers) if chan is BR/EDR.
  */
 int bt_l2cap_chan_send(struct bt_l2cap_chan *chan, struct net_buf *buf);
+
+struct bt_async_op;
+
+/** @brief Send an SDU on a dynamic LE channel, and be told what became of it.
+ *
+ *  An asynchronous operation, see @ref bt_async for what all of them have in common. Needs
+ *  @kconfig{CONFIG_BT_ASYNC_API} and @kconfig{CONFIG_BT_L2CAP_DYNAMIC_CHANNEL}. In contrast to
+ *  bt_l2cap_chan_send(), whose bt_l2cap_chan_ops.sent callback is not invoked for an SDU that is
+ *  lost, there is one completion for each SDU, and it says which one it is for. The callback is not
+ *  invoked for an SDU that is sent with this function.
+ *
+ *  SDUs are sent in the order in which they were accepted. Several can be on their way, each with
+ *  an operation of its own. An SDU that bt_l2cap_chan_send() is given right after this call can go
+ *  ahead of it.
+ *
+ *  The result is one of these, or another one that is common to all operations:
+ *
+ *  - 0: The controller has reported the last part of the SDU as completed, which on most
+ *    controllers means that the peer has acknowledged it on the link, and not that its application
+ *    has received it.
+ *  - -ENOTCONN: The channel was not connected, or went before that, alone or with the connection.
+ *    In the second case the peer may have received the SDU.
+ *  - -EMSGSIZE: The SDU is larger than the MTU of the peer.
+ *  - -EINVAL: The buffer has got another reference since the call.
+ *
+ *  A cancel takes the SDU back if no part of it has been given to the controller. After that it has
+ *  no effect. An SDU that has been sent in part waits for the credits of the peer, for as long as
+ *  the channel exists: disconnect the channel to give it up.
+ *
+ *  @param chan Channel. The operation completes before the bt_l2cap_chan_ops.disconnected and
+ *              bt_l2cap_chan_ops.released callbacks, unless another thread submits it while the
+ *              channel goes. The channel can be released in the latter all the same, once no
+ *              thread is in this function with it any more: the operation completes with -ENOTCONN
+ *              and does not use it.
+ *  @param buf  Buffer with the SDU, as for bt_l2cap_chan_send(). It belongs to the Host when this
+ *              function returns 0, whatever the result of the operation is, and to the caller
+ *              otherwise. The destroy callback of its pool can be invoked before the completion
+ *              callback, and cannot use the operation again then.
+ *  @param op   Operation to use.
+ *
+ *  @retval 0          The operation is accepted, and completes once.
+ *  @retval -EINVAL    The channel or the buffer is missing, the buffer has fragments, other
+ *                     references or less headroom than @ref BT_L2CAP_SDU_CHAN_SEND_RESERVE, or
+ *                     @p op has no completion callback.
+ *  @retval -ENOTSUP   The channel is a fixed one or a BR/EDR channel.
+ *  @retval -EBUSY     @p op is in progress.
+ *  @retval -EHOSTDOWN Bluetooth is not enabled, is being disabled, or the controller has stopped
+ *                     responding.
+ */
+int bt_l2cap_chan_send_async(struct bt_l2cap_chan *chan, struct net_buf *buf,
+			     struct bt_async_op *op);
 
 /** @brief Give credits to the remote
  *

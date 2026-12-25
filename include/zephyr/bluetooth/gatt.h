@@ -2404,6 +2404,8 @@ struct bt_gatt_discover_params {
  *  Allow a pending request to resolve before retrying, or call this function
  *  from a separate thread to get blocking behavior. Queue size is controlled
  *  by @kconfig{CONFIG_BT_ATT_TX_COUNT}.
+ *
+ *  @retval -EBUSY An asynchronous operation has @p params, see @ref bt_async.
  */
 int bt_gatt_discover(struct bt_conn *conn,
 		     struct bt_gatt_discover_params *params);
@@ -2541,6 +2543,8 @@ struct bt_gatt_read_params {
  *  Allow a pending request to resolve before retrying, or call this function
  *  from a separate thread to get blocking behavior. Queue size is controlled
  *  by @kconfig{CONFIG_BT_ATT_TX_COUNT}.
+ *
+ *  @retval -EBUSY An asynchronous operation has @p params, see @ref bt_async.
  */
 int bt_gatt_read(struct bt_conn *conn, struct bt_gatt_read_params *params);
 
@@ -2591,6 +2595,9 @@ struct bt_gatt_write_params {
  *  Allow a pending request to resolve before retrying, or call this function
  *  from a separate thread to get blocking behavior. Queue size is controlled
  *  by @kconfig{CONFIG_BT_ATT_TX_COUNT}.
+ *
+ *  @retval -EBUSY An asynchronous operation has @p params, or is writing a value that takes several
+ *  requests, as this one does, see @ref bt_async.
  */
 int bt_gatt_write(struct bt_conn *conn, struct bt_gatt_write_params *params);
 
@@ -2817,7 +2824,8 @@ struct bt_gatt_subscribe_params {
  *  @retval -EALREADY if there already exist a subscription using the @p params.
  *
  *  @retval -EBUSY if @p params.ccc_handle is 0 and @kconfig{CONFIG_BT_GATT_AUTO_DISCOVER_CCC} is
- *  enabled and discovery for the @p params is already in progress.
+ *  enabled and discovery for the @p params is already in progress, or an asynchronous operation
+ *  has @p params, see @ref bt_async.
  *
  *  @retval -EINVAL No Client Characteristic Configuration descriptor can belong to the value:
  *  @p params.value_handle is the last handle (0xFFFF), or the descriptor is discovered
@@ -2841,6 +2849,7 @@ int bt_gatt_subscribe(struct bt_conn *conn,
  *  @param params Subscribe parameters.
  *
  *  @return 0 in case of success or negative value in case of error.
+ *  @retval -EBUSY An asynchronous operation has @p params, see @ref bt_async.
  */
 int bt_gatt_resubscribe(uint8_t id, const bt_addr_le_t *peer,
 			struct bt_gatt_subscribe_params *params);
@@ -2867,15 +2876,239 @@ int bt_gatt_resubscribe(uint8_t id, const bt_addr_le_t *peer,
  *  Allow a pending request to resolve before retrying, or call this function
  *  from a separate thread to get blocking behavior. Queue size is controlled
  *  by @kconfig{CONFIG_BT_ATT_TX_COUNT}.
+ *
+ *  @retval -EBUSY An asynchronous operation has @p params, see @ref bt_async.
  */
 int bt_gatt_unsubscribe(struct bt_conn *conn,
 			struct bt_gatt_subscribe_params *params);
+
+struct bt_async_op;
+
+/**
+ * @defgroup bt_gatt_client_async GATT Client Asynchronous Operations
+ * @brief Client procedures that report their end through a struct bt_async_op.
+ * @since 4.6
+ * @version 0.1.0
+ *
+ * These functions take the parameters of the synchronous functions of the same name, need
+ * @kconfig{CONFIG_BT_ASYNC_API}, and complete when the procedure has ended, see @ref bt_async for
+ * what all asynchronous operations have in common. In contrast to the synchronous functions, they
+ * can be called from any thread without waiting for a request or a buffer. The operation is told
+ * the result of the procedure, and the callbacks in the parameters are only told data:
+ *
+ * - A @c func of a discovery or a read is not invoked for the end of the procedure or for an error.
+ *   When it returns @ref BT_GATT_ITER_STOP, the operation completes with 0.
+ * - The @c func of a write and the @c subscribe callback of a subscription are not invoked for the
+ *   operation. They are NULL or valid: the Host invokes the second one when it writes the CCC
+ *   descriptor by itself later, such as for a bonded peer that is back.
+ *
+ * The parameters, and what they point to, are borrowed until the operation has completed, and the
+ * Host changes some of them, as the synchronous functions do. The callback for data may change them
+ * if it returns @ref BT_GATT_ITER_STOP, but no other function may be called with them before the
+ * operation has completed: it returns -EBUSY. The parameters of a subscription stay with the Host
+ * for as long as it lasts.
+ *
+ * Several procedures can be in progress for a connection. An ATT bearer carries one request at a
+ * time, and with enhanced ATT bearers several are sent in parallel: what depends on the end of
+ * another procedure is submitted when that has completed.
+ *
+ * Besides the results that are common to all operations, each procedure can complete with one of
+ * these:
+ *
+ * - A positive error, @c BT_ATT_ERR_*: the peer responded with it.
+ * - -ETIMEDOUT: The peer has not responded within 30 seconds. The Host disconnects the connection.
+ * - -EBADMSG: The response of the peer was malformed, or its contents did not match the request. If
+ *   it is one to another kind of request, the Host disconnects the bearer, and the result is
+ *   -ENOTCONN or -ECONNRESET.
+ * - -ECONNRESET: The ATT bearer that the request was sent on has gone, an enhanced one or that of
+ *   BR/EDR, and the connection is still up. The peer may have done what it was asked for.
+ * - -EMSGSIZE: No ATT bearer of the connection can carry the request.
+ * - -EBUSY: A synchronous procedure is using the parameters, or two threads gave them to two
+ *   operations at the same time. That is only noticed for the same connection. Or a synchronous
+ *   write that takes several requests is going on and this one takes several as well.
+ * - Another negative error number that the synchronous function returns.
+ *
+ * A cancel ends a discovery or a read at once, also when a part of the data has been delivered
+ * already. One in a callback for data takes effect when that has been invoked for the rest of the
+ * same response. It ends a write, a subscribe or an MTU exchange before the request has been sent,
+ * and a write that takes several requests until the last of them. The result is -ECANCELED then,
+ * and the peer has not been changed. In all other cases the procedure goes on to its end, and the
+ * peer has 30 seconds for the response to each of its requests.
+ * @{
+ */
+
+/** @brief Exchange MTU, asynchronously.
+ *
+ *  Completes when the peer has responded: with 0 if the ATT_MTU has been exchanged, which
+ *  bt_gatt_get_mtu() then returns. If an exchange is going on, for example one that the Host has
+ *  started, the operation waits for the end of that and has its result, or -EINPROGRESS after a
+ *  cancel. That is also so if the exchange itself is cancelled, and it is open then whether the
+ *  ATT_MTU will be another one. If the peer does not respond to an exchange that
+ *  bt_gatt_exchange_mtu() has started, the result is -ENOTCONN and not -ETIMEDOUT. It is -EALREADY
+ *  if the exchange had ended before, or if another thread is just about to start it with
+ *  bt_gatt_exchange_mtu().
+ *
+ *  bt_gatt_cb.att_mtu_updated is part of the exchange, and is invoked before the operation
+ *  completes. It also tells the end of an exchange that the operation has not waited for.
+ *
+ *  @param conn Connection object. The operation holds a reference to it.
+ *  @param op   Operation to use.
+ *
+ *  @retval 0          The operation is accepted, and completes once.
+ *  @retval -EINVAL    No @p conn, or @p op has no completion callback.
+ *  @retval -ENOTSUP   @p conn is not an LE connection.
+ *  @retval -EBUSY     @p op is in progress.
+ *  @retval -EHOSTDOWN Bluetooth is not enabled, is being disabled, or the controller has stopped
+ *                     responding.
+ */
+int bt_gatt_exchange_mtu_async(struct bt_conn *conn, struct bt_async_op *op);
+
+/** @brief GATT Discover function, asynchronously.
+ *
+ *  Completes with 0 at the end of the range, whether anything was found or not, or when
+ *  bt_gatt_discover_params.func has returned @ref BT_GATT_ITER_STOP. The callback is only invoked
+ *  with an attribute. The result is -EINVAL if the type of the discovery is not supported with the
+ *  UUID in the parameters.
+ *
+ *  @param conn   Connection object. The operation holds a reference to it.
+ *  @param params Discover parameters, borrowed until the operation has completed.
+ *  @param op     Operation to use.
+ *
+ *  @retval 0          The operation is accepted, and completes once.
+ *  @retval -EINVAL    The parameters have no callback or no valid range, or @p op has no completion
+ *                     callback.
+ *  @retval -ENOTSUP   @p conn is of a type without attributes.
+ *  @retval -EBUSY     @p op is in progress, or an operation that is has @p params.
+ *  @retval -EHOSTDOWN Bluetooth is not enabled, is being disabled, or the controller has stopped
+ *                     responding.
+ */
+int bt_gatt_discover_async(struct bt_conn *conn, struct bt_gatt_discover_params *params,
+			   struct bt_async_op *op);
+
+/** @brief Read Attribute Value by handle or by UUID, asynchronously.
+ *
+ *  Completes with 0 when all of it has been read, or when bt_gatt_read_params.func has returned
+ *  @ref BT_GATT_ITER_STOP. The callback is only invoked with data, which includes an empty part of
+ *  a response, and its @c err is always 0. It is not invoked for an attribute without a value. A
+ *  read by UUID completes with @ref BT_ATT_ERR_ATTRIBUTE_NOT_FOUND only if there was no value at
+ *  all.
+ *
+ *  @param conn   Connection object. The operation holds a reference to it.
+ *  @param params Read parameters, borrowed until the operation has completed.
+ *  @param op     Operation to use.
+ *
+ *  @retval 0          The operation is accepted, and completes once.
+ *  @retval -EINVAL    The parameters or their callback are missing, or @p op has no completion
+ *                     callback.
+ *  @retval -ENOTSUP   @p conn is of a type without attributes.
+ *  @retval -EBUSY     @p op is in progress, or an operation that is has @p params.
+ *  @retval -EHOSTDOWN Bluetooth is not enabled, is being disabled, or the controller has stopped
+ *                     responding.
+ */
+int bt_gatt_read_async(struct bt_conn *conn, struct bt_gatt_read_params *params,
+		       struct bt_async_op *op);
+
+/** @brief Write Attribute Value by handle, asynchronously.
+ *
+ *  Completes with 0 when the peer has written the value. A value that does not fit into one request
+ *  is sent in several parts, which the peer writes at the end. If that fails or is cancelled in
+ *  between, and the connection stays, the peer is told to drop the parts that it has got, before
+ *  the operation completes. As the peer has one place for them, an operation that may write in
+ *  parts waits for one that does on the same connection.
+ *
+ *  @param conn   Connection object. The operation holds a reference to it.
+ *  @param params Write parameters, borrowed until the operation has completed, as is the data. A
+ *                write in several parts changes the data pointer, the length and the offset: set
+ *                them again before the next use.
+ *  @param op     Operation to use.
+ *
+ *  @retval 0          The operation is accepted, and completes once.
+ *  @retval -EINVAL    The parameters have no handle, or a length without data, or @p op has no
+ *                     completion callback.
+ *  @retval -ENOTSUP   @p conn is of a type without attributes.
+ *  @retval -EBUSY     @p op is in progress, or an operation that is has @p params.
+ *  @retval -EHOSTDOWN Bluetooth is not enabled, is being disabled, or the controller has stopped
+ *                     responding.
+ */
+int bt_gatt_write_async(struct bt_conn *conn, struct bt_gatt_write_params *params,
+			struct bt_async_op *op);
+
+/** @brief Subscribe Attribute Value Notification, asynchronously.
+ *
+ *  Completes with 0 when the peer has written the CCC descriptor, or at once if another
+ *  subscription has already had it written. bt_gatt_subscribe_params.notify can be invoked before
+ *  that. If it returns @ref BT_GATT_ITER_STOP then, the operation goes on until the peer has been
+ *  told to stop as well, and completes with -ECANCELED. If the peer had responded already, it can
+ *  complete with 0 instead, and the callback is invoked with NULL data at the end of the
+ *  subscription, which can be before the completion.
+ *
+ *  The result is -EALREADY if there is a subscription with these parameters, which goes on. That
+ *  can be one of an earlier connection to a bonded peer. If the operation completes with another
+ *  error, there is no subscription, the callback is not invoked any more, also not with NULL data,
+ *  and the parameters are the caller's. If bt_unpair() removes the bond during the operation, the
+ *  callback is invoked with NULL data at once, and the parameters are the caller's when the
+ *  operation has completed, and not before.
+ *
+ *  Operations that subscribe or unsubscribe on one connection wait for each other. A disconnect
+ *  does not wait for them: bt_conn_disconnect_async() is how to give up on a peer that does not
+ *  respond.
+ *
+ *  @param conn   Connection object. The operation holds a reference to it.
+ *  @param params Subscribe parameters. After a successful subscription they stay with the Host
+ *                until the callback has been invoked with NULL data. If the peer is bonded, that is
+ *                not so at the end of the connection, and the subscription goes on with the next
+ *                one, unless @ref BT_GATT_SUBSCRIBE_FLAG_VOLATILE is set.
+ *  @param op     Operation to use.
+ *
+ *  @retval 0          The operation is accepted, and completes once.
+ *  @retval -EINVAL    The parameters have no callback, no value for the CCC descriptor or no way
+ *                     to find that, or @p op has no completion callback.
+ *  @retval -ENOTSUP   @p conn is of a type without attributes.
+ *  @retval -EBUSY     @p op is in progress, or an operation that is has @p params.
+ *  @retval -EHOSTDOWN Bluetooth is not enabled, is being disabled, or the controller has stopped
+ *                     responding.
+ */
+int bt_gatt_subscribe_async(struct bt_conn *conn, struct bt_gatt_subscribe_params *params,
+			    struct bt_async_op *op);
+
+/** @brief Unsubscribe Attribute Value Notification, asynchronously.
+ *
+ *  Completes when the peer has written the CCC descriptor, or at once if another subscription still
+ *  needs it. The result is -EINVAL if there is no such subscription.
+ *
+ *  The subscription ends in the Host when the request is sent, whatever the peer responds: before
+ *  the operation completes, bt_gatt_subscribe_params.notify is invoked with NULL data for the last
+ *  time, and the parameters are the caller's. If the operation completes without that, the
+ *  subscription is still there: after a cancel, which has an effect only before the operation
+ *  has started, or when the connection of a bonded peer was gone before.
+ *
+ *  It waits for other operations that subscribe or unsubscribe on the connection, and they do for
+ *  this one.
+ *
+ *  @param conn   Connection object. The operation holds a reference to it.
+ *  @param params Parameters of the subscription.
+ *  @param op     Operation to use.
+ *
+ *  @retval 0          The operation is accepted, and completes once.
+ *  @retval -EINVAL    The parameters are missing, or @p op has no completion callback.
+ *  @retval -ENOTSUP   @p conn is of a type without attributes.
+ *  @retval -EBUSY     @p op is in progress, or an operation that is has @p params.
+ *  @retval -EHOSTDOWN Bluetooth is not enabled, is being disabled, or the controller has stopped
+ *                     responding.
+ */
+int bt_gatt_unsubscribe_async(struct bt_conn *conn, struct bt_gatt_subscribe_params *params,
+			      struct bt_async_op *op);
+
+/** @} */
 
 /** @brief Try to cancel the first pending request identified by @p params.
  *
  *  This function does not release @p params for reuse. The usual callbacks
  *  for the request still apply. A successful cancel simulates a
  *  #BT_ATT_ERR_UNLIKELY response from the server.
+ *
+ *  An asynchronous operation is not cancelled by this, but by bt_async_cancel(): the call has no
+ *  effect if @p params belongs to one.
  *
  *  This function can cancel the following request functions:
  *   - #bt_gatt_exchange_mtu
