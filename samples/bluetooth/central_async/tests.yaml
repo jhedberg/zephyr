@@ -1,0 +1,15 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Silicon Laboratories Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+sample:
+  name: Bluetooth Central with asynchronous operations
+tests:
+  sample.bluetooth.central_async:
+    harness: bluetooth
+    tags: bluetooth
+    platform_allow:
+      - native_sim
+      - nrf52_bsim
+      - nrf52dk/nrf52832
+    integration_platforms:
+      - nrf52dk/nrf52832
