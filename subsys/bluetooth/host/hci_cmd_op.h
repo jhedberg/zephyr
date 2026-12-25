@@ -17,7 +17,6 @@
 #include <zephyr/sys/slist.h>
 #include <zephyr/sys/util.h>
 
-#include "future.h"
 
 /* This header is kept free of host-only Kconfig dependencies so that
  * conn_internal.h can embed the operation in struct bt_conn in any build.
@@ -140,7 +139,7 @@ struct bt_hci_cmd_desc {
  *  to, kept alive by a reference taken before the send call, or a static
  *  variable when the command applies to no object. The encoder and the
  *  callback find that object with CONTAINER_OF(). An operation on the stack is
- *  only allowed as described for bt_hci_cmd_send_async().
+ *  only allowed as described for bt_hci_cmd_send_future().
  */
 struct bt_hci_cmd_op {
 	/** @cond INTERNAL_HIDDEN */
@@ -153,16 +152,19 @@ struct bt_hci_cmd_op {
 	/** @endcond */
 };
 
-/** @brief Operation whose completion resolves a future.
+/** @brief Asynchronous HCI command operation that a thread waits for.
  *
- *  For bt_hci_cmd_send_async(). The future is part of the same object because
- *  the command engine uses it for as long as it uses the operation.
+ *  For bt_hci_cmd_send_future() and bt_hci_cmd_wait(). It is resolved with the
+ *  result when the operation is handed back.
  */
-struct bt_hci_cmd_op_fut {
-	/** Resolved with the result of the command */
-	struct bt_future fut;
+struct bt_hci_cmd_future {
 	/** The operation */
 	struct bt_hci_cmd_op op;
+	/** @cond INTERNAL_HIDDEN */
+	/* Given once, when the result is there */
+	struct k_sem sem;
+	int result;
+	/** @endcond */
 };
 
 /** @brief Send an HCI command and get its completion through a callback.
@@ -217,65 +219,51 @@ int bt_hci_cmd_send_cb(struct bt_hci_cmd_op *op, const struct bt_hci_cmd_desc *d
 
 /** @brief Send an HCI command and get its completion through a future.
  *
- *  Like bt_hci_cmd_send_cb(), but the completion resolves the future of
- *  @p req, which this call initializes, with the result. A cancel resolves it
- *  with -ECANCELED. The callback of @p desc is not used.
+ *  Like bt_hci_cmd_send_cb(), but the completion resolves @p future, which
+ *  this call initializes, with the result. A cancel resolves it with
+ *  -ECANCELED. The callback of @p desc is not used.
  *
- *  The result can be collected later, by the sender or by another thread,
- *  which waits for the future or checks it with bt_future_is_done(). @p req
- *  is then part of the object that the command applies to, as for
- *  bt_hci_cmd_send_cb(). It belongs to the command engine until its future is
- *  resolved or bt_hci_cmd_op_cancel() returns 0. After that, the future must
- *  stay valid until its result has been collected, and the result must be
- *  collected before @p req is sent again: the operation stops being pending
- *  just before its future is resolved.
+ *  The sender or another thread waits for the result with bt_hci_cmd_wait(),
+ *  once for each send. If that is not in the function that sends the command,
+ *  @p future is part of the object that the command applies to, as for
+ *  bt_hci_cmd_send_cb(). It has to stay valid until bt_hci_cmd_wait() has
+ *  returned, and is not sent again before: the operation stops being pending
+ *  just before the future is resolved.
  *
  *  To send a command and wait for its result in the same function, use
- *  bt_hci_cmd_send_sync(). A @p req on the stack is only for the cases that
+ *  bt_hci_cmd_send_sync(). A @p future on the stack is only for the cases that
  *  bt_hci_cmd_send_sync() does not cover:
  *
  *  - the synchronous variant of a function whose asynchronous variant uses
- *    the same request,
+ *    the same operation,
  *  - a command whose encoder reads its parameters when the command is
- *    dispatched, and refuses them if they no longer apply,
- *  - a wait with a timeout, as an operation can be cancelled until it has
- *    been dispatched.
+ *    dispatched, and refuses them if they no longer apply.
  *
- *  A function that has @p req on its stack must not return while the
- *  operation is pending. Every operation is eventually handed back, so the
- *  function waits without a timeout. To return what bt_hci_cmd_send_sync()
- *  would return, it waits with bt_hci_cmd_op_wait(). If it waits with a
- *  timeout and the wait times out, it cancels the operation and then waits
- *  with K_FOREVER, whatever the cancel returned:
+ *  A function that has @p future on its stack must not return before
+ *  bt_hci_cmd_wait() has. Every operation is eventually handed back, so that
+ *  wait has no timeout.
  *
- *  @code{.c}
- *  if (bt_future_wait(&req.fut, timeout) != 0) {
- *          (void)bt_hci_cmd_op_cancel(&req.op);
- *          (void)bt_future_wait(&req.fut, K_FOREVER);
- *  }
- *  @endcode
- *
- *  @param req  Idle operation with its future: all zeroes, or handed back
- *              after an earlier send.
- *  @param desc Description of the command.
+ *  @param future Idle future: all zeroes, or one whose result an earlier wait
+ *                has returned.
+ *  @param desc   Description of the command.
  *
  *  @return As bt_hci_cmd_send_cb().
  */
-int bt_hci_cmd_send_async(struct bt_hci_cmd_op_fut *req, const struct bt_hci_cmd_desc *desc);
+int bt_hci_cmd_send_future(struct bt_hci_cmd_future *future, const struct bt_hci_cmd_desc *desc);
 
-/** @brief Wait for an operation and get what a synchronous command returns.
+/** @brief Wait for a future and get what a synchronous command returns.
  *
- *  For a function that waits for an operation that it has sent, and returns
- *  what bt_hci_cmd_send_sync() would return. It blocks until the operation has
- *  been handed back, after which the operation belongs to the caller again. It
- *  can be called wherever bt_hci_cmd_send_sync() can be called. That includes
- *  the Bluetooth workqueue and the system workqueue.
+ *  Blocks until the operation has been handed back, after which @p future
+ *  belongs to the caller again, and returns what bt_hci_cmd_send_sync() would
+ *  return. Each result is returned once. Can be called wherever
+ *  bt_hci_cmd_send_sync() can be called. That includes the Bluetooth
+ *  workqueue and the system workqueue.
  *
  *  A controller that has stopped responding is handled as in
  *  bt_hci_cmd_send_sync(), with an assertion. bt_hci_cmd_op_status() still
  *  returns the status that the controller responded with.
  *
- *  @param op Operation that bt_hci_cmd_send_async() has accepted.
+ *  @param future Future that a send call has accepted.
  *
  *  @return 0 on success, or a negative error number: one of those below, or
  *          another negative result of bt_hci_cmd_send_cb().
@@ -291,11 +279,11 @@ int bt_hci_cmd_send_async(struct bt_hci_cmd_op_fut *req, const struct bt_hci_cmd
  *  @retval -EIO The controller responded with another error, or the HCI
  *               driver failed to send the command.
  */
-int bt_hci_cmd_op_wait(struct bt_hci_cmd_op *op);
+int bt_hci_cmd_wait(struct bt_hci_cmd_future *future);
 
 /** @brief Convert a completion result to what bt_hci_cmd_send_sync() returns.
  *
- *  For a callback that handles its completion the way bt_hci_cmd_op_wait()
+ *  For a callback that handles its completion the way bt_hci_cmd_wait()
  *  does: a controller that has stopped responding is handled as in
  *  bt_hci_cmd_send_sync(), and an HCI status from the controller is converted
  *  to an error number.
@@ -303,7 +291,7 @@ int bt_hci_cmd_op_wait(struct bt_hci_cmd_op *op);
  *  @param op     Operation that has been handed back.
  *  @param result Result that the operation was handed back with.
  *
- *  @return As bt_hci_cmd_op_wait().
+ *  @return As bt_hci_cmd_wait().
  */
 int bt_hci_cmd_op_result(const struct bt_hci_cmd_op *op, int result);
 

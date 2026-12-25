@@ -56,7 +56,6 @@
 #include "conn_internal.h"
 #include "crypto.h"
 #include "ecc.h"
-#include "future.h"
 #include "gatt_internal.h"
 #include "hci_cmd_op.h"
 #include "hci_core.h"
@@ -629,13 +628,20 @@ enum {
 enum {
 	/* Completed through the callback of its description, if it has one */
 	CMD_OP_KIND_CB,
-	/* Completed through the future of its struct bt_hci_cmd_op_fut */
+	/* Part of a struct bt_hci_cmd_future */
 	CMD_OP_KIND_FUTURE,
 };
 
-static struct bt_future *cmd_op_fut(struct bt_hci_cmd_op *op)
+static struct bt_hci_cmd_future *cmd_op_future(struct bt_hci_cmd_op *op)
 {
-	return &CONTAINER_OF(op, struct bt_hci_cmd_op_fut, op)->fut;
+	return CONTAINER_OF(op, struct bt_hci_cmd_future, op);
+}
+
+/* The thread that waits can release the future once it has the semaphore */
+static void cmd_future_resolve(struct bt_hci_cmd_future *future, int result)
+{
+	future->result = result;
+	k_sem_give(&future->sem);
 }
 
 static void cmd_done_handler(struct k_work *work)
@@ -679,7 +685,7 @@ static void cmd_done_handler(struct k_work *work)
  */
 static void cmd_op_complete(struct bt_hci_cmd_op *op, int result)
 {
-	struct bt_future *fut = NULL;
+	struct bt_hci_cmd_future *future = NULL;
 	k_spinlock_key_t key;
 	uint16_t opcode;
 
@@ -707,7 +713,7 @@ static void cmd_op_complete(struct bt_hci_cmd_op *op, int result)
 	 * read what is needed from it now.
 	 */
 	if (op->kind == CMD_OP_KIND_FUTURE) {
-		fut = cmd_op_fut(op);
+		future = cmd_op_future(op);
 	}
 
 	opcode = op->desc->opcode;
@@ -715,8 +721,8 @@ static void cmd_op_complete(struct bt_hci_cmd_op *op, int result)
 
 	k_spin_unlock(&bt_dev.cmd_lock, key);
 
-	if (fut != NULL) {
-		bt_future_complete(fut, result);
+	if (future != NULL) {
+		cmd_future_resolve(future, result);
 	} else if (result != 0) {
 		/* There is no callback or future to report the failure */
 		LOG_WRN("opcode 0x%04x failed (%d)", opcode, result);
@@ -1433,7 +1439,8 @@ static int cmd_op_submit(struct bt_hci_cmd_op *op, const struct bt_hci_cmd_desc 
 	op->kind = kind;
 
 	if (kind == CMD_OP_KIND_FUTURE) {
-		bt_future_init(cmd_op_fut(op));
+		/* Cannot fail: the initial count and the limit are valid */
+		(void)k_sem_init(&cmd_op_future(op)->sem, 0U, 1U);
 	}
 
 	op->state = CMD_OP_QUEUED;
@@ -1452,15 +1459,15 @@ int bt_hci_cmd_send_cb(struct bt_hci_cmd_op *op, const struct bt_hci_cmd_desc *d
 	return cmd_op_submit(op, desc, CMD_OP_KIND_CB);
 }
 
-int bt_hci_cmd_send_async(struct bt_hci_cmd_op_fut *req, const struct bt_hci_cmd_desc *desc)
+int bt_hci_cmd_send_future(struct bt_hci_cmd_future *future, const struct bt_hci_cmd_desc *desc)
 {
-	return cmd_op_submit(&req->op, desc, CMD_OP_KIND_FUTURE);
+	return cmd_op_submit(&future->op, desc, CMD_OP_KIND_FUTURE);
 }
 
 int bt_hci_cmd_op_cancel(struct bt_hci_cmd_op *op)
 {
 	struct net_buf *retired = NULL;
-	struct bt_future *fut = NULL;
+	struct bt_hci_cmd_future *future = NULL;
 	struct net_buf *buf = NULL;
 	k_spinlock_key_t key;
 
@@ -1506,7 +1513,7 @@ int bt_hci_cmd_op_cancel(struct bt_hci_cmd_op *op)
 	}
 
 	if (op->kind == CMD_OP_KIND_FUTURE) {
-		fut = cmd_op_fut(op);
+		future = cmd_op_future(op);
 	}
 
 	op->state = CMD_OP_IDLE;
@@ -1537,8 +1544,8 @@ int bt_hci_cmd_op_cancel(struct bt_hci_cmd_op *op)
 	/* Resolve the future so that no waiter is left blocked; a callback is
 	 * not invoked
 	 */
-	if (fut != NULL) {
-		bt_future_complete(fut, -ECANCELED);
+	if (future != NULL) {
+		cmd_future_resolve(future, -ECANCELED);
 	}
 
 	return 0;
@@ -1756,24 +1763,23 @@ int bt_hci_cmd_op_result(const struct bt_hci_cmd_op *op, int result)
 	return cmd_status_to_errno((uint8_t)result);
 }
 
-int bt_hci_cmd_op_wait(struct bt_hci_cmd_op *op)
+int bt_hci_cmd_wait(struct bt_hci_cmd_future *future)
 {
-	struct bt_future *fut = cmd_op_fut(op);
 	__maybe_unused int err;
 
-	if (op->kind != CMD_OP_KIND_FUTURE) {
+	if (future->op.kind != CMD_OP_KIND_FUTURE) {
 		__ASSERT_NO_MSG(false);
 		return -EINVAL;
 	}
 
-	/* Every operation is eventually handed back, and nothing resets its
+	/* Every operation is eventually handed back, and nothing resets the
 	 * future until it is sent again.
 	 */
-	err = bt_future_wait(fut, K_FOREVER);
+	err = k_sem_take(&future->sem, K_FOREVER);
 	__ASSERT(err == 0, "Operation not resolved (err %d)", err);
 
 	/* The operation belongs to the caller again */
-	return bt_hci_cmd_op_result(op, fut->result);
+	return bt_hci_cmd_op_result(&future->op, future->result);
 }
 #endif /* CONFIG_BT_CONN */
 
