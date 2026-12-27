@@ -57,8 +57,29 @@ With :c:macro:`BT_ASYNC_WAITABLE` in place of the callback, a thread waits for t
 Only a thread of the application waits. A callback of the Host, or a work item on the system
 workqueue, can hold up what the operation needs to complete.
 
-A thread that sleeps in an object of its own, such as a message queue or :c:func:`k_poll`, uses
-an operation with a completion callback, which wakes it through that object.
+A :c:struct:`bt_async_poll_op` is an operation for a thread that waits with :c:func:`k_poll`, for
+several operations or for other objects at the same time:
+
+.. code-block:: c
+
+   static BT_ASYNC_POLL_OP_DEFINE(poll_op);
+
+   err = bt_conn_disconnect_async(conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN, &poll_op.op);
+   if (err == 0) {
+           struct k_poll_event events[] = {
+                   BT_ASYNC_POLL_EVENT_INITIALIZER(&poll_op),
+                   K_POLL_EVENT_INITIALIZER(K_POLL_TYPE_MSGQ_DATA_AVAILABLE,
+                                            K_POLL_MODE_NOTIFY_ONLY, &msgq),
+           };
+
+           (void)k_poll(events, ARRAY_SIZE(events), K_FOREVER);
+           if (bt_async_poll_result(&poll_op, &result) == 0) {
+                   /* The operation has completed */
+           }
+   }
+
+A thread that sleeps in an object of its own, such as a message queue, uses an operation with a
+completion callback, which wakes it through that object.
 
 Memory
 ******
