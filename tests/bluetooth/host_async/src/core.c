@@ -435,6 +435,62 @@ static ZTEST(async_core, test_disable)
 	zexpect_equal(active.result, 0);
 }
 
+static ZTEST(async_core, test_poll)
+{
+	static struct {
+		struct bt_async_poll_op member;
+	} polled = {
+		.member = BT_ASYNC_POLL_OP_INIT(polled.member),
+	};
+	struct bt_async_poll_op poll_op;
+	struct k_sem sem;
+	struct k_poll_event events[] = {
+		BT_ASYNC_POLL_EVENT_INITIALIZER(&polled.member),
+		BT_ASYNC_POLL_EVENT_INITIALIZER(&poll_op),
+		K_POLL_EVENT_INITIALIZER(K_POLL_TYPE_SEM_AVAILABLE, K_POLL_MODE_NOTIFY_ONLY, &sem),
+	};
+	int result;
+
+	bt_async_poll_op_init(&poll_op);
+	(void)k_sem_init(&sem, 0U, 1U);
+	zassert_ok(test_async(&polled.member.op));
+	zassert_ok(test_async(&poll_op.op));
+	zexpect_equal(k_poll(events, ARRAY_SIZE(events), K_MSEC(1)), -EAGAIN);
+	zexpect_equal(bt_async_poll_result(&poll_op, &result), -EAGAIN);
+
+	/* What else the thread waits for, and one of the operations while the thread sleeps */
+	k_sem_give(&sem);
+	zassert_ok(k_poll(events, ARRAY_SIZE(events), TEST_TIMEOUT));
+	zexpect_equal(events[2].state, K_POLL_STATE_SEM_AVAILABLE);
+	zassert_ok(k_sem_take(&sem, K_NO_WAIT));
+	events[2].state = K_POLL_STATE_NOT_READY;
+
+	late_op = &poll_op.op;
+	(void)k_work_schedule(&complete_late_work, K_MSEC(1));
+	zassert_ok(k_poll(events, ARRAY_SIZE(events), TEST_TIMEOUT));
+	zexpect_equal(events[0].state, K_POLL_STATE_NOT_READY);
+	zexpect_equal(events[1].state, K_POLL_STATE_SIGNALED);
+	zexpect_equal(bt_async_poll_result(&polled.member, &result), -EAGAIN);
+	zassert_ok(bt_async_poll_result(&poll_op, &result));
+	zexpect_equal(result, -EIO);
+	zexpect_equal(bt_async_poll_result(&poll_op, &result), -EAGAIN, "Returned twice");
+
+	bt_async_complete(&polled.member.op, 0);
+	zassert_ok(k_poll(events, 1, TEST_TIMEOUT));
+	zassert_ok(bt_async_poll_result(&polled.member, &result));
+	zexpect_equal(result, 0);
+
+	/* The next completion, not the last one */
+	events[1].state = K_POLL_STATE_NOT_READY;
+	zassert_ok(test_async(&poll_op.op));
+	zexpect_equal(k_poll(&events[1], 1, K_MSEC(1)), -EAGAIN);
+	is_cancellable = true;
+	bt_async_cancel(&poll_op.op);
+	zassert_ok(k_poll(&events[1], 1, TEST_TIMEOUT));
+	zassert_ok(bt_async_poll_result(&poll_op, &result));
+	zexpect_equal(result, -ECANCELED);
+}
+
 static struct test_op disable_other;
 static BT_ASYNC_OP_DEFINE(disable_waited, BT_ASYNC_WAITABLE);
 static int disable_waited_err;
