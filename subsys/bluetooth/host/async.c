@@ -60,6 +60,17 @@ static bool op_has_waiter(const struct bt_async_op *op)
 	return op->done == BT_ASYNC_WAITABLE;
 }
 
+#if defined(CONFIG_POLL)
+/* The completion callback of struct bt_async_poll_op */
+void bt_priv_async_raise(struct bt_async_op *op, int result)
+{
+	struct bt_async_poll_op *poll_op = CONTAINER_OF(op, struct bt_async_poll_op, op);
+
+	/* It is the thread's from here on */
+	(void)k_poll_signal_raise(&poll_op->poll_signal, result);
+}
+#endif /* CONFIG_POLL */
+
 /* Only its address is used */
 void bt_priv_async_wait(struct bt_async_op *op, int result)
 {

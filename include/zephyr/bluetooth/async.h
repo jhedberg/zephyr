@@ -96,6 +96,7 @@
  * @{
  */
 
+#include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -143,6 +144,7 @@ typedef void (*bt_async_done_t)(struct bt_async_op *op, int result);
 
 /** @cond INTERNAL_HIDDEN */
 void bt_priv_async_wait(struct bt_async_op *op, int result);
+void bt_priv_async_raise(struct bt_async_op *op, int result);
 /** @endcond */
 
 /** @brief Make an operation waitable.
@@ -281,6 +283,105 @@ int bt_async_wait(struct bt_async_op *op, k_timeout_t timeout, int *result);
  *  @param op The operation.
  */
 void bt_async_cancel(struct bt_async_op *op);
+
+/** @brief Asynchronous operation that a thread waits for with k_poll().
+ *
+ *  For a thread that waits for several operations, or for other things at the same time. The
+ *  operation in it is what the functions take that start one. It has a completion callback of the
+ *  Host, which raises the signal next to it:
+ *
+ *  @code{.c}
+ *  static BT_ASYNC_POLL_OP_DEFINE(poll_op);
+ *  struct k_poll_event events[] = {
+ *          BT_ASYNC_POLL_EVENT_INITIALIZER(&poll_op),
+ *          K_POLL_EVENT_INITIALIZER(K_POLL_TYPE_MSGQ_DATA_AVAILABLE, K_POLL_MODE_NOTIFY_ONLY,
+ *                                   &msgq),
+ *  };
+ *
+ *  err = bt_foo_async(foo, &poll_op.op);
+ *  ...
+ *  (void)k_poll(events, ARRAY_SIZE(events), K_FOREVER);
+ *  if (bt_async_poll_result(&poll_op, &result) == 0) {
+ *          ...
+ *  }
+ *  @endcode
+ *
+ *  It is used again after bt_async_poll_result() has returned 0. The threads that must not wait are
+ *  the same as for bt_async_wait().
+ *
+ *  Needs @kconfig{CONFIG_POLL}.
+ */
+struct bt_async_poll_op {
+	/** Operation. Its completion callback is not to be changed. */
+	struct bt_async_op op;
+
+	/** Raised with the result when the operation has completed */
+	struct k_poll_signal poll_signal;
+};
+
+/** @brief Initializer of an operation for k_poll().
+ *
+ *  @param _obj The struct bt_async_poll_op that is initialized.
+ */
+#define BT_ASYNC_POLL_OP_INIT(_obj)                                                                \
+	{                                                                                          \
+		.op = BT_ASYNC_OP_INIT(bt_priv_async_raise),                                       \
+		.poll_signal = K_POLL_SIGNAL_INITIALIZER((_obj).poll_signal),                      \
+	}
+
+/** @brief Define and initialize an operation for k_poll().
+ *
+ *  @code{.c}
+ *  static BT_ASYNC_POLL_OP_DEFINE(poll_op);
+ *  @endcode
+ *
+ *  @param _name Name of the struct bt_async_poll_op.
+ */
+#define BT_ASYNC_POLL_OP_DEFINE(_name) struct bt_async_poll_op _name = BT_ASYNC_POLL_OP_INIT(_name)
+
+/** @brief Initializer of the event for k_poll() that an operation has completed.
+ *
+ *  @param _poll_op Pointer to the struct bt_async_poll_op.
+ */
+#define BT_ASYNC_POLL_EVENT_INITIALIZER(_poll_op)                                                  \
+	K_POLL_EVENT_INITIALIZER(K_POLL_TYPE_SIGNAL, K_POLL_MODE_NOTIFY_ONLY,                      \
+				 &(_poll_op)->poll_signal)
+
+/** @brief Initialize an operation for k_poll().
+ *
+ *  Not to be called while the operation is in progress.
+ *
+ *  @param poll_op Operation for k_poll().
+ */
+static inline void bt_async_poll_op_init(struct bt_async_poll_op *poll_op)
+{
+	bt_async_op_init(&poll_op->op, bt_priv_async_raise);
+	k_poll_signal_init(&poll_op->poll_signal);
+}
+
+/** @brief Get the result of an operation for k_poll(), if it has completed.
+ *
+ *  Never waits. Each result is returned once, before the operation is submitted again.
+ *
+ *  @param[in]  poll_op Operation for k_poll().
+ *  @param[out] result  Result of the operation, if 0 is returned.
+ *
+ *  @retval 0       The operation has completed, and belongs to the caller again.
+ *  @retval -EAGAIN The operation has not completed, or its result has been returned already.
+ */
+static inline int bt_async_poll_result(struct bt_async_poll_op *poll_op, int *result)
+{
+	unsigned int signaled;
+
+	k_poll_signal_check(&poll_op->poll_signal, &signaled, result);
+	if (signaled == 0U) {
+		return -EAGAIN;
+	}
+
+	k_poll_signal_reset(&poll_op->poll_signal);
+
+	return 0;
+}
 
 #ifdef __cplusplus
 }
