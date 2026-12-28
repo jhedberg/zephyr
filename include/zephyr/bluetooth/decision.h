@@ -113,6 +113,8 @@ struct bt_le_decision_data {
  *     - @ref bt_le_decision_data.data is NULL and @ref bt_le_decision_data.data_len is not 0.
  *     - The subfields do not fit in @ref BT_LE_DECISION_DATA_MAX_LEN octets.
  * @retval -ENOTSUP The Controller does not support Decision-Based Advertising Filtering.
+ * @retval -EBUSY An asynchronous operation that changes the set is being carried out, see
+ *                @ref bt_async.
  */
 int bt_le_ext_adv_set_decision_data(struct bt_le_ext_adv *adv,
 				    const struct bt_le_decision_data *param);
