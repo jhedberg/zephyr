@@ -22,6 +22,7 @@
 #include <zephyr/sys/util_macro.h>
 
 #include "decision_internal.h"
+#include "hci_cmd_op.h"
 
 /* LL connection parameters */
 #define LE_CONN_LATENCY		0x0000
@@ -352,6 +353,11 @@ struct bt_dev_le {
 #if defined(CONFIG_BT_CONN)
 	/* Controller buffer information */
 	uint16_t		acl_mtu;
+#if defined(CONFIG_BT_AUTO_DATA_LEN_UPDATE)
+	/* What HCI LE Read Maximum Data Length gave at initialization */
+	uint16_t		max_tx_octets;
+	uint16_t		max_tx_time;
+#endif /* CONFIG_BT_AUTO_DATA_LEN_UPDATE */
 	struct k_sem		acl_pkts;
 #endif /* CONFIG_BT_CONN */
 #if defined(CONFIG_BT_ISO)
@@ -511,9 +517,6 @@ struct bt_dev {
 	struct bt_dev_br	br;
 #endif
 
-	/* Number of commands controller can accept */
-	struct k_sem		ncmd_sem;
-
 	/* Last sent HCI command, protected by cmd_lock */
 	struct net_buf		*sent_cmd;
 
@@ -524,8 +527,20 @@ struct bt_dev {
 	sys_slist_t		cmd_tx_queue;
 	struct k_spinlock	cmd_lock;
 
-	/* The command deadline, see cmd_deadline_expired() in hci_core.c */
-	struct k_timer		cmd_deadline;
+	/* The controller accepts another command: the latest
+	 * Num_HCI_Command_Packets that it sent, in any Command Complete or
+	 * Command Status event, was not zero. Before the first such event
+	 * this is assumed to be true, unless CONFIG_BT_WAIT_NOP makes the
+	 * Host wait for that event, see bt_enable(). Protected by cmd_lock.
+	 */
+	bool			cmd_allowed;
+
+	/* The Host may send the next queued command: the controller accepts
+	 * one (cmd_allowed) and none is outstanding (sent_cmd). The TX
+	 * processor takes the credit when it sends a command. Protected by
+	 * cmd_lock.
+	 */
+	bool			cmd_credit;
 
 	/* cmd_deadline is running, or it has expired and its handler has not
 	 * finished yet. The remaining time of the timer cannot tell the
@@ -535,20 +550,12 @@ struct bt_dev {
 	 */
 	bool			cmd_deadline_active;
 
-	/* The controller accepts another command: the latest
-	 * Num_HCI_Command_Packets that it sent, in any Command Complete or
-	 * Command Status event, was not zero. Before the first such event
-	 * this is assumed to be true, unless CONFIG_BT_WAIT_NOP makes the
-	 * Host wait for that event, see bt_enable(). Protected by cmd_lock.
-	 */
-	bool			cmd_allowed;
+	/* The command deadline, see cmd_deadline_expired() in hci_core.c */
+	struct k_timer		cmd_deadline;
 
-#if defined(CONFIG_BT_CONN)
 	/* cmd_op_queue holds the asynchronous commands that wait for a
 	 * command buffer, and cmd_done_list those whose completion callback
-	 * has not run yet. Both are protected by cmd_lock. They are only
-	 * built with CONFIG_BT_CONN, as the only user so far is the HCI
-	 * Disconnect of a connection, see conn_hci_send() in conn.c.
+	 * has not run yet. Both are protected by cmd_lock.
 	 */
 	sys_slist_t		cmd_op_queue;
 	sys_slist_t		cmd_done_list;
@@ -567,7 +574,82 @@ struct bt_dev {
 	 */
 	struct net_buf		*cmd_op_buf;
 	bool			cmd_op_buf_was_kept;
-#endif /* CONFIG_BT_CONN */
+
+	/* bt_disable() is resetting the controller, see cmd_ops_hold() in
+	 * hci_core.c. Protected by cmd_lock.
+	 */
+	bool			cmd_ops_held;
+
+	/* The sequence that is on its way, from its first command to its
+	 * completion. Protected by cmd_lock.
+	 */
+	struct bt_hci_cmd_op	*cmd_seq_op;
+
+	/* The sequence that waits at the head of cmd_op_queue to start, and
+	 * how many of the commands in cmd_tx_queue it waits for: those that
+	 * were queued when cmd_op_can_dispatch() in hci_core.c first found
+	 * it there. Protected by cmd_lock.
+	 */
+	struct bt_hci_cmd_op	*cmd_seq_next;
+	uint16_t		cmd_seq_ahead;
+
+	/* The command deadline has given up a sequence that waited for its
+	 * buffer, and no command has been sent since. Protected by cmd_lock.
+	 */
+	bool			cmd_seq_given_up;
+
+	/* hci_cmd_done() has taken the command that a response is for, and
+	 * what the response changes may not be in place yet. Protected by
+	 * cmd_lock.
+	 */
+	bool			cmd_rsp_applying;
+
+	/* The asynchronous enable that is on its way. Only bt_enable() writes
+	 * it, and only bt_init_stage_done() and init_work() in hci_core.c
+	 * read it until the enable has completed.
+	 */
+	struct {
+		/* What the sequences of the stages are sent with */
+		struct bt_hci_cmd_op op;
+		/* Told the result */
+		bt_ready_cb_t ready_cb;
+		/* The result, which init_work() ends the enable with */
+		int err;
+		/* Index into init_stages in hci_core.c */
+		uint8_t stage;
+	} enabling;
+
+#if defined(CONFIG_BT_HCI_VS)
+	/* What bt_enable() finds out about the vendor HCI extensions of the
+	 * controller, see vs_detect_encode() in hci_core.c
+	 */
+	struct {
+		/* With CONFIG_BT_HCI_VS_EXT_DETECT: the controller has a
+		 * public address
+		 */
+		bool detected;
+		/* The controller has the extensions */
+		bool available;
+	} vs_init;
+#endif /* CONFIG_BT_HCI_VS */
+
+	/* The identities that bt_enable() takes from the controller, see
+	 * id_init_wanted() in id.c
+	 */
+	struct {
+		/* The identities have been read from the controller */
+		bool read;
+		/* The identity is a random one that the controller is given
+		 * at the end
+		 */
+		bool random;
+#if defined(CONFIG_BT_PRIVACY) && defined(CONFIG_BT_HCI_VS)
+		/* The identity roots that the IRKs of the identities read
+		 * are made from
+		 */
+		uint8_t ir[CONFIG_BT_ID_MAX][16];
+#endif /* CONFIG_BT_PRIVACY && CONFIG_BT_HCI_VS */
+	} id_init;
 
 	const struct device *hci;
 
@@ -713,6 +795,13 @@ struct bt_keys *bt_id_find_conflict(struct bt_keys *candidate);
 
 int bt_setup_random_id_addr(void);
 int bt_setup_public_id_addr(void);
+
+struct bt_hci_cmd_op;
+
+/* Completion callback of the sequences of commands that bt_enable() goes
+ * through, see init_stages in hci_core.c
+ */
+void bt_init_stage_done(struct bt_hci_cmd_op *op, int result);
 
 void bt_finalize_init(int err);
 

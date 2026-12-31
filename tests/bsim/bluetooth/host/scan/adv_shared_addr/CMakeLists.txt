@@ -17,6 +17,9 @@ target_link_options(app PUBLIC -Wl,--wrap=bt_hci_cmd_send_sync)
 add_subdirectory(${ZEPHYR_BASE}/tests/bsim/babblekit babblekit)
 target_link_libraries(app PRIVATE babblekit)
 
+# The test reads the random address that the Controller holds (ll_addr_read()).
+target_include_directories(app PRIVATE ${ZEPHYR_BASE}/subsys/bluetooth/controller/include)
+
 zephyr_include_directories(
         $ENV{BSIM_COMPONENTS_PATH}/libUtilv1/src/
         $ENV{BSIM_COMPONENTS_PATH}/libPhyComv1/src/
