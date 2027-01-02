@@ -630,6 +630,10 @@ Other notable changes
 
   * :kconfig:option:`CONFIG_BT_PRIVACY` can now be enabled in Broadcaster- and Observer-only builds,
     without :kconfig:option:`CONFIG_BT_SMP`.
+  * With :kconfig:option:`CONFIG_BT_ASYNC_API` (experimental), an application can notify, indicate and
+    disconnect from any thread and every callback without waiting for a buffer or for the peer, also
+    with a mutex held that its callbacks take. Each operation is in memory of the application and
+    reports its own result, see :ref:`bluetooth_async`.
 
 * Hardware information
 
